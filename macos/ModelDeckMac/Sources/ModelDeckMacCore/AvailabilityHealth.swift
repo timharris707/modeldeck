@@ -358,7 +358,7 @@ public enum AvailabilityHealthEngine {
             return claudeTierWeight(account.metadata?.claudePlan ?? account.metadata?.plan)
         case .codex:
             return codexTierWeight(account.metadata?.codexPlan ?? account.metadata?.plan)
-        case .grok:
+        case .google, .grok:
             // No calibrated tier ladder for Grok's plans yet (0035 stages the
             // pool work after the quota probe), so every account weighs 1 and
             // says so — the "tier unknown" path this type already has.
@@ -440,7 +440,7 @@ public enum AvailabilityHealthEngine {
         // ones are deliberately EXCLUDED (with an accurate reason, see
         // `missingDriverReason`) until the simulation is period-aware. Making
         // it period-aware is the real fix and is not attempted here.
-        case .grok: return ("weekly", nil)
+        case .google, .grok: return ("weekly", nil)
         }
     }
 

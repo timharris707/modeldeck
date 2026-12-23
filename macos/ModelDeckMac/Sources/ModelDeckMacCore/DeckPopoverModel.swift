@@ -13,9 +13,13 @@ import Observation
 /// one way that matters here: its column is shown only when Grok accounts
 /// actually exist (see `DeckBuilder.columns`), so a deck with no Grok costs
 /// exactly the same space it always did.
+///
+/// Issue #873 added Google, for the usage page's Google AI card only: no
+/// account of its own, so its column shows only while that card is there.
 public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
     case claude
     case codex
+    case google
     case grok
 
     /// Lenient mapping from the daemon's `provider` strings.
@@ -23,6 +27,7 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
         switch raw.lowercased() {
         case "claude", "anthropic": return .claude
         case "codex", "openai": return .codex
+        case "google": return .google
         case "grok", "xai": return .grok
         default: return nil
         }
@@ -33,6 +38,7 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
+        case .google: return "Google"
         case .grok: return "Grok"
         }
     }
@@ -57,7 +63,7 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
     public var hasAvailabilityHealth: Bool {
         switch self {
         case .claude, .codex: return true
-        case .grok: return false
+        case .google, .grok: return false
         }
     }
 }
@@ -886,7 +892,21 @@ public struct DeckColumn: Equatable, Identifiable, Sendable {
         // ones included — hiding is visual, and the count not shrinking is
         // the quiet cue that rows are filtered, not gone.
         let total = rows.count + hiddenAccountCount
+        // Issue #871: "0 subscriptions" over a page card would contradict it.
+        if total == 0, !pageCards.isEmpty { return "" }
         return total == 1 ? "1 subscription" : "\(total) subscriptions"
+    }
+
+    /// The line a column with no visible account shows, or nil when its page
+    /// cards fill it (issue #871).
+    public var emptyText: String? {
+        guard rows.isEmpty else { return nil }
+        // Issue #319: an all-hidden column says so instead of the
+        // misleading "No subscriptions" (the count above still states the
+        // roster total). The footer eye and Settings stay reachable,
+        // so this state never strands anyone.
+        if hiddenAccountCount > 0 { return "All subscriptions hidden" }
+        return pageCards.isEmpty ? "No subscriptions" : nil
     }
 
     /// Issue #868: usage-page cards this Mac has no account for, listed
@@ -901,32 +921,39 @@ public struct DeckColumn: Equatable, Identifiable, Sendable {
     }
 }
 
-/// Issue #868: one read-only usage-page card: its name, Team flag, windows,
+/// Issue #868: one read-only usage-page card: its name, tier, windows,
 /// and the line saying where and when the page read it.
 public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
     public var id: String
     public var label: String
     public var team: Bool
+    /// The muted word after the name: "Team", or the card's plan (#871).
+    public var tier: String?
     public var provider: DeckProvider?
     public var windows: [DeckWindow]
     /// The line the collapsed card shows, picked like an account card's.
     public var lead: DeckWindow?
     public var sourceText: String
+    /// Why the page could not take a newer reading (#873), or nil.
+    public var problem: String?
 
     public init(
-        id: String, label: String, team: Bool, provider: DeckProvider? = nil,
-        windows: [DeckWindow], lead: DeckWindow? = nil, sourceText: String
+        id: String, label: String, team: Bool, tier: String? = nil, provider: DeckProvider? = nil,
+        windows: [DeckWindow], lead: DeckWindow? = nil, sourceText: String, problem: String? = nil
     ) {
         self.id = id
         self.label = label
         self.team = team
+        self.tier = tier ?? (team ? "Team" : nil)
         self.provider = provider
         self.windows = windows
         self.lead = lead ?? windows.first
         self.sourceText = sourceText
+        self.problem = problem
     }
 
-    /// The deck row for a daemon page card, or nil when it has no window.
+    /// The deck row for a daemon page card, or nil when it has neither a
+    /// window nor a problem to tell.
     public static func make(
         _ card: DeckPageCard,
         thresholds: UsageThresholds,
@@ -944,7 +971,7 @@ public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
                 if l != r { return l < r }
                 return lhs.scope.localizedCaseInsensitiveCompare(rhs.scope) == .orderedAscending
             }
-        guard !windows.isEmpty else { return nil }
+        guard !windows.isEmpty || card.problem != nil else { return nil }
         let lead = DeckAccountRow.leadWindow(
             in: windows, provider: provider, leadWindow: leadWindow,
             prefersGeneralWeeklyHeadline: prefersGeneralWeeklyHeadline
@@ -953,10 +980,12 @@ public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
             DeckDateParsing.date(from: snapshot.observedAt).map { (at: $0, source: snapshot.hubSource) }
         }.max { $0.at < $1.at }
         let read = newest.map { "Read \(DeckFreshness.ageText(observedAt: $0.at, now: now))" }
-        let sourceText = ([read, newest?.source] + ["from the usage page"]).compactMap { $0 }.joined(separator: " · ")
+        // The account's email, when the page knows it, says more than where it was read (#873).
+        let parts: [String?] = card.email.map { [$0, read] } ?? [read, newest?.source, "from the usage page"]
+        let sourceText = parts.compactMap { $0 }.joined(separator: " · ")
         return DeckPageCardRow(
-            id: card.id, label: card.label, team: card.team == true, provider: provider,
-            windows: windows, lead: lead, sourceText: sourceText
+            id: card.id, label: card.label, team: card.team == true, tier: card.team == true ? nil : card.plan, provider: provider,
+            windows: windows, lead: lead, sourceText: sourceText, problem: card.problem
         )
     }
 }
@@ -1070,6 +1099,15 @@ public final class DeckChangeTracker {
 
 /// Pure builders turning daemon `DeckState` into deck rows/columns.
 public enum DeckBuilder {
+    /// Counts `rows` builds in the current task. Tests bind it to prove one
+    /// render builds once, whichever path a reader takes (issue #752).
+    @TaskLocal static var buildCounter: BuildCounter?
+
+    final class BuildCounter: @unchecked Sendable {
+        var count = 0
+        var pageCards = 0
+    }
+
     /// All rows for enabled accounts, unsorted.
     public static func rows(
         state: DeckState,
@@ -1079,6 +1117,7 @@ public enum DeckBuilder {
         leadWindowOverrides: [String: DeckLeadWindow] = [:],
         preferGeneralWeeklyHeadline: Bool = false
     ) -> [DeckAccountRow] {
+        buildCounter?.count += 1
         let usageByAccount = Dictionary(grouping: state.usage, by: \.accountId)
         return state.accounts
             .filter(\.enabled)
@@ -1188,14 +1227,15 @@ public enum DeckBuilder {
         }
     }
 
-    /// Provider grouping order: Claude first, Codex second, Grok third
+    /// Provider grouping order: Claude, Codex, Google, then Grok
     /// (mirroring the column left→right order), unknown providers last.
     static func providerRank(_ provider: DeckProvider?) -> Int {
         switch provider {
         case .claude: return 0
         case .codex: return 1
-        case .grok: return 2
-        case nil: return 3
+        case .google: return 2
+        case .grok: return 3
+        case nil: return 4
         }
     }
 
@@ -1217,25 +1257,54 @@ public enum DeckBuilder {
         leadWindowOverrides: [String: DeckLeadWindow] = [:],
         preferGeneralWeeklyHeadline: Bool = false
     ) -> [DeckColumn] {
-        let allRows = rows(
-            state: state, thresholds: thresholds, now: now,
-            leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
-            preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+        columns(
+            rows: rows(
+                state: state, thresholds: thresholds, now: now,
+                leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
+                preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+            ),
+            pageCards: pageCards(
+                state: state, thresholds: thresholds, now: now, leadWindow: leadWindow,
+                preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+            ),
+            sortOrder: sortOrder, direction: direction
         )
-        return [DeckProvider.claude, .codex, .grok].compactMap { provider in
+    }
+
+    /// Column mode from already-built cards, so one build can feed every
+    /// reader of a render (`DeckPopoverModel.cards(for:now:)`).
+    public static func columns(
+        rows allRows: [DeckAccountRow],
+        pageCards: [DeckPageCardRow] = [],
+        sortOrder: DeckSortOrder,
+        direction: DeckSortDirection = .ascending
+    ) -> [DeckColumn] {
+        [DeckProvider.claude, .codex, .google, .grok].compactMap { provider in
             let providerRows = allRows.filter { $0.provider == provider }
+            let providerCards = pageCards.filter { $0.provider == provider }
             if provider == .grok, providerRows.isEmpty { return nil }
+            if provider == .google, providerCards.isEmpty { return nil }
             return DeckColumn(
                 provider: provider,
                 rows: sorted(providerRows, by: sortOrder, direction: direction),
-                pageCards: state.pageCards
-                    .filter { $0.provider == provider.rawValue }
-                    .compactMap {
-                        DeckPageCardRow.make(
-                            $0, thresholds: thresholds, now: now, leadWindow: leadWindow,
-                            prefersGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
-                        )
-                    }
+                pageCards: providerCards
+            )
+        }
+    }
+
+    /// The usage page's own cards (issue #868), in the page's order.
+    static func pageCards(
+        state: DeckState,
+        thresholds: UsageThresholds = .default,
+        now: Date = Date(),
+        leadWindow: DeckLeadWindow = .lowest,
+        preferGeneralWeeklyHeadline: Bool = false
+    ) -> [DeckPageCardRow] {
+        buildCounter?.pageCards += 1
+        return state.pageCards.compactMap {
+            DeckPageCardRow.make(
+                $0, thresholds: thresholds, now: now, leadWindow: leadWindow,
+                prefersGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
             )
         }
     }
@@ -1492,18 +1561,10 @@ public enum DeckBuilder {
             let minutes = Int(interval.truncatingRemainder(dividingBy: 3_600) / 60)
             return minutes > 0 ? "Resets in \(hours) hr \(minutes) min" : "Resets in \(hours) hr"
         }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
         // CodeRabbit (PR #138): honor an injected calendar's locale so tests
         // can pin en_US for deterministic weekday/month symbols. Production
         // passes .current, whose locale IS the user's locale — unchanged.
-        formatter.locale = calendar.locale
-        if interval < 7 * 86_400 {
-            formatter.dateFormat = "EEE h:mm a"
-        } else {
-            formatter.dateFormat = "MMM d"
-        }
+        let formatter = cachedFormatter(interval < 7 * 86_400 ? "EEE h:mm a" : "MMM d", calendar: calendar)
         return "Resets \(formatter.string(from: date))"
     }
 
@@ -1515,35 +1576,62 @@ public enum DeckBuilder {
     /// the ONLY place the zone renders — it must keep the abbreviation.
     public static func absoluteResetText(for date: Date?, calendar: Calendar = .current) -> String? {
         guard let date else { return nil }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
         // Same locale injection as resetText (CodeRabbit, PR #138).
-        formatter.locale = calendar.locale
-        formatter.dateFormat = "EEE MMM d, h:mm a zzz"
-        return formatter.string(from: date)
+        return cachedFormatter("EEE MMM d, h:mm a zzz", calendar: calendar).string(from: date)
+    }
+
+    private struct FormatterKey: Hashable {
+        let format: String
+        let calendar: Calendar
+    }
+    private static let formatterLock = NSLock()
+    nonisolated(unsafe) private static var formatters: [FormatterKey: DateFormatter] = [:]
+
+    /// One DateFormatter per (format, calendar): building one per call cost
+    /// ~0.14 ms on every deck render. The calendar carries the time zone and
+    /// locale, so a zone or locale change keys a fresh formatter.
+    static func cachedFormatter(_ format: String, calendar: Calendar) -> DateFormatter {
+        formatterLock.withLock {
+            let key = FormatterKey(format: format, calendar: calendar)
+            if let formatter = formatters[key] { return formatter }
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.locale = calendar.locale
+            formatter.dateFormat = format
+            formatters[key] = formatter
+            return formatter
+        }
     }
 }
 
 /// Lenient ISO-8601 parsing for the daemon's timestamp strings.
 public enum DeckDateParsing {
-    private static func makeFormatter(fractional: Bool) -> ISO8601DateFormatter {
+    // Built once and never mutated: constructing two per call was most of a
+    // deck render's cost (#752). Not annotated Sendable; a 32-task concurrent
+    // parse stress run in the #752 review returned no wrong results.
+    nonisolated(unsafe) private static let fractionalSeconds: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
-        if fractional {
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }
+    }()
+    nonisolated(unsafe) private static let wholeSeconds = ISO8601DateFormatter()
 
     public static func date(from string: String?) -> Date? {
         guard let string, !string.isEmpty else { return nil }
-        if let date = makeFormatter(fractional: false).date(from: string) { return date }
-        if let date = makeFormatter(fractional: true).date(from: string) { return date }
+        if let date = iso8601(string) { return date }
         // Millisecond epoch (the daemon stores JS Date.now() in places).
         if let epoch = Double(string) {
             return Date(timeIntervalSince1970: epoch > 10_000_000_000 ? epoch / 1000 : epoch)
         }
         return nil
+    }
+
+    /// ISO-8601 with or without fractional seconds; no epoch fallback.
+    /// Fractional first: the daemon writes JS toISOString() timestamps, and
+    /// each format rejects the other's strings, so the order only costs time.
+    static func iso8601(_ string: String) -> Date? {
+        fractionalSeconds.date(from: string) ?? wholeSeconds.date(from: string)
     }
 }
 
@@ -1931,12 +2019,13 @@ public final class DeckPopoverModel: ObservableObject {
         layout: DeckLayout,
         now: Date = Date()
     ) -> Bool {
+        isDeckEmpty(rows: DeckBuilder.rows(state: state, now: now), pageCards: DeckBuilder.pageCards(state: state, now: now), layout: layout)
+    }
+
+    nonisolated static func isDeckEmpty(rows: [DeckAccountRow], pageCards: [DeckPageCardRow], layout: DeckLayout) -> Bool {
         // Issue #868 (#869 review): both layouts list the usage page's
-        // cards from the columns, so a Mac with only page cards is not empty.
-        let pageCardsShown = DeckBuilder.columns(state: state, sortOrder: .lowestRemaining, now: now)
-            .contains { !$0.pageCards.isEmpty }
-        if pageCardsShown { return false }
-        let rows = DeckBuilder.rows(state: state, now: now)
+        // cards, so a Mac with only page cards is not empty.
+        if !pageCards.isEmpty { return false }
         switch layout {
         case .twoColumn: return rows.allSatisfy { $0.provider == nil }
         case .singleColumn: return rows.isEmpty
@@ -1945,7 +2034,8 @@ public final class DeckPopoverModel: ObservableObject {
 
     /// The view-facing form: emptiness in THIS model's current layout.
     public func isDeckEmpty(state: DeckState, now: Date = Date()) -> Bool {
-        Self.isDeckEmpty(state: state, layout: layout, now: now)
+        let cards = cards(for: state, now: now)
+        return Self.isDeckEmpty(rows: cards.rows, pageCards: cards.pageCards, layout: layout)
     }
 
     // MARK: - Menu bar pin (account percentage picker)
@@ -2680,11 +2770,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// the glyph dishonest if this read the columns.
     public func isHidingAnyRow(state: DeckState, now: Date = Date()) -> Bool {
         guard hideShowEnabled else { return false }
-        return DeckBuilder.rows(
-            state: state, thresholds: thresholds, now: now,
-            leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
-            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-        ).contains { isRowHidden($0, now: now) }
+        return rows(for: state, now: now).contains { isRowHidden($0, now: now) }
     }
 
     /// Applies the hide/show system to already-derived rows; identity when
@@ -2754,11 +2840,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// callout. Symmetric by construction — the mode verdict ignores
     /// `hideShowEnabled` — so it reads the same before and after the flip.
     public func eyeToggleChangesNothingVisible(state: DeckState, now: Date = Date()) -> Bool {
-        !DeckBuilder.rows(
-            state: state, thresholds: thresholds, now: now,
-            leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
-            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-        ).contains { hiddenUnderCurrentMode($0, now: now) }
+        !rows(for: state, now: now).contains { hiddenUnderCurrentMode($0, now: now) }
     }
 
     /// The presented callout's text, or nil while none is up. Transient,
@@ -3184,13 +3266,7 @@ public final class DeckPopoverModel: ObservableObject {
             usageChangesByAccount = [:]
             return
         }
-        usageChangesByAccount = changeTracker.capture(
-            rows: DeckBuilder.rows(
-                state: state, thresholds: thresholds, now: now,
-                leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
-                preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-            )
-        )
+        usageChangesByAccount = changeTracker.capture(rows: rows(for: state, now: now))
         usageCaptureGeneration += 1
     }
 
@@ -3208,11 +3284,8 @@ public final class DeckPopoverModel: ObservableObject {
 
     /// Two-column mode content.
     public func columns(for state: DeckState, now: Date = Date()) -> [DeckColumn] {
-        DeckBuilder.columns(
-            state: state, sortOrder: sortOrder, direction: sortDirection, thresholds: thresholds, now: now,
-            leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
-            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-        )
+        let cards = cards(for: state, now: now)
+        return DeckBuilder.columns(rows: cards.rows, pageCards: cards.pageCards, sortOrder: sortOrder, direction: sortDirection)
         .map { column in
             // Issue #315/#319: filter LAST, after the activation override,
             // and remember how many rows it removed so the header count can
@@ -3232,15 +3305,66 @@ public final class DeckPopoverModel: ObservableObject {
     public func interleavedRows(for state: DeckState, now: Date = Date()) -> [DeckAccountRow] {
         applyingHideShowFilter(
             applyingActivation(
-                DeckBuilder.interleavedRows(
-                    state: state, sortOrder: sortOrder, direction: sortDirection, thresholds: thresholds, now: now,
-                    leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
-                    preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-                )
+                DeckBuilder.sorted(rows(for: state, now: now), by: sortOrder, direction: sortDirection)
             ),
             now: now
         )
     }
+
+    /// Every card for this state, built once per state, settings and minute.
+    /// One render reads the rows up to seven times (width, emptiness,
+    /// columns, eye, footer), and each build parses every usage timestamp;
+    /// rebuilding per read made clicks lag. Within the minute, time-based
+    /// copy ("Resets in", the "Week reset at" rollover line) can trail the
+    /// clock by under a minute, but a shown window's reset passing always
+    /// rebuilds, so its percent, colour and hide verdict flip on time.
+    /// The usage page's own cards (#868) are built and kept with them.
+    func cards(for state: DeckState, now: Date) -> DeckCards {
+        let minute = (now.timeIntervalSince1970 / 60).rounded(.down)
+        let key = CardsKey(
+            state: state, thresholds: thresholds, leadWindow: leadWindow,
+            leadWindowOverrides: leadWindowOverrides,
+            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline,
+            minute: Int(minute)
+        )
+        if let cardsCache, cardsCache.key == key, now < cardsCache.validUntil { return cardsCache.cards }
+        let cards = DeckCards(
+            rows: DeckBuilder.rows(
+                state: state, thresholds: thresholds, now: now,
+                leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
+                preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
+            ),
+            pageCards: DeckBuilder.pageCards(
+                state: state, thresholds: thresholds, now: now, leadWindow: leadWindow,
+                preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
+            )
+        )
+        let nextMinute = Date(timeIntervalSince1970: (minute + 1) * 60)
+        let windows = cards.rows.flatMap(\.windows) + cards.pageCards.flatMap(\.windows)
+        let nextReset = windows.compactMap(\.resetsAt).filter { $0 > now }.min()
+        cardsCache = (key, cards, min(nextReset ?? nextMinute, nextMinute))
+        return cards
+    }
+
+    func rows(for state: DeckState, now: Date) -> [DeckAccountRow] {
+        cards(for: state, now: now).rows
+    }
+
+    struct DeckCards {
+        let rows: [DeckAccountRow]
+        let pageCards: [DeckPageCardRow]
+    }
+
+    private struct CardsKey: Equatable {
+        let state: DeckState
+        let thresholds: UsageThresholds
+        let leadWindow: DeckLeadWindow
+        let leadWindowOverrides: [String: DeckLeadWindow]
+        let preferGeneralWeeklyHeadline: Bool
+        let minute: Int
+    }
+
+    private var cardsCache: (key: CardsKey, cards: DeckCards, validUntil: Date)?
 
     // MARK: - Activate (issue #6)
 

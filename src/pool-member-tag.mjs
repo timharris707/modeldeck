@@ -53,3 +53,9 @@ export function claudeUsageTags(identity, accountUuid, teamOrganizationUuid = nu
   if (typeof accountUuid === 'string' && accountUuid.trim()) tags.push(poolMemberTag('claude', `uuid:${accountUuid}`));
   return tags.filter(Boolean);
 }
+
+/// Issue #871: a stable id for a usage-page card that is no ModelDeck account
+/// (a Codex home read from its session files), made from its display name.
+export function planCardTag(provider, name) {
+  return createHash('sha256').update(`modeldeck-plan-card-v1\n${provider}\n${name}`).digest('hex').slice(0, POOL_MEMBER_TAG_LENGTH);
+}

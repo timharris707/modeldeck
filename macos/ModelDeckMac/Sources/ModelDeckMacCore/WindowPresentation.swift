@@ -218,10 +218,6 @@ public enum WindowPresentation {
         if now.timeIntervalSince(rolledAt) <= rolloverJustNowWindow {
             return "\(noun) reset just now"
         }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "h:mm a"
-        return "\(noun) reset at \(formatter.string(from: rolledAt))"
+        return "\(noun) reset at \(DeckBuilder.cachedFormatter("h:mm a", calendar: calendar).string(from: rolledAt))"
     }
 }

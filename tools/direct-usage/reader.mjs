@@ -8,6 +8,8 @@
 //   - terminal `claude`: the status line payload's `rate_limits`, which
 //     statusline.mjs saves per folder under ~/.cache/modeldeck/direct-usage/
 //     terminal/ (#838).
+// With MD_DIRECT_CODEX=1, also what Codex reported about a ChatGPT account:
+// the `rate_limits` it saves in its own session files (#871).
 //
 // Safety contract: this file never opens a credential file or the Keychain
 // and never makes a network call. From each account folder's .claude.json it
@@ -124,7 +126,7 @@ export function readEntryFolders(t3Settings, accountsDir) {
 const finite = (n) => (typeof n === 'number' && Number.isFinite(n) ? n : null);
 // An out-of-range reset is no reset, never a thrown read (#838 review).
 const isoSec = (s) => {
-  const at = finite(s) != null && s > 0 ? new Date(s * 1000) : null;
+  const at = finite(s) != null && s > 0 && s < 253402300800 ? new Date(s * 1000) : null; // to year 9999
   return at && Number.isFinite(at.getTime()) ? at.toISOString() : null;
 };
 
@@ -214,6 +216,116 @@ export function belongs(r, folders, orgSince = new Map()) {
   return !(Date.parse(r.observedAt) < (orgSince.get(r.folder) ?? 0));
 }
 
+// #871: the Codex homes T3 has switched on, by folder name. The retired pool
+// and default entries are off or name no home, so they are skipped.
+export function readCodexHomes(t3Settings) {
+  let settings;
+  try { settings = JSON.parse(fs.readFileSync(t3Settings, 'utf8')); } catch { return new Map(); }
+  const homes = new Map();
+  for (const inst of Object.values(settings?.providerInstances || {})) {
+    if (inst?.driver !== 'codex' || inst.enabled !== true) continue;
+    const env = Array.isArray(inst.environment) ? inst.environment : [];
+    const dir = inst.config?.homePath || env.find((e) => e?.name === 'CODEX_HOME')?.value;
+    if (typeof dir !== 'string' || !dir) continue;
+    const resolved = path.resolve(dir.replace(/^~(?=\/)/, os.homedir()));
+    homes.set(path.basename(resolved), resolved);
+  }
+  return homes;
+}
+
+const codexWindowName = (minutes) => {
+  if (Math.abs(minutes - 10_080) <= 60) return 'weekly';
+  if (Math.abs(minutes - 300) <= 5) return '5-hour';
+  return `${minutes}-minute`;
+};
+
+// One Codex session line -> readings, or [] when it carries no limits.
+export function codexReadingsFromLine(line) {
+  if (!line.includes('"token_count"') || !line.includes('"rate_limits"')) return [];
+  let rec;
+  try { rec = JSON.parse(line); } catch { return []; }
+  const limits = rec?.payload?.type === 'token_count' ? rec.payload.rate_limits : null;
+  const at = Date.parse(rec?.timestamp);
+  if (!limits || Number.isNaN(at)) return [];
+  // An interrupted turn saves the session's last limits again under the new
+  // time. A line with a window that had already ended is such a copy.
+  const pair = [limits.primary, limits.secondary];
+  if (pair.some((w) => finite(w?.resets_at) != null && w.resets_at * 1000 <= at)) return [];
+  // A limit of its own for one model is named after it, as the daemon does.
+  const name = typeof limits.limit_name === 'string' && limits.limit_name.toLowerCase() !== 'codex' ? limits.limit_name.trim().slice(0, 40) : '';
+  const out = [];
+  for (const w of pair) {
+    const used = finite(w?.used_percent);
+    const minutes = finite(w?.window_minutes);
+    if (used == null || used < 0 || !(minutes > 0)) continue;
+    out.push({
+      scope: `${name} ${codexWindowName(minutes)}`.trim(),
+      usedPercent: Math.min(100, Math.round(used * 10) / 10),
+      resetsAt: isoSec(w.resets_at),
+      observedAt: new Date(at).toISOString(),
+      plan: (typeof limits.plan_type === 'string' && limits.plan_type.trim()) || null,
+    });
+  }
+  return out;
+}
+
+// A forked or child session opens with a copy of its parent's history, stamped
+// with the copy's own time (38 of 326 such files on the Studio, 2026-12-22), so
+// an old limit would pass for a new one. The copy is written as the session starts.
+const FORK_COPY_MS = 10_000;
+function forkCopyUntil(firstLine) {
+  let meta;
+  try { meta = JSON.parse(firstLine).payload; } catch { return 0; }
+  const start = Date.parse(meta?.timestamp);
+  return (meta?.forked_from_id || meta?.parent_thread_id) && !Number.isNaN(start) ? start + FORK_COPY_MS : 0;
+}
+
+// #871: each switched-on Codex home with a reading. The session files name no
+// account, so a home signed in to another one shows the old account's number
+// until its first new reading (known limit). Compressed files (.zst) are old.
+export function collectCodex(cache, t3Settings, now) {
+  const homes = readCodexHomes(t3Settings);
+  const saved = (cache.codex ||= {});
+  for (const dir of Object.keys(saved)) if (![...homes.values()].includes(dir)) delete saved[dir];
+  const out = [];
+  for (const [folder, dir] of homes) {
+    const sessions = path.join(dir, 'sessions');
+    let names;
+    try { names = fs.readdirSync(sessions, { recursive: true }).filter((n) => /(^|\/)rollout-[^/]*\.jsonl$/.test(n)); } catch { names = []; }
+    const c = (saved[dir] ||= { files: {}, readings: [] });
+    // One reading per percent of each window, at its newest time.
+    const readings = new Map();
+    const add = (r) => {
+      const key = `${r.scope}|${r.resetsAt}|${r.usedPercent}`;
+      if (!(readings.get(key)?.observedAt >= r.observedAt)) readings.set(key, r);
+    };
+    c.readings.forEach(add);
+    for (const name of names) {
+      try {
+        const file = path.join(sessions, name);
+        const st = fs.statSync(file);
+        let prev = c.files[name];
+        if (prev && (prev.ino !== st.ino || st.size < prev.offset)) prev = null; // rewritten
+        if (prev ? st.size === prev.offset : now - st.mtimeMs > KEEP_MS) continue;
+        let copyUntil = prev?.copyUntil ?? null;
+        const offset = readNewLines(file, prev?.offset ?? 0, st.size, (line) => {
+          copyUntil ??= forkCopyUntil(line);
+          for (const r of codexReadingsFromLine(line)) if (Date.parse(r.observedAt) > copyUntil) add(r);
+        });
+        c.files[name] = { ino: st.ino, offset, copyUntil };
+      } catch { /* unreadable now; try again next run */ }
+    }
+    const present = new Set(names);
+    for (const name of Object.keys(c.files)) if (!present.has(name)) delete c.files[name];
+    const sorted = [...readings.values()].sort((a, b) => a.observedAt.localeCompare(b.observedAt));
+    // With no reading in the last 8 days there is no card, so a closed account
+    // leaves the page (#871).
+    c.readings = sorted.filter((r) => Date.parse(r.observedAt) >= now - KEEP_MS);
+    if (c.readings.length) out.push({ folder, plan: c.readings.at(-1).plan, readings: c.readings });
+  }
+  return out;
+}
+
 function loadCache(file) {
   try {
     const c = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -255,7 +367,7 @@ function readNewLines(file, offset, size, onLine) {
   }
 }
 
-export function collect({ paths = defaultPaths(), now = Date.now(), useCache = true } = {}) {
+export function collect({ paths = defaultPaths(), now = Date.now(), useCache = true, codex = false } = {}) {
   const cache = useCache ? loadCache(paths.cacheFile) : loadCache('');
   const folders = readFolders(paths.accountsDir);
   folders.push(...captureFolders(paths.terminalDir, new Set(folders.map((f) => f.folder))));
@@ -322,6 +434,7 @@ export function collect({ paths = defaultPaths(), now = Date.now(), useCache = t
   for (const [name, a] of Object.entries(cache.activity)) {
     if (Math.max(a.at, a.reading) < cutoff) delete cache.activity[name];
   }
+  const codexAccounts = codex ? collectCodex(cache, paths.t3Settings, now) : null;
   if (useCache) {
     try { saveCache(paths.cacheFile, cache); } catch { /* read-only home: still answer */ }
   }
@@ -339,6 +452,7 @@ export function collect({ paths = defaultPaths(), now = Date.now(), useCache = t
     // A folder signed in to another account since a reading drops that
     // reading: it belongs to the old account (#834 review).
     readings: cache.readings.filter((r) => belongs(r, folders, orgSince)),
+    ...(codexAccounts ? { codex: codexAccounts } : {}),
     health: {
       t3Logs,
       t3Entries: entryFolders.size,
@@ -355,5 +469,5 @@ function startedAsScript() {
 }
 const isMain = startedAsScript();
 if (isMain) {
-  process.stdout.write(`${JSON.stringify(collect({ useCache: process.env.MD_DIRECT_NO_CACHE !== '1' }))}\n`);
+  process.stdout.write(`${JSON.stringify(collect({ useCache: process.env.MD_DIRECT_NO_CACHE !== '1', codex: process.env.MD_DIRECT_CODEX === '1' }))}\n`);
 }

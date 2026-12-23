@@ -4,7 +4,7 @@ A read-only ModelDeck usage page for Tim's iPhone and iPad, available only on
 his tailnet. By default it combines the M1 and M5 readings into one card per
 account, using the freshest reading for each usage window. Hub mode reads only
 the pool host’s daemon. As on the Mac deck, a Claude
-card leads with its all-models weekly window; Codex cards, and Claude cards
+card leads with its all-models weekly window; Codex and Google cards, and Claude cards
 without a weekly, lead with the lowest remaining window.
 
 ## Run on the M1
@@ -146,6 +146,55 @@ attributes a folder's older lines to whatever account the folder holds now.
 Folders are one per account by design, and readings age out after 8 days. `MACHINES` cannot be
 combined with `SOURCES` or `MACHINE_LABEL`; `--two-mac` clears it.
 
+### The Codex card (#871)
+
+A ChatGPT account shows as a Codex card when T3 on that machine has a Codex
+entry switched on for its folder. The reader takes the limits Codex saves in
+that folder's own session files (`sessions/**/rollout-*.jsonl`). It never runs
+`codex` or opens its sign-in file. A folder whose files hold no reading from the
+last 8 days gets no card, so an old entry for a closed account stays off the page.
+
+- The number moves when Codex is used on any listed machine; the newest wins.
+  An idle account keeps its last number and age for 8 days, and after the reset time the
+  card says the week has reset instead.
+- Forked sessions open with a copy of older history under a new time. Readings
+  in a forked session's first 10 seconds are skipped for that reason.
+- Codex can also save an old limit again under a new time. A line with a window
+  that had already ended is skipped, and a lower percent or earlier reset within
+  6 hours of a better reading is left out.
+- `/direct` machines are read for Claude only.
+- Known limit: the files name no account. A folder signed in to another ChatGPT
+  account shows the old number until its first new reading.
+
+`/api/status` lists these cards in `usage.planCards`, apart from
+`usage.accounts`, because Mac app 1.1.28 and older show everything in `accounts`
+as Claude. The Mac app shows them read-only; none is a ModelDeck account.
+
+### The Google card (#873)
+
+Tim's Google AI plan shows as a Google card with its 5-hour and weekly limits,
+which every Gemini model shares. The numbers come from Google's own program,
+run as `antigravity usage --json` on the machine that runs this page
+(`google-usage.mjs`). It uses the copy T3 Code installs and T3's switched-on
+Google entry; with no such entry there is no card.
+
+- **When it runs:** only when someone opens this page or a Mac's deck, at most
+  once every 15 minutes, across restarts. Opening sends an `X-ModelDeck-Opened`
+  header; the minute polls never do, and nothing here has a timer. The card
+  appears about 5 seconds after opening.
+- **Sign-in:** the program's own, on that machine. This page never opens it and
+  never signs in. On macOS the program keeps it in the Keychain, so it is the
+  account Google's program itself is signed in to, whatever `GEMINI_HOME` says
+  (checked with 1.6.2 on 2026-12-22).
+- **Email:** the card shows the Google account's email, at Tim's request. It comes
+  from the line the program logs as it starts (`~/.gemini/antigravity-cli/cli.log`),
+  read after each good run. It is the only email this page sends.
+- **When it fails** (missing, signed out, older than 1.5.22, over 30 seconds, or
+  a new answer format), the card keeps its last good numbers and age and says why.
+- **No allowance:** the check used 0 tokens when tested. If an answer ever reports
+  tokens or a turn, that version of the program is not run again.
+- `DIRECT_NO_CACHE=1` shows the saved reading and never runs the program.
+
 ## Open on iPhone or iPad
 
 1. Connect Tailscale on the phone or tablet to the same tailnet.
@@ -170,7 +219,7 @@ combined with `SOURCES` or `MACHINE_LABEL`; `--two-mac` clears it.
 
 The browser receives display labels, plans, usage percentages, reset times,
 reading ages, sign-in status, forecasts/history, and the M5 pool's routing
-weights. It omits account email fields, account UUID fields, tokens, profile paths, and
+weights. It omits account email fields (except the Google card's, #873), account UUID fields, tokens, profile paths, and
 credentials from the projection. Use non-identifying display labels. A whole
 display string becomes `[redacted]` if it contains any of these patterns:
 
@@ -188,7 +237,7 @@ display string becomes `[redacted]` if it contains any of these patterns:
 
 Other text stays unchanged; this is pattern redaction, not a guarantee that
 arbitrary identifying prose is detected.
-No provider calls, refreshes, sign-ins, routing changes, or credential writes
+Apart from Google's own usage command (#873), no provider calls, refreshes, sign-ins, routing changes, or credential writes
 are made by this tool.
 
 State reads are cached for 60 seconds, forecasts for five minutes, and history

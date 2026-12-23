@@ -409,10 +409,12 @@ const VIEW_KEY = 'modeldeck.phone.view'; // the last view shown on this device
 const PROVIDERS = {
   claude: { name: 'Claude', mark: '/marks/claude.png', color: '#d97757' },
   codex: { name: 'Codex', mark: '/marks/codex.png', color: '#48a868' },
+  google: { name: 'Google', mark: '/marks/google.png', color: '#4f8df5' },
   grok: { name: 'Grok', mark: '/marks/grok.png', color: '#8e9097' },
   antigravity: { name: 'Antigravity', mark: null, color: '#8e9097' },
 };
-const ORDER = ['claude', 'codex', 'grok', 'antigravity'];
+const ORDER = ['claude', 'codex', 'google', 'grok', 'antigravity'];
+const ROOM_BOARDS = ['claude', 'codex', 'google'];
 const MARK_SVG = '<svg viewBox="0 0 16 13" aria-hidden="true"><rect width="12" height="3" rx="1.5" fill="#4C8DFF"/><rect y="5" width="8" height="3" rx="1.5" fill="#E0A94A"/><rect y="10" width="16" height="3" rx="1.5" fill="#EA5C50"/></svg>';
 
 const F = {
@@ -559,8 +561,8 @@ function renderA(d, now, width) {
   const groups = byProvider(d.accounts).map(([p, list]) => [p, list.slice().sort((x, y) =>
     (x.reads === y.reads ? 0 : x.reads ? -1 : 1) || (nextResetKey(x) - nextResetKey(y)) || x.label.localeCompare(y.label))]);
   const cols = width >= 1100 ? 3 : width >= 740 ? 2 : 1;
-  const buckets = cols === 3 ? [['claude'], ['codex'], ['grok', 'antigravity']]
-    : cols === 2 ? [['claude'], ['codex', 'grok', 'antigravity']] : [ORDER];
+  const buckets = cols === 3 ? [['claude'], ['codex'], ['google', 'grok', 'antigravity']]
+    : cols === 2 ? [['claude'], ['codex', 'google', 'grok', 'antigravity']] : [ORDER];
   const body = buckets.map((ps) => `<div class="colA">${groups.filter(([p]) => ps.includes(p)).map(([p, l]) => groupA(p, l, now)).join('')}</div>`).join('');
   return `${header(d, now)}<div class="deckA cols-${cols}">${body}</div>${footer(d)}`;
 }
@@ -582,7 +584,8 @@ function cardA(a, now) {
   let notice = '';
   const newest = ms(a.newestObservedAt);
   if (a.signIn) notice = `<div class="notice warn">${esc(a.signIn.text)}</div>`;
-  else if (a.direct && newest) notice = `<div class="notice">Read ${ago(newest, now)} · ${esc(a.feeds.join(' + '))}</div>`;
+  else if (a.problem) notice = `<div class="notice warn">${esc(a.problem)}.${newest ? ` Last read ${ago(newest, now)}.` : ''}</div>`;
+  else if (a.direct && newest) notice = `<div class="notice">${a.email ? `${esc(a.email)} · ` : ''}Read ${ago(newest, now)}${a.email ? '' : ` · ${esc(a.feeds.join(' + '))}`}</div>`;
   else if (a.stale) notice = `<div class="notice">Data from ${ago(newest, now)}</div>`;
   const rows = a.windows.map((x) => {
     const age = ms(x.observedAt);
@@ -658,7 +661,7 @@ function renderB(d, now) {
       <span class="frees">+${Math.round(100 - w.remaining)}% back</span></div>`;
   }).join('');
 
-  const boards = ['claude', 'codex'].map((p) => {
+  const boards = ROOM_BOARDS.map((p) => {
     const list = accts.filter((a) => a.provider === p).map((a) => ({ a, room: tooOld(a, now) ? null : roomOf(a) }));
     if (!list.length) return '';
     const ranked = list.filter((x) => x.room).sort((x, y) => (y.room.pct - x.room.pct) || x.a.label.localeCompare(y.a.label));
@@ -679,7 +682,7 @@ function renderB(d, now) {
   const unreadHtml = unread.length ? `<div class="sec-h"><h3>Not read yet</h3><span>In the ${esc(d.sources.at(-1).name)} proxy pool</span></div><div class="unreadB">${unread.map((a) =>
     `<div class="ur">${mark(a.provider, 30)}<div><b>${esc(a.label)}</b><span>Signed in to the pool · usage isn’t read yet</span></div></div>`).join('')}</div>` : '';
 
-  const best = ['claude', 'codex'].map((p) => accts.filter((a) => a.provider === p && !tooOld(a, now)).map((a) => ({ a, room: roomOf(a) })).filter((x) => x.room)
+  const best = ROOM_BOARDS.map((p) => accts.filter((a) => a.provider === p && !tooOld(a, now)).map((a) => ({ a, room: roomOf(a) })).filter((x) => x.room)
     .sort((x, y) => y.room.pct - x.room.pct)[0]).filter(Boolean);
   const sub = best.length ? best.map(({ a, room }) => `${PROVIDERS[a.provider].name}: <b>${esc(a.label)}</b> ${room.pct}%`).join(' · ') : '';
   return `${header(d, now)}<h1 class="h-title">Where’s room?</h1><p class="h-sub">${sub}</p>
@@ -865,11 +868,16 @@ if (typeof document !== 'undefined') {
     if (failed) app.querySelector('.top').insertAdjacentHTML('afterend', `<div class="banner"><b>Can’t reach the ${esc(DECK.sources.at(-1).name)} right now.</b> Showing the last numbers this page loaded.</div>`);
     if (sheetKey) sheet.innerHTML = sheetC(DECK, sheetKey, now);
   };
-  const load = async () => {
+  // `opened` tells the page host a person just opened the page (#873); the
+  // minute reload never says so.
+  let again = null;
+  const load = async (opened = false) => {
+    clearTimeout(again);
     try {
-      const res = await fetch('/api/deck', { cache: 'no-store' });
+      const res = await fetch('/api/deck', { cache: 'no-store', ...(opened ? { headers: { 'X-ModelDeck-Opened': '1' } } : {}) });
       if (!res.ok) throw new Error(res.status);
       DECK = await res.json(); failed = false;
+      if (DECK.refreshing) again = setTimeout(load, 5e3); // a reading is on its way
     } catch { failed = true; }
     render();
   };
@@ -943,10 +951,10 @@ if (typeof document !== 'undefined') {
     if (e.key === 'ArrowRight') show((vi + 1) % VARIANTS.length);
   });
   let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(render, 150); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(true); });
   setInterval(load, 60e3);   // fresh numbers every minute
   setInterval(render, 30e3); // countdowns and ages tick between loads
-  remember(); paintSwitch(); load();
+  remember(); paintSwitch(); load(document.visibilityState === 'visible');
 }
 </script>
 </body>

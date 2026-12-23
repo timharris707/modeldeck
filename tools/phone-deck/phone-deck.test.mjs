@@ -726,6 +726,17 @@ test('direct: a folder feeds the daemon account with the same uuid and counts as
   assert.equal(withDirect(state, null), state, 'no direct read leaves the daemon state as it was');
 });
 
+test('TRIPWIRE one-card-per-account: a daemon account with no id yet takes its same-named folder, never a second empty card', () => {
+  const studio = { accounts: [account('d1', { label: 'Click AI' })], usage: [] };
+  const deck = buildDeck({
+    Studio: listedMachine('Studio', studio, directOut('clickai', [])),
+    Linux: listedMachine('Linux', { accounts: [], usage: [] }, directOut('clickai', [[4, 0]])),
+  }, NOW);
+  assert.deepEqual(deck.accounts.map((a) => [a.label, a.windows[0].remaining]), [['Click AI', 96]]);
+  const known = { accounts: [account('d1', { label: 'Click AI', metadata: { claudeAccountUuid: 'other' } })], usage: [] };
+  assert.equal(withDirect(known, directOut('clickai', [])).accounts.length, 2, 'a known different id still keeps them apart');
+});
+
 test('direct: a folder no daemon knows becomes its own account, named after the folder', () => {
   const merged = withDirect({ accounts: [], usage: [] }, directOut('probe', [[10, 0]]));
   assert.deepEqual(merged.accounts.map((a) => [a.id, a.label, a.directFolder]), [['direct:probe', 'probe', true]]);
@@ -804,7 +815,7 @@ test('reader: listed machines read daemons and direct sign-ins; the reader goes 
   const direct = execs.find((e) => !e.args.at(-1).startsWith('curl'));
   assert.equal(direct.cmd, 'ssh');
   assert.deepEqual(direct.args.slice(0, 5), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'linux']);
-  assert.match(direct.args.at(-1), /^MD_DIRECT_READER_MAIN=1 MD_DIRECT_NO_CACHE=1 PATH=.* node --input-type=module$/);
+  assert.match(direct.args.at(-1), /^MD_DIRECT_READER_MAIN=1 MD_DIRECT_CODEX=1 MD_DIRECT_NO_CACHE=1 PATH=.* node --input-type=module$/);
   assert.equal(direct.stdin.data, 'READER SOURCE');
   assert.equal(typeof direct.stdin.onError, 'function', 'a remote that closes early (EPIPE) must not crash the page');
   assert.ok(execs.every((e) => e.args[4] === 'linux'), 'only the listed host is contacted');
@@ -912,6 +923,7 @@ test('TRIPWIRE a direct-only machine is never asked for a daemon state', async (
   });
   const deck = await reader();
   assert.equal(remoteCommands.filter((c) => c.startsWith('curl')).length, 0, 'no daemon read on the direct-only machine');
+  assert.equal(remoteCommands.some((c) => c.includes('MD_DIRECT_CODEX')), false, 'another user\'s home is read for Claude only (#871)');
   assert.deepEqual(deck.accounts.filter((a) => a.provider === 'claude').map((a) => a.label), ['Probe Account'], 'no foreign card');
   const card = deck.accounts[0];
   assert.deepEqual(card.windows.map((w) => [w.title, w.remaining, w.source]), [['Weekly · all models', 70, 'Mini agents · Terminal']]);
@@ -975,4 +987,61 @@ test('TRIPWIRE page-drops-left-behind-windows: a window far older than the card\
   const allOld = { accounts: [account('s1')], usage: [usage('s1', 'weekly', 63, 17 * 3_600_000), usage('s1', 'Fable weekly', 52, 24 * 3_600_000)] };
   const old = buildDeck({ Studio: listedMachine('Studio', allOld, null) }, NOW).accounts[0];
   assert.deepEqual(old.windows.map((w) => w.title), ['Weekly · all models', 'Weekly · Fable']);
+});
+
+// ---------- #871: the Codex card ----------
+
+const codexDirect = (rows, folder = 'loanmeld') => ({ ...directOut('probe', []), folders: [], codex: [{ folder, plan: 'pro',
+  readings: rows.map(([usedPercent, ageMs, resetsAt = '2026-10-24T12:00:00.000Z']) => ({ scope: 'weekly', usedPercent, resetsAt, observedAt: new Date(NOW - ageMs).toISOString(), plan: 'pro' })) }] });
+
+test('TRIPWIRE codex-card: one Codex card per home across machines, newest reading, never in the Claude list', () => {
+  const studio = { accounts: [account('s1', { label: 'LoanMeld', metadata: { claudeAccountUuid: UUID } })], usage: [usage('s1', 'weekly', 40, 0)] };
+  const machines = {
+    Studio: listedMachine('Studio', studio, codexDirect([[12, 9 * 3_600_000], [19, 8 * 3_600_000]])),
+    Linux: listedMachine('Linux', { accounts: [], usage: [] }, codexDirect([[21, 60_000]])),
+  };
+  const deck = buildDeck(machines, NOW);
+  assert.deepEqual(deck.accounts.map((a) => [a.provider, a.label, a.plan]), [['claude', 'LoanMeld', null], ['codex', 'LoanMeld', 'Pro']]);
+  const card = deck.accounts[1];
+  assert.deepEqual(card.windows.map((w) => [w.title, w.remaining, w.source]), [['Weekly · all models', 79, 'Linux · Codex']]);
+  assert.equal(card.direct, true, 'its age always shows');
+  assert.equal(card.signIn, null);
+  assert.deepEqual(card.history.points.map(([, left]) => left), [88, 81, 79, 79], 'its graph uses both machines');
+  // App 1.1.28 lists everything in `accounts` as Claude.
+  assert.equal(deck.hubUsage.accounts.length, 1);
+  assert.deepEqual(deck.hubUsage.planCards.map(({ id, ...c }) => [/^[0-9a-f]{24}$/.test(id), c]), [[true, {
+    provider: 'codex', label: 'LoanMeld', plan: 'Pro',
+    windows: [{ scope: 'weekly', usedPercent: 21, resetsAt: '2026-10-24T12:00:00.000Z', observedAt: new Date(NOW - 60_000).toISOString(), source: 'Linux · Codex' }],
+  }]]);
+});
+
+test('TRIPWIRE codex-old-limit-never-wins: a lower percent or an earlier reset saved after a better reading is left out (#872 review)', () => {
+  const HOUR = 3_600_000, reset = (ms) => new Date(Date.parse('2026-10-24T12:00:00Z') + ms).toISOString();
+  const left = (here, there = []) => buildDeck({
+    Studio: listedMachine('Studio', { accounts: [], usage: [] }, codexDirect(here)),
+    Linux: listedMachine('Linux', { accounts: [], usage: [] }, codexDirect(there)),
+  }, NOW).accounts[0].windows[0].remaining;
+  assert.equal(left([[22, 7_000], [15, 0]]), 78, 'use never falls within a window');
+  assert.equal(left([[15, 0]], [[22, 7_000]]), 78, 'also across machines');
+  assert.equal(left([[22, 7_000, reset(1000)], [15, 0]]), 78, 'a second of difference is the same window');
+  assert.equal(left([[3, 7_000, reset(24 * HOUR)], [60, 0]]), 97, 'an earlier reset is the older window');
+  assert.equal(left([[60, 7_000], [3, 0, reset(24 * HOUR)]]), 97, 'a new window starts low');
+  assert.equal(left([[22, 7 * HOUR], [15, 0]]), 85, 'believed once no better reading is within 6 hours');
+});
+
+test('codex card: the graph leaves out the old limits the card left out (#872 review)', () => {
+  const { history } = buildDeck({ Studio: listedMachine('Studio', { accounts: [], usage: [] }, codexDirect([[12, 9e6], [19, 6e6], [22, 7_000], [15, 0]])) }, NOW).accounts[0];
+  assert.deepEqual(history.points.map(([, l]) => l), [88, 81, 78, 78]);
+});
+
+test('codex card: a reset one second off keeps the weekly graph (#872 review)', () => {
+  const second = '2026-10-24T12:00:01Z';
+  const { history } = buildDeck({ Studio: listedMachine('Studio', { accounts: [], usage: [] }, codexDirect([[12, 9e6], [19, 6e6], [21, 3e6], [22, 6e4, second]])) }, NOW).accounts[0];
+  assert.deepEqual(history.points.map(([, l]) => l), [88, 81, 79, 78, 78]);
+});
+
+test('codex card: once its week has ended it says so instead of showing the old percent as current', () => {
+  const machines = { Studio: listedMachine('Studio', { accounts: [], usage: [] }, codexDirect([[90, 5 * 86_400_000, new Date(NOW - 3_600_000).toISOString()]])) };
+  const [w] = buildDeck(machines, NOW).accounts[0].windows;
+  assert.deepEqual([w.state, w.severity, w.idleText], ['idle', 'unknown', 'Weekly window reset since last use']);
 });

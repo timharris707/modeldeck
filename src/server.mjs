@@ -709,6 +709,7 @@ export function createApp({
         return json(res, 200, { project: ownedStore.mapProject(decodeURIComponent(projectMatch[1]), await body(req)) });
       }
       if (req.method === 'POST' && url.pathname === '/api/refresh') return json(res, 200, await ownedService.refreshAll());
+      if (req.method === 'POST' && url.pathname === '/api/deck/opened') return json(res, 200, await ownedService.deckOpened());
       if (req.method === 'GET' && url.pathname === '/api/launch') {
         const spec = await ownedService.launchSpec(url.searchParams.get('provider'), url.searchParams.get('project') || process.cwd());
         return json(res, 200, {

@@ -150,7 +150,7 @@ struct DeckPopoverView: View {
             deckModel.noteDeckOpenedForStarPrompt()
             // Issue #852: the deck stays alive between opens, so `.task` runs
             // once; re-read the daemon's cached state on every open.
-            Task { await statusModel.refresh() }
+            Task { await statusModel.deckOpened() }
         }
         .task {
             launchAtLoginModel.load()
@@ -1727,12 +1727,8 @@ struct DeckColumnView: View {
             }
             .padding(.bottom, 2)
 
-            if column.rows.isEmpty {
-                // Issue #319: an all-hidden column says so instead of the
-                // misleading "No subscriptions" (the count above still states the
-                // roster total). The footer eye and Settings stay reachable,
-                // so this state never strands anyone.
-                Text(column.hiddenAccountCount > 0 ? "All subscriptions hidden" : "No subscriptions")
+            if let emptyText = column.emptyText {
+                Text(emptyText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 40)
@@ -1827,6 +1823,12 @@ struct DeckPageCardRowView: View {
                 .font(DeckType.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            if let problem = card.problem {
+                Text(problem)
+                    .font(DeckType.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(9)
         .background(
@@ -1846,11 +1848,12 @@ struct DeckPageCardRowView: View {
         .accessibilityAction { isExpanded.toggle() }
     }
 
-    /// "insight-team · Team", the tier muted like an account card's plan.
+    /// "insight-team · Team" or "LoanMeld · Pro", the tier muted like an
+    /// account card's plan.
     private var titleText: Text {
         let name = Text(card.label).font(DeckType.name)
-        guard card.team else { return name }
-        return name + Text(" · Team").font(DeckType.tier).foregroundStyle(.secondary)
+        guard let tier = card.tier else { return name }
+        return name + Text(" · \(tier)").font(DeckType.tier).foregroundStyle(.secondary)
     }
 
     private func windowCaption(_ window: DeckWindow, showsValue: Bool) -> some View {

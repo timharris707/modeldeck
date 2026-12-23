@@ -23,6 +23,14 @@ public protocol UsageRefreshing: Sendable {
 
 extension DaemonClient: UsageRefreshing {}
 
+/// Issue #873: `POST /api/deck/opened`. The usage page reads Google's limits
+/// only when a person opens the deck, so polling never sends this.
+public protocol DeckOpenReporting: Sendable {
+    func reportDeckOpened() async throws -> Bool
+}
+
+extension DaemonClient: DeckOpenReporting {}
+
 /// Issue #660: the short liveness probe (`GET /api/health`, 5 s) a refresh
 /// runs after a data read times out, to tell a slow daemon from a dead one.
 /// `DaemonClient` conforms; tests stub it. Optional at the model's boundary:
@@ -437,6 +445,8 @@ public final class MenuBarStatusModel: ObservableObject {
     /// Issue #72: the manual-Refresh provider poll; nil keeps every refresh
     /// a cheap cached read (pre-#72 behavior).
     private let usageRefresher: (any UsageRefreshing)?
+    private let deckOpenReporter: (any DeckOpenReporting)?
+    private let openFollowUpDelays: [TimeInterval]
     /// Issue #660: nil makes every timeout read as unreachable (pre-#660).
     private let healthProbe: (any DaemonHealthProbing)?
     private let clock: @Sendable () -> Date
@@ -446,6 +456,9 @@ public final class MenuBarStatusModel: ObservableObject {
         evaluator: any UsageEvaluating,
         stateProvider: (any DeckStateProviding)? = nil,
         usageRefresher: (any UsageRefreshing)? = nil,
+        deckOpenReporter: (any DeckOpenReporting)? = nil,
+        // Google's program usually takes 4 seconds and is stopped at 30.
+        openFollowUpDelays: [TimeInterval] = [8, 30],
         healthProbe: (any DaemonHealthProbing)? = nil,
         thresholds: UsageThresholds = .default,
         clock: @escaping @Sendable () -> Date = { Date() },
@@ -455,6 +468,8 @@ public final class MenuBarStatusModel: ObservableObject {
         self.evaluator = evaluator
         self.stateProvider = stateProvider
         self.usageRefresher = usageRefresher
+        self.deckOpenReporter = deckOpenReporter
+        self.openFollowUpDelays = openFollowUpDelays
         self.healthProbe = healthProbe
         self.thresholds = thresholds
         self.clock = clock
@@ -481,6 +496,28 @@ public final class MenuBarStatusModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         await loadState()
+    }
+
+    /// Issue #873: the deck was opened. Shows the cached state at once, says so
+    /// to the daemon, reads what the daemon just fetched, and reads again if a
+    /// new reading is still on its way.
+    public func deckOpened() async {
+        await refresh()
+        guard let deckOpenReporter, let refreshing = try? await deckOpenReporter.reportDeckOpened() else { return }
+        await refreshAfterCurrent()
+        for delay in refreshing ? openFollowUpDelays : [] {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            await refreshAfterCurrent()
+        }
+    }
+
+    /// A read already in flight may have left before the news, so it is waited
+    /// out and never counted as this one.
+    private func refreshAfterCurrent() async {
+        while isRefreshing, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        await refresh()
     }
 
     /// Issue #72: the manual Refresh button's path. The plain `refresh()`

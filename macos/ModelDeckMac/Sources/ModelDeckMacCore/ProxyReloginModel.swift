@@ -170,11 +170,9 @@ public enum ProxyRelogin {
     }
 
     /// The daemon's instants, with and without fractional seconds — the same
-    /// two-formatter shape `ModelDropAlert.parseTimestamp` uses.
+    /// shared parse `ModelDropAlert.parseTimestamp` uses.
     static func instant(_ iso: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return withFraction.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        DeckDateParsing.iso8601(iso)
     }
 
     /// The row's honest one-liner about a non-ok credential, or nil.

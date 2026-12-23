@@ -254,6 +254,7 @@ const DEFAULT_PROXY_JOIN_TIMEOUT_MS = 5 * 60_000;
 // every minute, and its record counts only while under 10 minutes old
 // (the hub's rebalancer writes weights every 5).
 export const POOL_HUB_POLL_MS = 60_000;
+const POOL_HUB_SOON_MS = 5_000; // the next read while the page is taking a new reading (#873)
 export const POOL_HUB_FRESH_MS = 10 * 60_000;
 const POOL_HUB_CREDENTIALS = new Set(['ok', 'error', 'resting', 'disabled']);
 const DEFAULT_PROXY_JOIN_TERMINATION_GRACE_MS = 2_000;
@@ -772,7 +773,8 @@ function parsePoolHubRecord(pool) {
 /// Issue #836: validate the usage page's `usage` block into
 /// `{ readAt, windows: Map<tag, windows | null>, cards }`. A tag two cards list
 /// maps to null so it matches nobody. `cards` keeps each card's name and Team
-/// flag for the page-only cards (#868). Throws on any malformed field.
+/// flag for the page-only cards (#868); `planCards` holds the cards of #871.
+/// Throws on any malformed field.
 function parsePoolHubUsage(usage) {
   const invalid = () => { throw new Error('invalid hub usage'); };
   if (!usage || typeof usage !== 'object' || !isIso8601Timestamp(usage.readAt)
@@ -786,19 +788,40 @@ function parsePoolHubUsage(usage) {
       || !(entry.label === undefined || (typeof entry.label === 'string' && entry.label.trim() && [...entry.label].length <= 64
         && !entry.label.includes('@')))
       || !(entry.team === undefined || typeof entry.team === 'boolean')) invalid();
-    const windows = entry.windows.map((w) => {
-      if (!w || typeof w.scope !== 'string' || !w.scope.trim() || w.scope.length > 64
-        || typeof w.usedPercent !== 'number' || !(w.usedPercent >= 0 && w.usedPercent <= 100)
-        || !(w.resetsAt === null || isIso8601Timestamp(w.resetsAt))
-        || !isIso8601Timestamp(w.observedAt)
-        || !(w.source === null || (typeof w.source === 'string' && w.source.length <= 64))) invalid();
-      return { scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, observedAt: w.observedAt, source: w.source,
-        ...(w.unconfirmed === true ? { unconfirmed: true } : {}) };
-    });
+    const windows = pageWindows(entry.windows, invalid);
     for (const tag of new Set(entry.matches)) byTag.set(tag, byTag.has(tag) ? null : windows);
     cards.push({ matches: [...new Set(entry.matches)], label: entry.label?.trim() ?? null, team: entry.team === true, windows });
   }
-  return { readAt: Date.parse(usage.readAt), windows: byTag, cards };
+  // Issue #871: cards that are no account anywhere. One this daemon does not
+  // know or cannot read is left out, so it never costs the other cards.
+  const planCards = [];
+  if (usage.planCards !== undefined && (!Array.isArray(usage.planCards) || usage.planCards.length > 50)) invalid();
+  for (const entry of usage.planCards ?? []) {
+    if (!PLAN_CARD_PROVIDERS.has(entry?.provider) || typeof entry.id !== 'string' || !/^[0-9a-f]{24}$/.test(entry.id)
+      || !shortText(entry.label) || !(entry.plan === undefined || shortText(entry.plan))
+      || !(entry.problem === undefined || shortText(entry.problem))
+      || !Array.isArray(entry.windows) || entry.windows.length > 12) continue;
+    let windows;
+    try { windows = pageWindows(entry.windows, invalid); } catch { continue; }
+    planCards.push({ provider: entry.provider, id: entry.id, label: entry.label.trim(), plan: entry.plan ?? null, problem: entry.problem ?? null,
+      email: typeof entry.email === 'string' && /^[^\s@]{1,64}@[^\s@]{1,64}$/.test(entry.email) ? entry.email : null, windows });
+  }
+  return { readAt: Date.parse(usage.readAt), windows: byTag, cards, planCards };
+}
+
+const PLAN_CARD_PROVIDERS = new Set(['codex', 'google']);
+const shortText = (s) => typeof s === 'string' && !!s.trim() && [...s].length <= 64 && !s.includes('@');
+
+function pageWindows(windows, invalid) {
+  return windows.map((w) => {
+    if (!w || typeof w.scope !== 'string' || !w.scope.trim() || w.scope.length > 64
+      || typeof w.usedPercent !== 'number' || !(w.usedPercent >= 0 && w.usedPercent <= 100)
+      || !(w.resetsAt === null || isIso8601Timestamp(w.resetsAt))
+      || !isIso8601Timestamp(w.observedAt)
+      || !(w.source === null || (typeof w.source === 'string' && w.source.length <= 64))) invalid();
+    return { scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, observedAt: w.observedAt, source: w.source,
+      ...(w.unconfirmed === true ? { unconfirmed: true } : {}) };
+  });
 }
 
 /// One page window as a usage row: the page's reading, named by its source
@@ -1155,6 +1178,8 @@ export class ModelDeckService {
     this.poolHubFailed = false;
     this.poolHubPool = null;
     this.poolHubUsage = null;
+    this.poolHubOpened = false;
+    this.poolHubRefreshing = false;
     this.yieldToServeLoop = options.yieldToServeLoop
       || (() => new Promise((resolve) => setImmediate(resolve)));
     this.logUsageSnapshotPrune = options.logUsageSnapshotPrune
@@ -1830,11 +1855,30 @@ export class ModelDeckService {
     this.poolHubFailed = false;
     this.poolHubPool = null;
     this.poolHubUsage = null;
+    this.poolHubRefreshing = false;
     this.poolHubUrl = url;
     if (url) void this.readPoolHub();
   }
 
-  async readPoolHub() {
+  /// Issue #873: a person opened this Mac's deck. The usage page is told, since
+  /// it reads Google's limits only then; the minute poll never says so. True
+  /// while the page is still reading.
+  async deckOpened() {
+    if (!this.poolHubUrl) return { refreshing: false };
+    this.poolHubOpened = true;
+    await this.readPoolHub();
+    // A read already on its way had left without the note, so send it now.
+    if (this.poolHubOpened) await this.readPoolHub();
+    return { refreshing: this.poolHubRefreshing };
+  }
+
+  /// One read at a time; a second caller waits for the one on its way.
+  readPoolHub() {
+    if (!this.poolHubRequest) this.poolHubReading = this.readPoolHubNow();
+    return this.poolHubReading;
+  }
+
+  async readPoolHubNow() {
     const url = this.poolHubUrl;
     const current = () => {
       const settings = this.store.getSettings();
@@ -1845,6 +1889,9 @@ export class ModelDeckService {
     this.poolHubTimer = null;
     const controller = new AbortController();
     this.poolHubRequest = controller;
+    const opened = this.poolHubOpened;
+    this.poolHubOpened = false;
+    this.poolHubRefreshing = false;
     this.poolHubStatus.lastAttemptAt = new Date(this.now()).toISOString();
     const timeout = this.setTimeout(() => controller.abort(), 10_000);
     timeout?.unref?.();
@@ -1859,6 +1906,7 @@ export class ModelDeckService {
         // browser address only (CodeRabbit, PR #794).
         const response = await this.poolHubFetch(new URL('/api/status', url).toString(), {
           method: 'GET', redirect: 'error', credentials: 'omit', signal: controller.signal,
+          ...(opened ? { headers: { 'X-ModelDeck-Opened': '1' } } : {}),
         });
         if (controller.signal.aborted || !response.ok || !response.body) {
           void response.body?.cancel().catch(() => {});
@@ -1895,15 +1943,16 @@ export class ModelDeckService {
         const pool = data.pool === undefined ? null : parsePoolHubRecord(data.pool);
         // Issue #836: the same holds for the page's usage block.
         const usage = data.usage === undefined ? null : parsePoolHubUsage(data.usage);
-        return { ok: data.sources.some((source) => source.ok ?? source.reachable), pool, usage };
+        return { ok: data.sources.some((source) => source.ok ?? source.reachable), pool, usage, refreshing: data.refreshing === true };
       };
-      const { ok, pool, usage } = await Promise.race([read(), aborted]);
+      const { ok, pool, usage, refreshing } = await Promise.race([read(), aborted]);
       if (this.poolHubRequest !== controller || !current()) return;
       this.poolHubStatus.lastAnsweredAt = new Date(this.now()).toISOString();
       this.poolHubStatus.lastReadOk = ok;
       // A hub clock running ahead cannot make a record outlive its receipt.
       this.poolHubPool = pool && { ...pool, readAt: Math.min(pool.readAt, this.now()) };
       this.poolHubUsage = usage && { ...usage, readAt: Math.min(usage.readAt, this.now()) };
+      this.poolHubRefreshing = refreshing;
       this.recordPoolHubFailure(!ok);
     } catch {
       if (this.poolHubRequest === controller && current()) {
@@ -1923,7 +1972,7 @@ export class ModelDeckService {
             if (this.poolHubTimer !== timer) return;
             this.poolHubTimer = null;
             void this.readPoolHub();
-          }, POOL_HUB_POLL_MS);
+          }, this.poolHubRefreshing ? POOL_HUB_SOON_MS : POOL_HUB_POLL_MS);
           this.poolHubTimer = timer;
           this.poolHubTimer?.unref?.();
         }
@@ -1988,15 +2037,23 @@ export class ModelDeckService {
     const matched = new Set(accounts.map((a) => poolHubMatch(hub, a)).filter(Boolean));
     // Two cards can share a first tag (#869 review); a suffix keeps ids unique.
     const ids = new Set();
-    return hub.cards.filter((card) => !matched.has(card.windows)).map((card) => {
-      const base = `page:${card.matches[0].slice(0, 12)}`;
+    const rowsOf = (id, windows) => dropLeftBehind(windows.filter((w) => Date.parse(w.observedAt) <= this.now() + 5 * 60_000)
+      .map((w) => poolHubRow(id, w.scope, w)), this.now());
+    const unique = (base) => {
       let id = base;
       for (let n = 2; ids.has(id); n++) id = `${base}:${n}`;
       ids.add(id);
-      const rows = card.windows.filter((w) => Date.parse(w.observedAt) <= this.now() + 5 * 60_000)
-        .map((w) => poolHubRow(id, w.scope, w));
-      return { id, provider: 'claude', label: card.label ?? 'Usage page card', team: card.team, usage: dropLeftBehind(rows, this.now()) };
+      return id;
+    };
+    const claude = hub.cards.filter((card) => !matched.has(card.windows)).map((card) => {
+      const id = unique(`page:${card.matches[0].slice(0, 12)}`);
+      return { id, provider: 'claude', label: card.label ?? 'Usage page card', team: card.team, usage: rowsOf(id, card.windows) };
     });
+    // #871: the page's own cards, listed whole and never matched to an account.
+    return [...claude, ...hub.planCards.map((card) => {
+      const id = unique(`page:${card.provider}:${card.id.slice(0, 12)}`);
+      return { id, provider: card.provider, label: card.label, team: false, ...(card.plan ? { plan: card.plan } : {}), ...(card.problem ? { problem: card.problem } : {}), ...(card.email ? { email: card.email } : {}), usage: rowsOf(id, card.windows) };
+    })];
   }
 
   withPoolHubUsage(usage, accounts) {

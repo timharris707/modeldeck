@@ -17,7 +17,8 @@ struct ProviderIconTests {
         // scripts/generate-grok-provider-icon.swift. Listing it here puts it
         // under every bundle-shape tripwire below.
         #expect(ProviderIcons.resourceBaseName(for: .grok) == "provider-grok")
-        #expect(ProviderIcons.bundledProviders == [.claude, .codex, .grok])
+        #expect(ProviderIcons.resourceBaseName(for: .google) == "provider-google")
+        #expect(ProviderIcons.bundledProviders == [.claude, .codex, .google, .grok])
     }
 
     @Test func iconsLoadWithEveryDeclaredPixelSize() {
@@ -63,6 +64,7 @@ struct ProviderIconTests {
     // structural assertions above would pass with duplicated or wrong RGBA
     // artwork). Claude/Codex digests are the shipped PNGs extracted from
     // Claude.app 1.24012.0 / ChatGPT.app 26.715.70719 (see issue #103);
+    // Google digests are Gemini.app 1.144.7's icon (issue #873);
     // Grok digests are the scripts/generate-grok-provider-icon.swift render.
     // Regenerating the assets is expected to update them deliberately.
     private static let expectedDigests: [String: String] = [
@@ -72,6 +74,9 @@ struct ProviderIconTests {
         "provider-codex-32": "c6ca70e636afdf954a9d2ab2c8c7212f390f0d4b9fa9f98e9d654b1119bad1f3",
         "provider-codex-64": "78da8368337ce1f49cbcde8b8112864e3644ef563f777ed7677bdfee7f8725f5",
         "provider-codex-128": "fee4f7a7a68187fa61d00789751ad9f160a40ca2b0a194492cff88353a9d9c5a",
+        "provider-google-32": "9ce862ab976ad47d1091c7dbdc0d2d6427f39925dd886fbd844b8b8662c32300",
+        "provider-google-64": "2c0a08934866cd58e07a2fecc35567180486c7687c4610af1e311a7f6684a73b",
+        "provider-google-128": "dcef3e001fb578236888fc5a40ca81fa915147908ba5fce78aaba6949b622daa",
         "provider-grok-32": "817693bc0aca7550f1d13187663d32c7e558226dfa621d8474595a85b2aeb216",
         "provider-grok-64": "f1d72e48141f6938908e29173cdebdad43e3085ab286a9d91ec75f101689ba34",
         "provider-grok-128": "ad4992a4e980ab6c65acd3a8676b1f260ad2053cb2f1dcbbc8fa1a81787ddea4",

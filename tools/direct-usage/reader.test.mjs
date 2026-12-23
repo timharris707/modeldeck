@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  collect, readFolders, readEntryFolders, readingsFromLine, activityFromLine, KEEP_MS, MAX_READINGS,
+  collect, readFolders, readEntryFolders, readingsFromLine, activityFromLine, codexReadingsFromLine, KEEP_MS, MAX_READINGS,
 } from './reader.mjs';
 
 const READER = fileURLToPath(new URL('./reader.mjs', import.meta.url));
@@ -327,4 +327,96 @@ test('TRIPWIRE fable-week-from-t3: the second weekly window becomes the Fable we
   ]);
   const deck = withDirect({ accounts: [], usage: [] }, out);
   assert.deepEqual(deck.usage.map((u) => [u.scope, u.detail]), [['weekly', {}], ['Fable weekly', { unconfirmed: true }]]);
+});
+
+// ---------- #871: Codex's own session files ----------
+
+const WEEK_END = 1795593600;
+const codexLine = (at, used, extra = {}) => JSON.stringify({ timestamp: at, type: 'event_msg', payload: { type: 'token_count', info: null,
+  rate_limits: { limit_id: 'codex', limit_name: null, primary: { used_percent: used, window_minutes: 10080, resets_at: WEEK_END }, secondary: null, plan_type: 'pro', ...extra } } });
+const metaLine = (at, extra = {}) => JSON.stringify({ timestamp: at, type: 'session_meta', payload: { id: 'x', timestamp: at, ...extra } });
+
+function codexFixture() {
+  const f = fixture();
+  const homeOf = (name) => path.join(f.home, 'codex-profiles', name);
+  fs.writeFileSync(f.paths.t3Settings, JSON.stringify({ providerInstances: {
+    codex: { driver: 'codex', enabled: true },
+    'codex-main': { driver: 'codex', enabled: true, config: { homePath: homeOf('main') } },
+    'codex-closed': { driver: 'codex', enabled: true, environment: [{ name: 'CODEX_HOME', value: homeOf('closed') }] },
+    'codex-pool': { driver: 'codex', enabled: false, config: { homePath: homeOf('pool') } },
+    'claude-alpha': { driver: 'claudeAgent', enabled: true, config: { homePath: path.join(f.home, '.claude-accounts', 'alpha') } },
+  } }));
+  const session = (name, file, lines, mtime = NOW) => {
+    const p = path.join(homeOf(name), 'sessions', '2026', '11', '19', `rollout-${file}.jsonl`);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.appendFileSync(p, `${lines.join('\n')}\n`);
+    fs.utimesSync(p, mtime / 1000, mtime / 1000);
+    return p;
+  };
+  return { ...f, homeOf, session, codex: (opts = {}) => collect({ paths: f.paths, now: NOW, codex: true, ...opts }).codex };
+}
+
+test('TRIPWIRE codex-from-session-files: switched-on homes with a reading only; the sign-in file is never opened', (t) => {
+  const { homeOf, session, codex, paths } = codexFixture();
+  session('main', 'a', [metaLine('2026-11-19T17:00:00Z'), codexLine('2026-11-19T17:01:00Z', 20), codexLine('2026-11-19T17:05:00Z', 21)]);
+  session('pool', 'b', [codexLine('2026-11-19T18:00:00Z', 77)]);
+  // A closed account: still switched on in T3, last used weeks ago.
+  session('closed', 'c', [codexLine('2026-10-20T18:00:00Z', 99)], NOW - KEEP_MS - 1000);
+  fs.writeFileSync(path.join(homeOf('main'), 'auth.json'), 'not json');
+  const opened = [];
+  for (const fn of ['openSync', 'readFileSync']) {
+    const real = fs[fn];
+    t.mock.method(fs, fn, (p, ...rest) => { opened.push(String(p)); return real(p, ...rest); });
+  }
+  assert.deepEqual(codex(), [{ folder: 'main', plan: 'pro', readings: [
+    { scope: 'weekly', usedPercent: 20, resetsAt: new Date(WEEK_END * 1000).toISOString(), observedAt: '2026-11-19T17:01:00.000Z', plan: 'pro' },
+    { scope: 'weekly', usedPercent: 21, resetsAt: new Date(WEEK_END * 1000).toISOString(), observedAt: '2026-11-19T17:05:00.000Z', plan: 'pro' },
+  ] }]);
+  assert.ok(opened.some((p) => p.includes('rollout-a')));
+  assert.equal(opened.some((p) => p.endsWith('auth.json')), false);
+  assert.equal('codex' in collect({ paths, now: NOW }), false, 'only when asked');
+});
+
+test('TRIPWIRE codex-fork-copies: a forked session\'s restamped history never passes for a new reading', () => {
+  const { session, codex } = codexFixture();
+  session('main', 'old', [metaLine('2026-11-19T10:00:00Z'), codexLine('2026-11-19T10:01:00Z', 5), codexLine('2026-11-19T12:00:00Z', 30)]);
+  const start = '2026-11-19T18:00:00.000Z';
+  session('main', 'fork', [metaLine(start, { forked_from_id: 'old' }), metaLine('2026-11-19T10:00:00Z'), codexLine('2026-11-19T18:00:00.500Z', 5)]);
+  assert.deepEqual(codex()[0].readings.map((r) => [r.usedPercent, r.observedAt.slice(11, 16)]), [[5, '10:01'], [30, '12:00']]);
+  // Its own first reply counts, also when a later run reads it.
+  session('main', 'fork', [codexLine('2026-11-19T18:01:00Z', 31)]);
+  assert.equal(codex()[0].readings.at(-1).usedPercent, 31);
+});
+
+test('codex: later runs read only new bytes, and an idle account keeps its last reading for 8 days', () => {
+  const { session, codex, paths } = codexFixture();
+  const file = session('main', 'a', [codexLine('2026-11-19T17:01:00Z', 20), codexLine('2026-11-19T17:05:00Z', 21)]);
+  codex();
+  const size = fs.statSync(file).size;
+  assert.equal(Object.values(JSON.parse(fs.readFileSync(paths.cacheFile, 'utf8')).codex)[0].files[path.join('2026', '11', '19', 'rollout-a.jsonl')].offset, size);
+  // Codex compresses old sessions; the saved reading outlives the file.
+  fs.rmSync(file);
+  assert.deepEqual(codex({ now: NOW + 7 * 86_400_000 })[0].readings.map((r) => r.usedPercent), [20, 21]);
+  assert.deepEqual(codex({ now: NOW + 9 * 86_400_000 }), [], 'then its card goes, so a closed account leaves the page');
+});
+
+test('TRIPWIRE codex-resaved-limits: limits saved again after one of their windows ended are not a reading (#872 review)', () => {
+  const { session, codex } = codexFixture();
+  const both = (at, used, ends) => codexLine(at, 0, { primary: { used_percent: used, window_minutes: 300, resets_at: Date.parse(ends) / 1000 }, secondary: { used_percent: 14, window_minutes: 10080, resets_at: WEEK_END } });
+  session('main', 'a', [both('2026-11-19T11:00:00Z', 38, '2026-11-19T12:00:00Z'), both('2026-11-19T17:00:00Z', 38, '2026-11-19T12:00:00Z')]);
+  assert.deepEqual(codex()[0].readings.map((r) => [r.scope, r.observedAt.slice(11, 16)]), [['5-hour', '11:00'], ['weekly', '11:00']]);
+});
+
+test('codex: window names follow their length; a separate model limit carries its name; junk is skipped', () => {
+  const at = '2026-11-19T17:00:00Z';
+  const both = { primary: { used_percent: 3, window_minutes: 299, resets_at: WEEK_END }, secondary: { used_percent: 104, window_minutes: 10079, resets_at: WEEK_END } };
+  assert.deepEqual(codexReadingsFromLine(codexLine(at, 0, both)).map((r) => [r.scope, r.usedPercent]), [['5-hour', 3], ['weekly', 100]]);
+  assert.deepEqual(codexReadingsFromLine(codexLine(at, 7, { limit_name: 'Sample-Spark' })).map((r) => r.scope), ['Sample-Spark weekly']);
+  assert.deepEqual(codexReadingsFromLine(codexLine(at, 0, { primary: { used_percent: 0, window_minutes: 0 } })), []);
+  assert.deepEqual(codexReadingsFromLine(codexLine('not a time', 5)), []);
+  const [odd] = codexReadingsFromLine(codexLine(at, 5, { primary: { used_percent: 5, window_minutes: 10080, resets_at: WEEK_END * 1000 }, plan_type: ' ' }));
+  assert.deepEqual([odd.resetsAt, odd.plan], [null, null], 'a reset past year 9999 or a blank plan is none (#872 review)');
+  assert.deepEqual(codexReadingsFromLine(JSON.stringify({ timestamp: at, payload: { type: 'token_count', rate_limits: null } })), []);
+  // Conversation text that quotes such an event is not one.
+  assert.deepEqual(codexReadingsFromLine(JSON.stringify({ timestamp: at, payload: { type: 'message', "rate_limits": { primary: { used_percent: 9, window_minutes: 10080 } }, text: '"token_count"' } })), []);
 });

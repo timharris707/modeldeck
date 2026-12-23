@@ -111,7 +111,7 @@ public struct ToolsProbeResponse: Codable, Equatable, Sendable {
         switch provider {
         case .claude: return tools.claude
         case .codex: return tools.codex
-        case .grok: return nil
+        case .google, .grok: return nil
         }
     }
 }

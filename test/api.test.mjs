@@ -417,6 +417,9 @@ test('health, scan, account, mapping, launch, and refresh APIs work together', a
 
   result = await request(fixture, '/api/refresh', { method: 'POST', body: '{}' });
   assert.equal(result.body.claude.ok, true);
+  // #873: a Mac with no usage page asks nobody.
+  result = await request(fixture, '/api/deck/opened', { method: 'POST', body: '{}' });
+  assert.deepEqual(result.body, { refreshing: false });
 
   const state = (await request(fixture, '/api/state')).body;
   const claude = state.accounts.find((account) => account.provider === 'claude');

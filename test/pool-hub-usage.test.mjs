@@ -127,6 +127,7 @@ function fixture(t) {
   }
   return {
     store, service, accounts, weekly, advance,
+    nextRead: () => service.poolHubTimer.due - now,
     setReply: (fn) => { reply = fn; },
     goRemote: async () => { store.saveSettings({ proxyRole: 'remote', poolHubUrl: HUB }); service.startAutoRefresh(); await flush(); },
   };
@@ -346,4 +347,77 @@ test('a window 6 hours behind the account\'s fresh newest reading is dropped; an
   const scopes = (id) => (d.service.state().then((v) => v.usage.filter((u) => u.accountId === id).map((u) => u.scope).sort()));
   assert.deepEqual(await scopes(d.accounts.click.id), ['weekly'], 'the page\'s fresh weekly hides the 10-hour-old Fable weekly');
   assert.deepEqual(await scopes(old.id), ['5-hour', 'weekly'], 'nothing fresh, so nothing dropped');
+});
+
+// #871: the page's Codex card reaches the deck as a Codex card, and one bad or
+// unknown entry is handled without mixing it into the Claude cards.
+const planCard = (extra = {}) => ({ provider: 'codex', id: 'a'.repeat(24), label: 'Sample Plan', plan: 'Pro',
+  windows: [{ scope: 'weekly', usedPercent: 21, resetsAt: RESET, observedAt: ago(60_000), source: 'Linux · Codex' }], ...extra });
+
+test('TRIPWIRE codex-card-on-the-deck: a page plan card is listed under its own provider, read-only', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  status.usage.planCards = [planCard(), planCard({ provider: 'some-later-provider', id: 'not an id' })];
+  d.setReply(async () => new Response(JSON.stringify(status)));
+  await d.goRemote();
+  const value = await d.service.state();
+  assert.deepEqual(value.pageCards.map(({ usage, ...c }) => [c, usage.map((u) => [u.accountId === c.id, u.scope, u.remainingPercent, u.hubSource])]), [[
+    { id: `page:codex:${'a'.repeat(12)}`, provider: 'codex', label: 'Sample Plan', team: false, plan: 'Pro' }, [[true, 'weekly', 79, 'Linux · Codex']],
+  ]], 'a provider this daemon does not know is left out');
+  assert.equal(value.accounts.some((a) => a.provider === 'codex'), false, 'registers no account, so nothing runs codex');
+  assert.equal((await d.weekly()).click.used, 40, 'the Claude cards are unchanged');
+});
+
+test('TRIPWIRE codex-bad-card-stays-alone: a malformed plan card is left out and costs no other card (#872 review)', async (t) => {
+  for (const bad of [{ id: 'x' }, { label: 'someone@example.invalid' }, { plan: ' ' }, { windows: [{ scope: 'weekly', usedPercent: 101 }] },
+    { windows: [{ scope: 'weekly', usedPercent: 21, resetsAt: '+058942-11-21T00:00:00.000Z', observedAt: ago(60_000), source: null }] }]) {
+    const d = fixture(t);
+    const status = JSON.parse(await pageStatusBody());
+    status.usage.planCards = [null, planCard(bad), planCard(), planCard()];
+    d.setReply(async () => new Response(JSON.stringify(status)));
+    await d.goRemote();
+    const first = `page:codex:${'a'.repeat(12)}`;
+    assert.deepEqual((await d.service.state()).pageCards.map((c) => c.id), [first, `${first}:2`], JSON.stringify(bad));
+    assert.equal((await d.weekly()).click.used, 40);
+  }
+});
+
+// #873: the Google card, and the "a person opened the deck" note it depends on.
+test('TRIPWIRE google-opened-note: only an opened deck tells the page, and a coming reading is fetched soon after', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  const notes = [];
+  let refreshing = false;
+  d.setReply(async (_url, options) => { notes.push(options.headers?.['X-ModelDeck-Opened'] ?? null); return new Response(JSON.stringify({ ...status, ...(refreshing ? { refreshing } : {}) })); });
+  assert.deepEqual(await d.service.deckOpened(), { refreshing: false }, 'a Mac with no usage page asks nobody');
+  await d.goRemote();
+  await d.service.state();
+  await d.service.readPoolHub();
+  assert.deepEqual(notes, [null, null], 'polls and state reads never say so');
+  assert.deepEqual(await d.service.deckOpened(), { refreshing: false });
+  refreshing = true;
+  assert.deepEqual(await d.service.deckOpened(), { refreshing: true });
+  assert.equal(d.nextRead(), 5_000, 'the next read comes soon');
+  refreshing = false;
+  await d.service.readPoolHub();
+  assert.deepEqual(notes, [null, null, '1', '1', null], 'said once per open');
+  assert.equal(d.nextRead(), 60_000);
+  void d.service.readPoolHub();
+  await d.service.deckOpened();
+  assert.deepEqual(notes.slice(5), [null, '1'], 'opened during a poll: said right after it, not a minute later');
+});
+
+test('google card: listed under Google with its plan and what went wrong', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  status.usage.planCards = [planCard({ provider: 'google', label: 'Google AI', plan: 'Ultra', problem: 'Google’s program is signed out', email: 'sample@example.invalid' }),
+    planCard({ provider: 'google', id: 'b'.repeat(24), email: 'no email' }),
+    { provider: 'google', id: 'c'.repeat(24), label: 'Google AI', plan: 'Ultra', problem: 'Google’s program isn’t installed here', windows: [] }];
+  d.setReply(async () => new Response(JSON.stringify(status)));
+  await d.goRemote();
+  const [{ usage, ...card }, second, neverRead] = (await d.service.state()).pageCards;
+  assert.equal('email' in second, false, 'anything but an email is dropped');
+  assert.deepEqual([neverRead.problem, neverRead.usage], ['Google’s program isn’t installed here', []], 'a card never read yet keeps its reason (#874 review)');
+  assert.deepEqual(card, { id: `page:google:${'a'.repeat(12)}`, provider: 'google', label: 'Google AI', team: false, plan: 'Ultra', problem: 'Google’s program is signed out', email: 'sample@example.invalid' });
+  assert.equal(usage[0].remainingPercent, 79);
 });

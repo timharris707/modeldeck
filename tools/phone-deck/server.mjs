@@ -6,7 +6,8 @@
 // and, on the pool host, each member's weight and sign-in state under a
 // one-way identity tag for remote Macs' decks (#827).
 // Identity fields are omitted and sensitive display-text patterns are redacted
-// (see README). No provider calls, refreshes, sign-ins or credential writes.
+// (see README). No provider calls, refreshes, sign-ins or credential writes,
+// except Google's own usage command when Model Deck is opened (google-usage.mjs).
 //
 //   node tools/phone-deck/server.mjs            (binds 127.0.0.1:3871)
 //   PORT=3871 HOSTS=127.0.0.1 node .../server.mjs
@@ -17,10 +18,11 @@ import { realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { isIP } from 'node:net';
 import { validateConfig } from './config.mjs';
-import { claudeUsageTags, poolCredentialDetail, poolMemberTag } from '../../src/pool-member-tag.mjs';
+import { claudeUsageTags, planCardTag, poolCredentialDetail, poolMemberTag } from '../../src/pool-member-tag.mjs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collect as collectDirect } from '../direct-usage/reader.mjs';
+import { createGoogleUsage } from './google-usage.mjs';
 
 const PORT = Number(process.env.PORT || 3871);
 const HOSTS = (process.env.HOSTS || '127.0.0.1').split(',').map((h) => h.trim()).filter(Boolean);
@@ -35,6 +37,7 @@ const FORECAST_TTL = 5 * 60_000;
 const HISTORY_TTL = 10 * 60_000;
 const M5_RETRY = 2 * 60_000;       // after a failed M5 read, wait this long before trying again
 const LEFT_BEHIND = 6 * 3_600_000; // #864: a window this much older than the card's newest is dropped
+const SAME_RESET = 60_000;         // one window's reset can differ by a second between readings
 const STALE_AFTER = 10 * 60_000;   // Mac app: 2x its 5-minute fallback refresh interval
 export const DOWN_AFTER = 5 * 60_000;     // one slow answer isn't "asleep": banner only after this long without a good read
 
@@ -201,20 +204,29 @@ const machineList = (machines) => twoMac(machines) ? [machines.M5, machines.M1] 
 // into its daemon state. A folder whose account the daemon already knows
 // (same Claude account uuid) feeds that account; any other folder becomes an
 // account of its own, named after the folder.
-export function withDirect(state, direct) {
-  if (!direct) return state;
+// `google` (#873) is this machine's Google plan, a card of its own.
+export function withDirect(state, direct, google = null) {
+  if (!direct && !google) return state;
   const accounts = [...(state?.accounts || [])];
   const usage = [...(state?.usage || [])];
-  for (const f of direct.folders || []) {
+  if (google) {
+    accounts.push({ id: 'google', provider: 'google', label: 'Google AI', enabled: true, directFolder: true, problem: google.problem, email: google.email, metadata: { plan: google.plan } });
+    for (const r of google.readings) usage.push({ accountId: 'google', ...r, via: 'Google', detail: {} });
+  }
+  for (const f of direct?.folders || []) {
     // #859: a Team seat shares its account id with the person's personal plan.
     // ModelDeck's own accounts are personal plans, so a Team folder never
     // joins one; it is its own card, keyed by account id and organization.
     const at = f.team ? -1 : accounts.findIndex((a) => a.enabled && normProvider(a.provider) === 'claude'
-      && !a.metadata?.claudeTeamOrganizationUuid && a.metadata?.claudeAccountUuid === f.accountUuid);
+      && !a.metadata?.claudeTeamOrganizationUuid && (a.metadata?.claudeAccountUuid
+        ? a.metadata.claudeAccountUuid === f.accountUuid
+        // The daemon may not know an account's id yet; then its name decides,
+        // as between machines. Otherwise the folder made a second, empty card.
+        : normLabel(a.label) === normLabel(f.folder)));
     let id;
     if (at >= 0) {
       id = accounts[at].id;
-      accounts[at] = { ...accounts[at], directFolder: true };
+      accounts[at] = { ...accounts[at], directFolder: true, metadata: { ...accounts[at].metadata, claudeAccountUuid: f.accountUuid } };
     } else {
       id = `direct:${f.folder}`;
       accounts.push({
@@ -225,9 +237,19 @@ export function withDirect(state, direct) {
         },
       });
     }
-    for (const r of direct.readings || []) {
+    for (const r of direct?.readings || []) {
       if (r.folder !== f.folder) continue;
       usage.push({ accountId: id, scope: r.scope, usedPercent: r.usedPercent, resetsAt: r.resetsAt, observedAt: r.observedAt, via: r.source === 'terminal' ? 'Terminal' : 'T3', detail: r.unconfirmed ? { unconfirmed: true } : {} });
+    }
+  }
+  // #871: a Codex home's own session readings are a card of their own. It takes
+  // the spelling of a same-named account here ("LoanMeld", not "loanmeld").
+  for (const c of direct?.codex || []) {
+    const id = `codex:${c.folder}`;
+    const label = accounts.find((a) => normLabel(a.label) === normLabel(c.folder))?.label ?? c.folder;
+    accounts.push({ id, provider: 'codex', label, enabled: true, directFolder: true, metadata: { codexPlan: c.plan } });
+    for (const r of c.readings) {
+      usage.push({ accountId: id, scope: r.scope, usedPercent: r.usedPercent, resetsAt: r.resetsAt, observedAt: r.observedAt, via: 'Codex', detail: {} });
     }
   }
   return { ...state, accounts, usage };
@@ -283,9 +305,27 @@ export function weightOf(account) {
   return account.proxyPool === 'member' ? account.proxyWeight ?? null : null;
 }
 
+// #871: Codex can save an old limit under a new time (a long or interrupted
+// turn). Within one window use never falls and a reset never moves back, so a
+// reading that says so within 6 hours of a better one is left out. After 6 hours
+// it is believed: a plan change or a granted reset looks the same.
+function overtaken(u, rows) {
+  const at = Date.parse(u.observedAt);
+  return rows.some((b) => {
+    const before = at - Date.parse(b.observedAt);
+    const later = Date.parse(b.resetsAt) - Date.parse(u.resetsAt);
+    return windowTitle(b.scope) === windowTitle(u.scope) && before > 0 && before <= LEFT_BEHIND
+      && (later > SAME_RESET || (Math.abs(later) <= SAME_RESET && b.usedPercent > u.usedPercent));
+  });
+}
+
+const codexRowsOf = (acct, machines) => [...acct.from].flatMap(([mname, a]) => (machines[mname].state.usage || [])
+  .filter((u) => u.accountId === a.id && u.via === 'Codex'));
+
 export function buildAccount(acct, idx, now, machines) {
   // Freshest reading per window across both machines.
   const best = new Map();
+  const codexRows = codexRowsOf(acct, machines);
   for (const [mname, a] of acct.from) {
     for (const u of machines[mname].state.usage || []) {
       // A daemon reading this page shows its readings back as 'pool-hub' rows
@@ -293,6 +333,7 @@ export function buildAccount(acct, idx, now, machines) {
       // One naming this machine is its own reading, which the daemon swapped for
       // the page's equal copy (#848); dropping it erased the window (#850).
       if (u.accountId !== a.id || (u.source === 'pool-hub' && u.hubSource !== mname)) continue;
+      if (u.via === 'Codex' && overtaken(u, codexRows)) continue;
       const obs = Date.parse(u.observedAt);
       // Equivalent scope names ('week', 'weekly') are one window (#834 review).
       const key = knownTitle(u.scope) ?? u.scope;
@@ -396,6 +437,8 @@ export function buildAccount(acct, idx, now, machines) {
       feeds,
       machines: perMachine.map((p) => ({ name: p.name, signIn: p.state, text: p.text })),
       signIn: anyOk ? null : { text: lead?.text || 'Sign in needed', state: lead?.state || 'needed' },
+      // #873: why the reading could not be renewed; the last good one stays.
+      ...(problemOf(acct) ? { problem: problemOf(acct) } : {}),
       renewedAt: iso(renewedAt),
       forecast: forecast && { ...forecast, dryAt: iso(forecast.dryAt), resetsAt: iso(forecast.resetsAt) },
       history: null,
@@ -408,7 +451,35 @@ export function buildAccount(acct, idx, now, machines) {
       rows: weekly.direct ? directRows(acct, machines, weekly) : null,
     } : null,
     _usage: acct.provider === 'claude' ? hubUsageOf(acct, windows) : null,
+    // A Google card that has never been read still says why (#874 review).
+    _plan: (['codex', 'google'].includes(acct.provider) && windows.some((w) => w.direct)) || (acct.provider === 'google' && problemOf(acct))
+      ? planCardOf(acct, windows) : null,
   };
+}
+
+// #868: a card's name for remote Macs. A name that looks like an email stays home.
+// The whole name is checked before the cut, so no part of an email goes out.
+function cardLabel(acct) {
+  const fullLabel = typeof acct.label === 'string' ? acct.label.trim() : '';
+  // Cut by code point, so an emoji is never split in half (#869 review).
+  return fullLabel.includes('@') ? '' : [...fullLabel].slice(0, 64).join('');
+}
+
+const problemOf = (acct) => [...acct.from.values()].find((a) => a.problem)?.problem ?? null;
+
+const hubWindows = (windows) => windows.filter((w) => !w.spend && w.remaining != null).slice(0, 12).map((w) => ({
+  scope: w.scope, usedPercent: round1(100 - w.remaining), resetsAt: iso(w.resetsAt),
+  ...(w.unconfirmed ? { unconfirmed: true } : {}),
+  observedAt: iso(w.observedAt), source: w.src,
+}));
+
+// #871: a card that is no account on any Mac, for remote Macs to list as it is.
+function planCardOf(acct, windows) {
+  const label = cardLabel(acct);
+  const shown = hubWindows(windows);
+  if (!label || !(shown.length || problemOf(acct))) return null;
+  const plan = planLabel([...acct.from.values()][0]?.metadata);
+  return { provider: acct.provider, id: planCardTag(acct.provider, normLabel(label)), label, ...(plan ? { plan } : {}), ...(problemOf(acct) ? { problem: problemOf(acct) } : {}), windows: shown };
 }
 
 // #836: a Claude card's readings for remote Macs' decks, named only by
@@ -421,31 +492,26 @@ function hubUsageOf(acct, windows) {
       : claudeUsageTags(a.identity, a.metadata?.claudeAccountUuid);
     for (const tag of tags) matches.add(tag);
   }
-  const shown = windows.filter((w) => !w.spend && w.remaining != null);
+  const shown = hubWindows(windows);
   if (!matches.size || matches.size > 8 || !shown.length) return null;
-  // #868: the card's name and Team flag, so a Mac with no account for this
-  // card can still list it. A name that looks like an email stays home.
-  // The whole name is checked before the cut, so no part of an email goes out.
-  const fullLabel = typeof acct.label === 'string' ? acct.label.trim() : '';
-  // Cut by code point, so an emoji is never split in half (#869 review).
-  const label = fullLabel.includes('@') ? '' : [...fullLabel].slice(0, 64).join('');
+  const label = cardLabel(acct);
   return {
     matches: [...matches],
+    // #868: the card's name and Team flag, so a Mac with no account for this
+    // card can still list it.
     ...(label ? { label } : {}),
     ...(acct.team ? { team: true } : {}),
-    windows: shown.slice(0, 12).map((w) => ({
-      scope: w.scope, usedPercent: round1(100 - w.remaining), resetsAt: iso(w.resetsAt),
-      ...(w.unconfirmed ? { unconfirmed: true } : {}),
-      observedAt: iso(w.observedAt), source: w.src,
-    })),
+    windows: shown,
   };
 }
 
 function directRows(acct, machines, weekly) {
   const rows = [];
+  const codexRows = codexRowsOf(acct, machines);
   for (const [mname, a] of acct.from) {
     for (const u of machines[mname].state.usage || []) {
-      if (u.via && u.accountId === a.id && windowTitle(u.scope) === weekly.title && Date.parse(u.resetsAt) === weekly.resetsAt) {
+      if (u.via === 'Codex' && overtaken(u, codexRows)) continue; // the card left it out too
+      if (u.via && u.accountId === a.id && windowTitle(u.scope) === weekly.title && Math.abs(Date.parse(u.resetsAt) - weekly.resetsAt) <= SAME_RESET) {
         rows.push({ bucketStart: u.observedAt, lastUsedPercent: u.usedPercent });
       }
     }
@@ -538,7 +604,9 @@ export function buildDeck(machines, now, { pool = {}, histories = new Map(), gen
 
   const hubPool = hubPoolOf(machines);
   const usageCards = built.map((b) => b._usage).filter(Boolean);
-  return displaySafe({
+  // #871: apart from `accounts`, which app 1.1.28 and older show as Claude cards.
+  const planCards = built.map((b) => b._plan).filter(Boolean);
+  const out = displaySafe({
     generatedAt: iso(generatedAt),
     sources: machineList(machines).map((m) => ({
       name: m.name,
@@ -550,8 +618,15 @@ export function buildDeck(machines, now, { pool = {}, histories = new Map(), gen
     })),
     accounts,
     ...(hubPool ? { hubPool } : {}),
-    ...(usageCards.length ? { hubUsage: { readAt: iso(generatedAt), accounts: usageCards } } : {}),
+    ...(usageCards.length || planCards.length ? { hubUsage: {
+      readAt: iso(generatedAt), accounts: usageCards, ...(planCards.length ? { planCards } : {}),
+    } } : {}),
   });
+  // Tim asked for his Google email on its card (2026-12-22). It is the one email
+  // this page sends, so it is added after the guard that removes the others.
+  const email = machineList(machines).flatMap((m) => m.state?.accounts ?? []).find((a) => a.provider === 'google')?.email;
+  if (email) for (const card of [...out.accounts, ...(out.hubUsage?.planCards ?? [])]) if (card.provider === 'google') card.email = email;
+  return out;
 }
 
 export const SAFE_PATH = /^\/api\/[A-Za-z0-9/?=&:.\-_%+]+$/;
@@ -560,7 +635,8 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 // Each reader owns its caches; injected I/O keeps offline tests fail-closed.
 export function createDeckReader(env = process.env, {
   fetch = globalThis.fetch, execFile: run = execFile, readdir: list = readdir,
-  readDirectLocal = () => collectDirect({ useCache: env.DIRECT_NO_CACHE !== '1' }), readerSource = () => readFile(READER_FILE, 'utf8'),
+  readDirectLocal = () => collectDirect({ useCache: env.DIRECT_NO_CACHE !== '1', codex: true }), readerSource = () => readFile(READER_FILE, 'utf8'),
+  google = null, // #873: only the real page passes one, so a test can never run Google's program
 } = {}) {
   const { local, name, daemonPort, machines: listed } = validateConfig(env);
   const daemon = `http://127.0.0.1:${daemonPort}`;
@@ -574,12 +650,14 @@ export function createDeckReader(env = process.env, {
     M1: fresh('M1', { remote: false }),
   };
   // DIRECT_NO_CACHE=1 makes every reader write nothing (a trial run).
-  const remoteReader = `MD_DIRECT_READER_MAIN=1${env.DIRECT_NO_CACHE === '1' ? ' MD_DIRECT_NO_CACHE=1' : ''} PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH node --input-type=module`;
+  // #871: a `/direct` machine is another user's home, read for Claude only.
+  const remoteReader = (m) => `MD_DIRECT_READER_MAIN=1${m.directOnly ? '' : ' MD_DIRECT_CODEX=1'}${env.DIRECT_NO_CACHE === '1' ? ' MD_DIRECT_NO_CACHE=1' : ''} PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH node --input-type=module`;
   let source = null;
   const historyCache = new Map(); // `${machine}:${accountId}:${resetsAt}` -> { at, rows }
   let deck = null;
   let deckAt = 0;
   let inflight = null;
+  let outdated = false; // a Google reading arrived after the kept deck was built
 
   // ---------- upstream reads (GET only) ----------
 
@@ -610,7 +688,7 @@ export function createDeckReader(env = process.env, {
     if (!m.remote) return readDirectLocal();
     source ??= await readerSource();
     return new Promise((resolve, reject) => {
-      const child = run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', m.host, remoteReader],
+      const child = run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', m.host, remoteReader(m)],
         { timeout: 25_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
           if (err) return reject(new Error(err.killed ? 'ssh timed out' : 'ssh failed'));
           try { resolve(JSON.parse(stdout)); } catch { reject(new Error('Invalid reader JSON')); }
@@ -644,7 +722,7 @@ export function createDeckReader(env = process.env, {
     if (!daemonOk && !m.directOnly) log(`${m.name} daemon read failed`);
     if (!directOk) log(`${m.name} direct read failed`);
     if (daemonOk || directOk) {
-      m.state = withDirect(m.daemonState || { accounts: [], usage: [] }, m.direct);
+      m.state = withDirect(m.daemonState || { accounts: [], usage: [] }, m.direct, m.remote ? null : google?.card());
       m.stateAt = Date.now(); m.ok = true; m.error = null;
     } else {
       m.ok = false; m.error = 'Read failed';
@@ -735,9 +813,18 @@ export function createDeckReader(env = process.env, {
     return buildDeck(machines, now, { pool, histories: historyCache, generatedAt: Date.now() });
   }
 
-  async function getDeck() {
-    if (deck && Date.now() - deckAt < STATE_TTL) return deck;
+  // `opened`: a person just opened the page or a Mac's deck (#873), not a poll.
+  async function getDeck({ opened = false } = {}) {
+    if (opened) google?.opened()?.then(() => { outdated = true; });
+    const current = await currentDeck();
+    // `outdated`: the reading landed while this deck was being built.
+    return google?.busy() || outdated ? { ...current, refreshing: true } : current;
+  }
+
+  async function currentDeck() {
+    if (deck && !outdated && Date.now() - deckAt < STATE_TTL) return deck;
     if (!inflight) {
+      outdated = false;
       inflight = build()
         .then((d) => { deck = d; deckAt = Date.now(); return d; })
         .finally(() => { inflight = null; });
@@ -747,7 +834,11 @@ export function createDeckReader(env = process.env, {
 
   return getDeck;
 }
-const getDeck = createDeckReader();
+// #873: Google's program runs only on the several-machine host, on its own machine.
+const getDeck = createDeckReader(process.env, {
+  google: validateConfig(process.env).machines?.some((m) => m.host == null)
+    ? createGoogleUsage({ trial: process.env.DIRECT_NO_CACHE === '1' }) : null,
+});
 
 // ---------- HTTP ----------
 
@@ -759,6 +850,7 @@ const STATIC = {
   '/icons/favicon-32.png': { file: new URL('icons/favicon-32.png', HERE), type: 'image/png', maxAge: 86400 },
   '/marks/claude.png': { file: new URL('provider-claude-128.png', MARKS), type: 'image/png', maxAge: 86400 },
   '/marks/codex.png': { file: new URL('provider-codex-128.png', MARKS), type: 'image/png', maxAge: 86400 },
+  '/marks/google.png': { file: new URL('provider-google-128.png', MARKS), type: 'image/png', maxAge: 86400 },
   '/marks/grok.png': { file: new URL('provider-grok-128.png', MARKS), type: 'image/png', maxAge: 86400 },
 };
 const SECURITY = {
@@ -791,13 +883,15 @@ export async function handle(req, res, readDeck = getDeck) {
       return send(200, 'text/html; charset=utf-8', await readFile(new URL('index.html', HERE)), { 'Cache-Control': 'no-store' });
     }
     if (path === '/api/deck' || path === '/api/status') {
-      const deck = await readDeck();
+      // A header, not a query: a link or image on another site can't send it.
+      const deck = await readDeck({ opened: req.headers['x-modeldeck-opened'] === '1' });
       const { hubPool, hubUsage, ...page } = deck;
       const body = path === '/api/status' ? {
         generatedAt: deck.generatedAt,
         sources: deck.sources.map(({ name, ok, reachable, readAt }) => ({ name, ok, reachable, readAt })),
         ...(hubPool ? { pool: hubPool } : {}),
         ...(hubUsage ? { usage: hubUsage } : {}),
+        ...(deck.refreshing ? { refreshing: true } : {}),
       } : page;
       return send(200, 'application/json; charset=utf-8', JSON.stringify(body), { 'Cache-Control': 'no-store' });
     }

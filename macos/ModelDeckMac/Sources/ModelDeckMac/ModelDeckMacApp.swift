@@ -90,6 +90,7 @@ struct ModelDeckMacApp: App {
             // Issue #72: the popover's manual Refresh asks the daemon for a
             // real provider poll so the footer's data age visibly restarts.
             usageRefresher: client,
+            deckOpenReporter: client,
             // Issue #660: after a timed-out data read, one short health
             // probe decides "busy" (daemon alive, deck keeps its data)
             // versus "unreachable" (orange banner).

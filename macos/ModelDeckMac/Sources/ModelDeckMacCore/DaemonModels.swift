@@ -770,18 +770,27 @@ public struct UsageSnapshotDetail: Codable, Equatable, Sendable {
 /// Issue #868: a usage-page card no account on this Mac matches (a Team
 /// seat, another machine's folder). Read-only: its id matches no account,
 /// and it carries usage rows only. Absent from older daemons.
+/// Issue #871: `plan` names the plan of a card that is no account anywhere.
+/// Issue #873: `problem` says why its reading could not be renewed; `email`
+/// is the account it was read for.
 public struct DeckPageCard: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var provider: String
     public var label: String
     public var team: Bool?
+    public var plan: String?
+    public var problem: String?
+    public var email: String?
     public var usage: [UsageSnapshot]
 
-    public init(id: String, provider: String, label: String, team: Bool? = nil, usage: [UsageSnapshot] = []) {
+    public init(id: String, provider: String, label: String, team: Bool? = nil, plan: String? = nil, problem: String? = nil, email: String? = nil, usage: [UsageSnapshot] = []) {
         self.id = id
         self.provider = provider
         self.label = label
         self.team = team
+        self.plan = plan
+        self.problem = problem
+        self.email = email
         self.usage = usage
     }
 }
@@ -1048,9 +1057,7 @@ public struct ModelDropAlert: Codable, Equatable, Sendable, Identifiable {
     }
 
     static func parseTimestamp(_ iso: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return withFraction.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        DeckDateParsing.iso8601(iso)
     }
 
     // CodeRabbit (PR #472): the deck's header stack does not scroll, so an

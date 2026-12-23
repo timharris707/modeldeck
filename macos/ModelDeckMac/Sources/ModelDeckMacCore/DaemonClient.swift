@@ -772,6 +772,15 @@ public struct DaemonClient: Sendable {
         let _: Ack = try await send(request)
     }
 
+    /// Issue #873: tells the daemon a person opened the deck. True while the
+    /// usage page is still taking a new reading.
+    public func reportDeckOpened() async throws -> Bool {
+        struct Ack: Decodable { var refreshing: Bool }
+        let request = try await authorizedRequest(method: "POST", pathComponents: ["api", "deck", "opened"])
+        let ack: Ack = try await send(request)
+        return ack.refreshing
+    }
+
     /// Builds a token-gated request: fetches a fresh `/api/session` token and
     /// echoes it back as BOTH the `x-modeldeck-token` header and the
     /// `modeldeck_session` cookie (`mutationAllowed` in src/server.mjs
