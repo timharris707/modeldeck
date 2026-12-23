@@ -119,25 +119,39 @@ public struct PostActivationNotice: Equatable, Sendable {
 public struct AccountsRosterSection: Equatable, Identifiable, Sendable {
     public var provider: DeckProvider
     public var accounts: [DeckAccount]
+    /// The usage page's own cards, listed under the accounts, read-only.
+    public var pageCards: [DeckPageCard]
     public var banner: ProviderActivationBanner?
     public var notice: PostActivationNotice?
 
     public var id: String { provider.rawValue }
     public var title: String { provider.displayName }
     public var countText: String {
-        accounts.count == 1 ? "1 subscription" : "\(accounts.count) subscriptions"
+        let count = accounts.count + pageCards.count
+        return count == 1 ? "1 subscription" : "\(count) subscriptions"
     }
 
     public init(
         provider: DeckProvider,
         accounts: [DeckAccount],
+        pageCards: [DeckPageCard] = [],
         banner: ProviderActivationBanner? = nil,
         notice: PostActivationNotice? = nil
     ) {
         self.provider = provider
         self.accounts = accounts
+        self.pageCards = pageCards
         self.banner = banner
         self.notice = notice
+    }
+}
+
+extension DeckPageCard {
+    /// The muted line under the name in Settings: the email, like an account's,
+    /// or where the card comes from when the page doesn't know it.
+    public var rosterSubtitle: String {
+        email ?? [plan ?? (team == true ? "Team" : nil), "from the usage page"]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -179,10 +193,18 @@ public enum AccountsRoster {
             // it, and its Retry only re-reads state). The record itself
             // survives in the deck model, so a mid-recovery re-add brings
             // the orphan fallback back the moment the section exists again.
-            guard !accounts.isEmpty else { return nil }
+            // A usage-page card is listed too, or the deck shows a subscription
+            // this list leaves out (Tim, 2026-12-22). It activates nothing, so
+            // a section of cards alone carries no banner or notice.
+            let pageCards = state.pageCards.filter { DeckProvider.from($0.provider) == provider }
+            guard !accounts.isEmpty else {
+                return pageCards.isEmpty ? nil
+                    : AccountsRosterSection(provider: provider, accounts: [], pageCards: pageCards)
+            }
             return AccountsRosterSection(
                 provider: provider,
                 accounts: accounts,
+                pageCards: pageCards,
                 banner: banner(
                     for: provider,
                     state: state,

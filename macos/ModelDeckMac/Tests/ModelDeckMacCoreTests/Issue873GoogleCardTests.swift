@@ -50,9 +50,12 @@ struct Issue873GoogleCardTests {
         }
     }
 
-    @Test func theAccountsEmailReplacesWhereItWasRead() throws {
+    /// Tim, 2026-12-22: the email had replaced where the card was read.
+    @Test func aKnownAccountReadsLikeAnAccountCard() throws {
         let columns = DeckBuilder.columns(state: try state(email: "sample@example.invalid"), sortOrder: .lowestRemaining, now: now)
-        #expect(columns.last?.pageCards.first?.sourceText == "sample@example.invalid · Read 2 hr ago")
+        let card = try #require(columns.last?.pageCards.first)
+        #expect(card.sourceText == "Read 2 hr ago · Studio · Google")
+        #expect(card.email == "sample@example.invalid", "shown with the deck's email setting on")
     }
 
     @Test func googleIsNoAccountToAddOrWarnAbout() {

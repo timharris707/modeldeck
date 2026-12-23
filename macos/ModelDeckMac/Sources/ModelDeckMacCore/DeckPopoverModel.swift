@@ -76,6 +76,15 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
 public enum DeckLayout: String, Equatable, Sendable {
     case twoColumn = "two-column"
     case singleColumn = "single-column"
+
+    /// The name both Layout menus show. Not "Two columns": the deck has one
+    /// column per provider, three once a Google card is there.
+    public var menuLabel: String {
+        switch self {
+        case .twoColumn: return "Column per provider"
+        case .singleColumn: return "Single column"
+        }
+    }
 }
 
 /// How wide the deck has to be to hold what it is showing.
@@ -934,12 +943,14 @@ public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
     /// The line the collapsed card shows, picked like an account card's.
     public var lead: DeckWindow?
     public var sourceText: String
+    /// Shown only with "Show subscription emails" on, like an account card's.
+    public var email: String?
     /// Why the page could not take a newer reading (#873), or nil.
     public var problem: String?
 
     public init(
         id: String, label: String, team: Bool, tier: String? = nil, provider: DeckProvider? = nil,
-        windows: [DeckWindow], lead: DeckWindow? = nil, sourceText: String, problem: String? = nil
+        windows: [DeckWindow], lead: DeckWindow? = nil, sourceText: String, email: String? = nil, problem: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -949,6 +960,7 @@ public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
         self.windows = windows
         self.lead = lead ?? windows.first
         self.sourceText = sourceText
+        self.email = email
         self.problem = problem
     }
 
@@ -980,12 +992,12 @@ public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
             DeckDateParsing.date(from: snapshot.observedAt).map { (at: $0, source: snapshot.hubSource) }
         }.max { $0.at < $1.at }
         let read = newest.map { "Read \(DeckFreshness.ageText(observedAt: $0.at, now: now))" }
-        // The account's email, when the page knows it, says more than where it was read (#873).
-        let parts: [String?] = card.email.map { [$0, read] } ?? [read, newest?.source, "from the usage page"]
+        // A card whose account is known reads like an account card.
+        let parts: [String?] = [read, newest?.source, card.email == nil ? "from the usage page" : nil]
         let sourceText = parts.compactMap { $0 }.joined(separator: " · ")
         return DeckPageCardRow(
             id: card.id, label: card.label, team: card.team == true, tier: card.team == true ? nil : card.plan, provider: provider,
-            windows: windows, lead: lead, sourceText: sourceText, problem: card.problem
+            windows: windows, lead: lead, sourceText: sourceText, email: card.email, problem: card.problem
         )
     }
 }

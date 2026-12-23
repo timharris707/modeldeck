@@ -213,6 +213,22 @@ struct AvailabilityPoolTests {
         #expect(excluded == [AvailabilityExclusion(label: "Ship", reason: "no weekly usage data")])
     }
 
+    /// TRIPWIRE health-names-the-failed-refresh (public issue #13).
+    @Test func accountNeverReadNamesTheFailedRefresh() {
+        func reason(_ message: String?) -> String? {
+            var account = codexAccount(id: "x1", label: "Ship", planType: "pro")
+            account.lastRefreshError = AccountRefreshError(message: message)
+            return AvailabilityHealthEngine.pool(
+                for: .codex, state: DeckState(accounts: [account], usage: []), now: fixedNow
+            ).excluded.first?.reason
+        }
+        #expect(reason("Codex CLI is not installed") == "last refresh failed: Codex CLI is not installed")
+        #expect(reason("first line\nsecond") == "last refresh failed: first line")
+        #expect(reason(String(repeating: "x", count: 300)) == "last refresh failed: \(String(repeating: "x", count: 99))…")
+        #expect(reason(" ") == "no weekly usage data")
+        #expect(reason(nil) == "no weekly usage data")
+    }
+
     @Test func exclusionsAreNamedNeverSilent() {
         let state = DeckState(
             accounts: [

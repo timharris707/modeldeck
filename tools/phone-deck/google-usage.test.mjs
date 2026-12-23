@@ -197,6 +197,11 @@ test('the email is the one the program logged on this run, and the only one the 
   assert.deepEqual(deck.accounts.map((a) => [a.label, a.email]), [['[redacted]', undefined], ['Google AI', 'sample@example.invalid']]);
   const status = JSON.stringify(await get(readDeck, '/api/status'));
   assert.deepEqual(status.match(/[a-z]+@/g), ['sample@']);
+  // TRIPWIRE google-card-named-like-the-account (Tim, 2026-12-22).
+  const named = await get(pageOf(google, { accounts: [
+    { id: 'x', provider: 'claude', label: 'Other', enabled: true, identity: 'other@example.invalid' },
+    { id: 'y', provider: 'claude', label: 'Sample1971', enabled: false, identity: 'Sample@example.invalid' }], usage: [] }), '/api/status');
+  assert.deepEqual(named.usage.planCards.map((c) => [c.provider, c.label, c.email]), [['google', 'Sample1971', 'sample@example.invalid']]);
 });
 
 test('trial shows the saved reading, runs nothing and writes nothing', async (t) => {

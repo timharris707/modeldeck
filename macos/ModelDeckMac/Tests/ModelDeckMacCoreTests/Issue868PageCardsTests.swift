@@ -48,6 +48,27 @@ struct Issue868PageCardsTests {
         #expect(try lead(.generalWeekly)?.remainingPercent == 79)
     }
 
+    /// Tim, 2026-12-22: the deck showed a Google and a Codex card that the
+    /// Settings list left out.
+    @Test func TRIPWIRE_settingsListsEverySubscriptionTheDeckShows() throws {
+        var state = try JSONDecoder().decode(DeckState.self, from: stateJSON(withPageCards: true))
+        state.pageCards += [
+            DeckPageCard(id: "page:codex:1", provider: "codex", label: "Sample", plan: "Pro"),
+            DeckPageCard(id: "page:google:1", provider: "google", label: "Sample1971", plan: "Ultra", email: "sample@example.invalid"),
+        ]
+        let sections = AccountsRoster.sections(
+            state: state,
+            troubleForProvider: { _ in ActivationTrouble(accountID: "gone", kind: .error, message: "x") }
+        )
+        #expect(sections.map(\.provider) == [.claude, .codex, .google])
+        #expect(sections.map(\.countText) == ["2 subscriptions", "1 subscription", "1 subscription"])
+        #expect(sections.map { $0.pageCards.map(\.rosterSubtitle) } == [
+            ["Team · from the usage page"], ["Pro · from the usage page"], ["sample@example.invalid"],
+        ])
+        #expect(sections[1].banner == nil && sections[2].banner == nil, "a card activates nothing, so it has no activation trouble")
+        #expect(sections.flatMap(\.accounts).map(\.id) == ["deck"], "a card never becomes an account")
+    }
+
     /// #869 review: a Mac whose only cards come from the page shows them,
     /// not the empty-deck add-account screen, in either layout.
     @Test func aDeckWithOnlyPageCardsIsNotEmpty() throws {

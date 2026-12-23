@@ -236,8 +236,8 @@ struct DeckPopoverView: View {
                     set: { launchAtLoginModel.setEnabled($0) }
                 ))
                 Picker("Layout", selection: $deckModel.layout) {
-                    Text("Two columns").tag(DeckLayout.twoColumn)
-                    Text("Single column").tag(DeckLayout.singleColumn)
+                    Text(DeckLayout.twoColumn.menuLabel).tag(DeckLayout.twoColumn)
+                    Text(DeckLayout.singleColumn.menuLabel).tag(DeckLayout.singleColumn)
                 }
                 // Issue #270: how much desktop reads through the deck.
                 // Discrete steps, not a slider — a continuous control is
@@ -978,7 +978,7 @@ struct DeckPopoverView: View {
                     }
                     // Issue #868: page cards this Mac has no account for.
                     ForEach(deckModel.columns(for: state).flatMap(\.pageCards)) { card in
-                        DeckPageCardRowView(card: card, showsProviderMark: true)
+                        DeckPageCardRowView(card: card, showsProviderMark: true, showsIdentity: deckModel.showAccountEmails)
                     }
                 }
             }
@@ -1772,7 +1772,7 @@ struct DeckColumnView: View {
             }
             // Issue #868: page cards this Mac has no account for.
             ForEach(column.pageCards) { card in
-                DeckPageCardRowView(card: card, showsProviderMark: false)
+                DeckPageCardRowView(card: card, showsProviderMark: false, showsIdentity: deckModel.showAccountEmails)
             }
         }
     }
@@ -1785,6 +1785,7 @@ struct DeckColumnView: View {
 struct DeckPageCardRowView: View {
     let card: DeckPageCardRow
     let showsProviderMark: Bool
+    let showsIdentity: Bool
     @State private var isExpanded = false
 
     var body: some View {
@@ -1803,6 +1804,12 @@ struct DeckPageCardRowView: View {
                             .foregroundStyle(valueColor(for: lead))
                             .monospacedDigit()
                     }
+                }
+                if showsIdentity, let email = card.email {
+                    Text(email)
+                        .font(DeckType.tier)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 if !isExpanded, let lead = card.lead {
                     windowCaption(lead, showsValue: false)

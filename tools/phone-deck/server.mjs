@@ -210,7 +210,11 @@ export function withDirect(state, direct, google = null) {
   const accounts = [...(state?.accounts || [])];
   const usage = [...(state?.usage || [])];
   if (google) {
-    accounts.push({ id: 'google', provider: 'google', label: 'Google AI', enabled: true, directFolder: true, problem: google.problem, email: google.email, metadata: { plan: google.plan } });
+    // Named like the account here with the same email, as the Codex card below
+    // is by its folder, even a turned-off one (Tim, 2026-12-22). A name with an email in it stays home.
+    const email = google.email?.toLowerCase();
+    const label = (email && accounts.find((a) => String(a.identity ?? '').trim().toLowerCase() === email && a.label && !a.label.includes('@'))?.label) || 'Google AI';
+    accounts.push({ id: 'google', provider: 'google', label, enabled: true, directFolder: true, problem: google.problem, email: google.email, metadata: { plan: google.plan } });
     for (const r of google.readings) usage.push({ accountId: 'google', ...r, via: 'Google', detail: {} });
   }
   for (const f of direct?.folders || []) {

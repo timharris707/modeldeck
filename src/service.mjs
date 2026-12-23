@@ -4766,7 +4766,10 @@ export class ModelDeckService {
       await this.refreshCodexPlanTier(account).catch(() => {});
       await this.refreshCodexAccountIdentifier(account).catch(() => {});
       try {
-        const snapshots = await this.fetchCodex({ binary: this.codexPath, codexHome: account.profileRef, ...this.providerReadOptions(account) });
+        // Public issue #13: resolved like sign-in, or a Codex outside the
+        // daemon's PATH signs in fine and then never gets a reading.
+        this.assertProviderUsageReadsAllowed();
+        const snapshots = await this.fetchCodex({ binary: await this.spawnableToolPath(this.codexPath), codexHome: account.profileRef, ...this.providerReadOptions(account) });
         for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
         return { accountId: account.id, ok: true, snapshotCount: snapshots.length };
       } catch (error) {

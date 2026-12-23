@@ -186,6 +186,7 @@ struct AccountsSettingsPane: View {
                             ForEach(section.accounts) { account in
                                 accountRow(account, in: section)
                             }
+                            ForEach(section.pageCards) { PageCardRosterRow(card: $0) }
                         } header: {
                             AccountsSectionHeader(section: section)
                         }
@@ -453,6 +454,37 @@ struct AccountsSectionHeader: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A usage-page card in the roster: its name and whose it is, and no
+/// controls, because ModelDeck holds no sign-in for it.
+struct PageCardRosterRow: View {
+    let card: DeckPageCard
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(card.label)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(card.rosterSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text("Read-only")
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+        }
+        .padding(.vertical, 4)
+        .help("Usage only, from your usage page. ModelDeck doesn't sign in to this subscription or switch to it.")
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1660,8 +1692,8 @@ struct GeneralSettingsPane: View {
                     get: { $0.deckLayout },
                     set: { model, value in await model.setLayout(value) }
                 )) {
-                    Text("Two columns").tag(DeckLayout.twoColumn)
-                    Text("Single column").tag(DeckLayout.singleColumn)
+                    Text(DeckLayout.twoColumn.menuLabel).tag(DeckLayout.twoColumn)
+                    Text(DeckLayout.singleColumn.menuLabel).tag(DeckLayout.singleColumn)
                 }
                 Picker("Default sort", selection: binding(
                     get: { $0.deckSortOrder },

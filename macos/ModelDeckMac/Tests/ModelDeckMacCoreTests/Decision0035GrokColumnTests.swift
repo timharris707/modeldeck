@@ -182,6 +182,22 @@ struct Decision0035GrokColumnTests {
         #expect(DeckLayoutMetrics.deckWidth(layout: .twoColumn, columnCount: with.count) == 940)
     }
 
+    /// Tim, 2026-12-22: "Two columns" hid that a Google card makes three.
+    /// A source check on both Layout menus, since a menu can't be read here.
+    @Test func layoutNamesDoNotCountColumns() throws {
+        #expect(DeckLayout.twoColumn.menuLabel == "Column per provider")
+        #expect(DeckLayout.singleColumn.menuLabel == "Single column")
+        let app = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/ModelDeckMac")
+        for file in ["DeckPopoverView.swift", "SettingsWindowView.swift"] {
+            let source = try String(contentsOf: app.appendingPathComponent(file), encoding: .utf8)
+            for layout in ["twoColumn", "singleColumn"] {
+                #expect(source.contains("Text(DeckLayout.\(layout).menuLabel).tag(DeckLayout.\(layout))"), "\(file) names \(layout) itself")
+            }
+        }
+    }
+
     /// Single-column mode is one stacked list — the column count never
     /// touches its width, whatever providers exist.
     @Test func singleColumnWidthIgnoresTheColumnCount() {

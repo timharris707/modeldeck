@@ -186,9 +186,12 @@ Google entry; with no such entry there is no card.
   never signs in. On macOS the program keeps it in the Keychain, so it is the
   account Google's program itself is signed in to, whatever `GEMINI_HOME` says
   (checked with 1.6.2 on 2026-12-22).
-- **Email:** the card shows the Google account's email, at Tim's request. It comes
-  from the line the program logs as it starts (`~/.gemini/antigravity-cli/cli.log`),
-  read after each good run. It is the only email this page sends.
+- **Name and email:** the card is named after the ModelDeck account on this
+  machine with the same email, or "Google AI" when there is none. The page sends
+  the email for the Mac app, which shows it where it shows other accounts'
+  emails. It comes from the line the program logs as it starts
+  (`~/.gemini/antigravity-cli/cli.log`), read after each good run, and is the
+  only email this page sends.
 - **When it fails** (missing, signed out, older than 1.5.22, over 30 seconds, or
   a new answer format), the card keeps its last good numbers and age and says why.
 - **No allowance:** the check used 0 tokens when tested. If an answer ever reports

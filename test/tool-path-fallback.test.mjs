@@ -156,3 +156,22 @@ test('Claude renewal spawns the resolved native-installer path, not the bare nam
   await data.service.runClaudeRenewalCli(['--version'], profileRef);
   assert.deepEqual(spawned, ['claude-fixture', data.nativeClaude]);
 });
+
+// Public issue #13, third sighting of #2: sign-in found the CLI, then the
+// usage refresh ran the bare name, so the card never got a reading and the
+// app only said "no weekly usage data". The stand-in answers like Codex 0.155:
+// one unnamed weekly window and no second one.
+test('TRIPWIRE codex-usage-refresh-path: the usage refresh runs the resolved Codex and reads an unnamed weekly limit', async (t) => {
+  const data = fixture();
+  t.after(() => data.close());
+  fs.writeFileSync(path.join(data.localBin, 'codex-fixture'), `#!/bin/sh
+read -r _; echo '{"id":1,"result":{}}'
+read -r _; read -r _
+echo '{"id":2,"result":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":1,"windowDurationMins":10080,"resetsAt":1780100000},"secondary":null}}}'
+`, { mode: 0o755 });
+  const account = data.store.saveAccount({
+    provider: 'codex', label: 'Native', profileRef: profileHome(data.root, 'codex-usage'),
+  });
+  assert.deepEqual(await data.service.refreshCodex(), [{ accountId: account.id, ok: true, snapshotCount: 1 }]);
+  assert.deepEqual(data.store.latestUsage().map((row) => [row.accountId, row.scope, row.usedPercent]), [[account.id, 'weekly', 1]]);
+});

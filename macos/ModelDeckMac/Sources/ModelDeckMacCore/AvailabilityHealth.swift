@@ -462,12 +462,21 @@ public enum AvailabilityHealthEngine {
     /// — a Grok subscription billed monthly has usage data, and telling its
     /// owner there is none sends them looking for a refresh problem that
     /// doesn't exist. Name the window instead.
-    static func missingDriverReason(in rows: [UsageSnapshot]) -> String {
+    /// A failed refresh is named too (public issue #13): "no weekly usage
+    /// data" sent an owner looking at limits when Codex was never found.
+    static func missingDriverReason(
+        in rows: [UsageSnapshot], refreshError: AccountRefreshError? = nil
+    ) -> String {
         let scopes = Set(rows.map { normalizedScope($0.scope) })
         if scopes.contains("monthly") { return "monthly window, not weekly" }
         // The daemon's fallback when the provider states a percent but not
         // which period it belongs to.
         if scopes.contains("usage period") { return "window is not known to be weekly" }
+        let message = (refreshError?.message ?? "").split(whereSeparator: \.isNewline).first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        if !message.isEmpty {
+            return "last refresh failed: \(message.count > 100 ? message.prefix(99) + "…" : message)"
+        }
         return "no weekly usage data"
     }
 
@@ -530,7 +539,8 @@ public enum AvailabilityHealthEngine {
             let snapshot = driverSnapshot(for: provider, in: rows, generalWeekly: generalWeekly)
             guard let snapshot else {
                 excluded.append(AvailabilityExclusion(
-                    label: account.label, reason: flaggedAuthReason ?? missingDriverReason(in: rows)
+                    label: account.label, reason: flaggedAuthReason
+                        ?? missingDriverReason(in: rows, refreshError: account.lastRefreshError)
                 ))
                 continue
             }

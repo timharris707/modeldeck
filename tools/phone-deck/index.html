@@ -585,7 +585,7 @@ function cardA(a, now) {
   const newest = ms(a.newestObservedAt);
   if (a.signIn) notice = `<div class="notice warn">${esc(a.signIn.text)}</div>`;
   else if (a.problem) notice = `<div class="notice warn">${esc(a.problem)}.${newest ? ` Last read ${ago(newest, now)}.` : ''}</div>`;
-  else if (a.direct && newest) notice = `<div class="notice">${a.email ? `${esc(a.email)} · ` : ''}Read ${ago(newest, now)}${a.email ? '' : ` · ${esc(a.feeds.join(' + '))}`}</div>`;
+  else if (a.direct && newest) notice = `<div class="notice">Read ${ago(newest, now)} · ${esc(a.feeds.join(' + '))}</div>`;
   else if (a.stale) notice = `<div class="notice">Data from ${ago(newest, now)}</div>`;
   const rows = a.windows.map((x) => {
     const age = ms(x.observedAt);
