@@ -3,6 +3,7 @@
 - Date: 2026-10-08
 - Links: issues #746 (lead-window picker), #747 (routing weights), #745 (codename windows); supersedes the 2026-08-02 "lead with the model window" directive and the 2026-08-05 two-tier weight basis in `rebalance-weights.py`; amends decision 0023 (menu-bar health basis), which issue #297 had already moved onto the deck's basis
 - Status: recorded by the session from Tim's rulings in chat; Tim may overrule
+- Replaced in part by 0047 (2026-12-29): item 3, routing weights, no longer applies to Claude
 
 ## The problem, in Tim's words
 

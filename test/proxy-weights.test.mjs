@@ -6,10 +6,10 @@ import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
 
-// CLIProxyAPI state: /api/state accounts carry additive pool membership and,
-// when present, `proxyWeight` read from the proxy's auth files — Claude joined
-// by identity email, Codex by the #108 remembered `tokens.account_id`
-// identifier (Codex daemon identities are empty). The proxy is optional
+// CLIProxyAPI state: /api/state Codex accounts carry additive pool membership
+// and, when present, `proxyWeight` read from the proxy's auth files, joined by
+// the #108 remembered `tokens.account_id` identifier (Codex daemon identities
+// are empty). Claude accounts never carry pool state. The proxy is optional
 // tooling: an unavailable directory or one with no parseable auth object omits
 // pool state entirely, never reporting a guessed absence.
 
@@ -54,40 +54,42 @@ function cleanup(fixture) {
   fs.rmSync(fixture.root, { recursive: true, force: true });
 }
 
-test('claude accounts join by identity email, case-insensitively; weight 0 is a real value', async (t) => {
+const POOL_FIELDS = ['proxyPool', 'proxyWeight', 'proxyFableExcluded', 'proxyCredential', 'proxyCredentialDetail', 'proxyRelogin'];
+
+test('TRIPWIRE claude-has-no-pool-state: a Claude file in the pool folder puts no pool field on the Claude account, and Codex still reads absent', async (t) => {
+  // Leaving a key out and sending it as null or `absent` are different things
+  // to the app: `absent` makes it offer to add the account to the pool.
   const fixture = makeFixture({
     authFiles: {
       'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 0, access_token: 'never-read',
+        type: 'claude', email: 'tim@example.com', weight: 4, access_token: 'never-read',
+        'excluded-models': ['claude-fable-5'],
       }),
     },
   });
   t.after(() => cleanup(fixture));
   const accounts = await fixture.service.accountsWithAuthState();
-  const claude = accounts.find((a) => a.provider === 'claude');
-  assert.equal(claude.proxyPool, 'member');
-  assert.equal(claude.proxyWeight, 0);
+  const claude = accounts.find((account) => account.provider === 'claude');
+  for (const key of POOL_FIELDS) assert.ok(!Object.hasOwn(claude, key), `${key} must be left out for Claude`);
+  assert.equal(accounts.find((account) => account.provider === 'codex').proxyPool, 'absent');
 });
 
 test('a recognized identity makes pool state knowable even without a valid weight (#279)', async (t) => {
   const fixture = makeFixture({
     authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 'not-a-weight', refresh_token: 'credential-never-consumed',
-        access_token: 'credential-value-is-never-a-state-field',
-      }),
+      'codex-member.json': JSON.stringify({ type: 'codex', account_id: 'acct-uuid-1', weight: 'not-a-weight' }),
     },
   });
   t.after(() => cleanup(fixture));
+  fixture.service.codexAccountIdentifiers.set(fixture.codex.id, 'acct-uuid-1');
 
-  const peerHome = path.join(path.dirname(fixture.claudeHome), 'peer');
+  const peerHome = path.join(path.dirname(fixture.codexHome), 'peer');
   fs.mkdirSync(peerHome, { mode: 0o700 });
-  const peer = fixture.store.saveAccount({
-    provider: 'claude', label: 'Peer', identity: 'peer@example.invalid', profileRef: peerHome,
-  });
+  const peer = fixture.store.saveAccount({ provider: 'codex', label: 'Peer', profileRef: peerHome });
+  fixture.service.codexAccountIdentifiers.set(peer.id, 'acct-uuid-peer');
 
   const accounts = await fixture.service.accountsWithAuthState();
-  const member = accounts.find((account) => account.id === fixture.claude.id);
+  const member = accounts.find((account) => account.id === fixture.codex.id);
   const absent = accounts.find((account) => account.id === peer.id);
   assert.equal(member.proxyPool, 'member');
   assert.ok(!('proxyWeight' in member), 'membership does not require a valid routing weight');
@@ -95,20 +97,14 @@ test('a recognized identity makes pool state knowable even without a valid weigh
   assert.ok(!('proxyWeight' in absent));
 });
 
-test('whitespace-only credential strings do not establish proxy membership', async (t) => {
+test('weight 0 is a real value, not a missing one', async (t) => {
   const fixture = makeFixture({
-    authFiles: {
-      'claude-whitespace.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 4, access_token: ' \n\t',
-      }),
-    },
+    authFiles: { 'codex-member.json': JSON.stringify({ type: 'codex', account_id: 'acct-uuid-1', weight: 0 }) },
   });
   t.after(() => cleanup(fixture));
-
-  const accounts = await fixture.service.accountsWithAuthState();
-  const claude = accounts.find((account) => account.provider === 'claude');
-  assert.equal(claude.proxyPool, 'absent');
-  assert.equal(claude.proxyWeight, undefined);
+  fixture.service.codexAccountIdentifiers.set(fixture.codex.id, 'acct-uuid-1');
+  const codex = (await fixture.service.accountsWithAuthState()).find((account) => account.provider === 'codex');
+  assert.equal(codex.proxyWeight, 0);
 });
 
 test('codex accounts join by the remembered tokens.account_id identifier', async (t) => {
@@ -213,7 +209,7 @@ test('pool state is omitted when the auth directory cannot establish membership 
 
   // Any parseable auth object proves that the configured pool exists. A row
   // for an unsupported provider carries no join identity, so ModelDeck's
-  // Claude/Codex accounts are affirmatively absent.
+  // Codex account is affirmatively absent.
   const unsupported = makeFixture({
     authFiles: {
       'unsupported.json': JSON.stringify({ type: 'xai', email: 'other@example.invalid' }),
@@ -221,7 +217,7 @@ test('pool state is omitted when the auth directory cannot establish membership 
   });
   t.after(() => cleanup(unsupported));
   const unsupportedAccounts = await unsupported.service.accountsWithAuthState();
-  assert.ok(unsupportedAccounts.every((account) => account.proxyPool === 'absent'));
+  assert.equal(unsupportedAccounts.find((account) => account.provider === 'codex').proxyPool, 'absent');
 });
 
 test('codex accounts expose the remembered account_id identifier additively', async (t) => {
@@ -261,135 +257,45 @@ test('absence in every direction omits the key entirely', async (t) => {
   // 3. Files present but unmatchable / malformed / invalid weights.
   const garbage = makeFixture({
     authFiles: {
-      'claude-other@example.com.json': JSON.stringify({ type: 'claude', email: 'other@example.com', weight: 5, access_token: 'credential-never-consumed' }),
-      'claude-tim@example.com.json': JSON.stringify({ type: 'claude', email: 'tim@example.com', weight: 'heavy', access_token: 'credential-never-consumed' }),
+      'codex-other.json': JSON.stringify({ type: 'codex', account_id: 'acct-other', weight: 5 }),
+      'codex-mine.json': JSON.stringify({ type: 'codex', account_id: 'acct-uuid-1', weight: 'heavy' }),
       'broken.json': '{not json',
       'notes.txt': 'ignored — not a .json auth file',
       'xai-tim@example.com.json': JSON.stringify({ type: 'xai', email: 'tim@example.com', weight: 5 }),
     },
   });
   t.after(() => cleanup(garbage));
+  garbage.service.codexAccountIdentifiers.set(garbage.codex.id, 'acct-uuid-1');
   accounts = await garbage.service.accountsWithAuthState();
   assert.ok(accounts.every((a) => !('proxyWeight' in a)));
 });
 
-test('a Fable exclusion travels with the weight; its absence omits the key (#272)', async (t) => {
-  // The two-tier rebalance benches a Fable-drained account via
-  // `excluded-models` while its weight switches to general-pace duty. The
-  // deck needs the exclusion to show the EFFECTIVE weight per view.
-  const fixture = makeFixture({
-    authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 8, access_token: 'credential-never-consumed',
-        'excluded-models': ['claude-fable-5'],
-      }),
-    },
-  });
-  t.after(() => cleanup(fixture));
-  const claude = (await fixture.service.accountsWithAuthState())
-    .find((a) => a.provider === 'claude');
-  assert.equal(claude.proxyWeight, 8);
-  assert.equal(claude.proxyFableExcluded, true);
-
-  // No exclusion → key absent entirely, per the additive discipline.
-  const plain = makeFixture({
-    authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 3, access_token: 'credential-never-consumed',
-      }),
-    },
-  });
-  t.after(() => cleanup(plain));
-  const unbenched = (await plain.service.accountsWithAuthState())
-    .find((a) => a.provider === 'claude');
-  assert.equal(unbenched.proxyWeight, 3);
-  assert.ok(!('proxyFableExcluded' in unbenched));
-});
-
-test('TRIPWIRE pin-bump-excluded-key: the snake_case spelling the proxy rewrites to still reads as benched', async (t) => {
+test('TRIPWIRE pin-bump-excluded-key: both spellings of the exclusion list are read', async (t) => {
   // CLIProxyAPI >= v7.2.140 canonicalizes `excluded-models` to
-  // `excluded_models` on load and writes the file back. Before the v7.2.149
-  // pin bump the daemon read only the hyphenated key, so every benched
-  // account would have shown as routing Fable the moment the proxy touched
-  // its file. Both spellings must read as the bench.
+  // `excluded_models` on load and writes the file back. The config linter
+  // reads these lists, so a file must say the same thing before and after the
+  // proxy has touched it.
   const fixture = makeFixture({
     authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 8, access_token: 'credential-never-consumed',
-        excluded_models: ['claude-fable-5'],
-      }),
+      'hyphen.json': JSON.stringify({ type: 'claude', email: 'tim@example.com', weight: 8, 'excluded-models': ['claude-fable-5'] }),
+      'underscore.json': JSON.stringify({ type: 'claude', email: 'tim@example.com', weight: 8, excluded_models: ['claude-fable-5'] }),
     },
   });
   t.after(() => cleanup(fixture));
-  const claude = (await fixture.service.accountsWithAuthState())
-    .find((a) => a.provider === 'claude');
-  assert.equal(claude.proxyWeight, 8);
-  assert.equal(claude.proxyFableExcluded, true);
-});
-
-test('non-Fable exclusions and malformed excluded-models do not read as benched (#272)', async (t) => {
-  const fixture = makeFixture({
-    authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 5, access_token: 'credential-never-consumed',
-        'excluded-models': ['claude-haiku-4-5-20251001'],
-      }),
-    },
-  });
-  t.after(() => cleanup(fixture));
-  const claude = (await fixture.service.accountsWithAuthState())
-    .find((a) => a.provider === 'claude');
-  assert.equal(claude.proxyWeight, 5);
-  assert.ok(!('proxyFableExcluded' in claude));
-
-  // Malformed shapes read as "not benched", never as an error.
-  const malformed = makeFixture({
-    authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 5, access_token: 'credential-never-consumed',
-        'excluded-models': 'claude-fable-5',
-      }),
-    },
-  });
-  t.after(() => cleanup(malformed));
-  const survived = (await malformed.service.accountsWithAuthState())
-    .find((a) => a.provider === 'claude');
-  assert.equal(survived.proxyWeight, 5);
-  assert.ok(!('proxyFableExcluded' in survived));
+  const { files } = await fixture.service.readProxyWeights();
+  assert.deepEqual(files.map((file) => file.excludedModels), [['claude-fable-5'], ['claude-fable-5']]);
 });
 
 test('negative and non-integer weights are ignored; a valid sibling still joins', async (t) => {
   const fixture = makeFixture({
     authFiles: {
-      'claude-tim@example.com.json': JSON.stringify({ type: 'claude', email: 'tim@example.com', weight: 7, access_token: 'credential-never-consumed' }),
-      'claude-neg@example.com.json': JSON.stringify({ type: 'claude', email: 'neg@example.com', weight: -3, access_token: 'credential-never-consumed' }),
-      'claude-frac@example.com.json': JSON.stringify({ type: 'claude', email: 'frac@example.com', weight: 2.5, access_token: 'credential-never-consumed' }),
+      'codex-mine.json': JSON.stringify({ type: 'codex', account_id: 'acct-uuid-1', weight: 7 }),
+      'codex-neg.json': JSON.stringify({ type: 'codex', account_id: 'acct-uuid-1', weight: -3 }),
+      'codex-zfrac.json': JSON.stringify({ type: 'codex', account_id: 'acct-uuid-1', weight: 2.5 }),
     },
   });
   t.after(() => cleanup(fixture));
+  fixture.service.codexAccountIdentifiers.set(fixture.codex.id, 'acct-uuid-1');
   const accounts = await fixture.service.accountsWithAuthState();
-  assert.equal(accounts.find((a) => a.provider === 'claude').proxyWeight, 7);
-});
-
-test('a duplicate auth file for one identity cannot un-bench it (CodeRabbit, PR #282)', async (t) => {
-  // Two files, same email, only ONE carrying excluded-models. readdir order
-  // used to decide the answer: parsed second, the unbenched sibling reset the
-  // flag and the deck showed the account as Fable-routable while the policy
-  // had benched it — the exact overstatement #272 exists to prevent.
-  // Names chosen so the UNBENCHED file sorts last.
-  const fixture = makeFixture({
-    authFiles: {
-      'claude-a-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 8, access_token: 'credential-never-consumed',
-        'excluded-models': ['claude-fable-5'],
-      }),
-      'claude-z-tim@example.com.json': JSON.stringify({
-        type: 'claude', email: 'tim@example.com', weight: 8, access_token: 'credential-never-consumed',
-      }),
-    },
-  });
-  t.after(() => cleanup(fixture));
-  const claude = (await fixture.service.accountsWithAuthState())
-    .find((a) => a.provider === 'claude');
-  assert.equal(claude.proxyFableExcluded, true, 'benched wins regardless of parse order');
+  assert.equal(accounts.find((account) => account.provider === 'codex').proxyWeight, 7);
 });

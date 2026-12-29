@@ -16,9 +16,9 @@ end='# <<< ModelDeck Claude identity switching <<<'
 codex_begin='# >>> ModelDeck Codex identity switching >>>'
 codex_end='# <<< ModelDeck Codex identity switching <<<'
 # Issue #66: the daemon rewrites this snippet atomically at every account
-# activation with CLAUDE_CONFIG_DIR and CLAUDE_SECURESTORAGE_CONFIG_DIR both
-# pinned to the active profile's resolved real path (from ModelDeck's records,
-# never a launch-time readlink). New terminal sessions are therefore
+# activation with CLAUDE_CONFIG_DIR pinned to the active profile's resolved
+# real path (from ModelDeck's records, never a launch-time readlink); the
+# sign-in follows that folder. New terminal sessions are therefore
 # insulated from later account switches. The generated block honors the same
 # MODELDECK_CLAUDE_SHELL_ENV_FILE override the daemon reads (src/paths.mjs,
 # CLAUDE_SHELL_ENV_FILE) so activation and shells always agree on one file;

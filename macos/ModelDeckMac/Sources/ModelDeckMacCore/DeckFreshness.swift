@@ -196,6 +196,8 @@ public enum DeckFreshness {
         public enum Reason: Equatable, Sendable {
             case idle
             case signedOut
+            /// Signed in as someone other than the person it belongs to.
+            case wrongLogin
             case keychainAccess
             case unexplained(errorMessage: String?)
 
@@ -247,7 +249,8 @@ public enum DeckFreshness {
     /// observation, disabled accounts excluded, usage rows without a listed
     /// account kept (honest default — they classify as unexplained). An
     /// account is stale when its age exceeds the threshold OR the daemon
-    /// flagged any of its rows stale; the reason comes from the SAME
+    /// flagged any of its rows stale, and one that needs a sign-in to leave
+    /// the old proxy counts at any age; the reason comes from the SAME
     /// card-state derivations the cards render from (#98/#114/#149), so the
     /// footer and the cards can never disagree about an account's story.
     public static func footerBreakdown(
@@ -280,7 +283,7 @@ public enum DeckFreshness {
             let ageStale = observedAt.map {
                 isStale(observedAt: $0, now: now, autoRefreshInterval: autoRefreshInterval)
             } ?? false
-            guard ageStale || flagged.contains(id) else {
+            guard ageStale || flagged.contains(id) || account?.needsSignInToLeaveProxy == true else {
                 if observedAt != nil { hasCurrent = true }
                 continue
             }
@@ -288,6 +291,8 @@ public enum DeckFreshness {
             if let account {
                 if keychainRecovery(for: account) != nil {
                     reason = .keychainAccess
+                } else if account.proxyMove == .wrongLogin {
+                    reason = .wrongLogin
                 } else if let recovery = signInRecovery(for: account) {
                     reason = recovery.tone == .idle ? .idle : .signedOut
                 } else {
@@ -312,11 +317,12 @@ public enum DeckFreshness {
     /// enabled account exists), then idle, signed-out, and Keychain counts
     /// (only when non-zero).
     public static func explainedFooterText(_ breakdown: FooterBreakdown) -> String {
-        var idle = 0, signedOut = 0, keychain = 0
+        var idle = 0, signedOut = 0, wrongLogin = 0, keychain = 0
         for entry in breakdown.stale {
             switch entry.reason {
             case .idle: idle += 1
             case .signedOut: signedOut += 1
+            case .wrongLogin: wrongLogin += 1
             case .keychainAccess: keychain += 1
             case .unexplained: break
             }
@@ -325,6 +331,7 @@ public enum DeckFreshness {
         if breakdown.hasCurrentAccounts { parts.append("Live subscriptions current") }
         if idle > 0 { parts.append("\(idle) idle") }
         if signedOut > 0 { parts.append("\(signedOut) signed out") }
+        if wrongLogin > 0 { parts.append("\(wrongLogin) signed in as someone else") }
         if keychain > 0 {
             parts.append(keychain == 1 ? "1 needs Keychain access" : "\(keychain) need Keychain access")
         }
@@ -445,8 +452,11 @@ public enum DeckFreshness {
     static let signInRecoveryClaudeDetail = "Claude keeps only the active subscription's sign-in fresh, so other subscriptions' sign-ins expire until they are next signed in. Activating this subscription and running Claude Code once may also renew it."
 
     /// A remote Mac deliberately has no local sign-in for pool accounts (#832).
+    /// A Claude one whose own sessions use its sign-in does need it: still on
+    /// the old proxy, or moved off it and signed out since.
     public static func usesRemotePool(for account: DeckAccount, proxy: DeckProxyStatus?) -> Bool {
-        proxy?.role == .remote && account.authState == "signin-required"
+        proxy?.role == .remote && !account.needsSignInToLeaveProxy && account.proxyMove != .moved
+            && account.authState == "signin-required"
             && account.signinReason?.lowercased() == "missing"
     }
 
@@ -464,6 +474,7 @@ public enum DeckFreshness {
     /// same single notice slot and drive the same #118 one-click path.
     public static func signInRecovery(for account: DeckAccount, proxy: DeckProxyStatus? = nil) -> SignInRecovery? {
         guard !usesRemotePool(for: account, proxy: proxy) else { return nil }
+        if account.needsSignInToLeaveProxy { return leaveProxyRecovery(for: account) }
         let renewalFailures = account.provider == "claude"
             ? (account.renew?.consecutiveFailures ?? 0)
             : 0
@@ -511,6 +522,30 @@ public enum DeckFreshness {
             accessibilityLabel: "\(text) — \(detail)",
             tone: tone
         )
+    }
+
+    /// The card for a Claude subscription ModelDeck could not take off the old
+    /// proxy without a person: it has no working sign-in of its own, or it is
+    /// signed in as someone else.
+    private static func leaveProxyRecovery(for account: DeckAccount) -> SignInRecovery {
+        let text: String
+        let detail: String
+        if account.proxyMove == .wrongLogin {
+            text = "Signed in as \(account.proxyMoveSignedInAs ?? "someone else")"
+            if let expected = account.identity, !expected.isEmpty {
+                detail = "This subscription belongs to \(expected), so ModelDeck left it on the old proxy. "
+                    + "Sign in as \(expected) and it moves to a direct connection by itself."
+            } else {
+                // No saved email (the daemon sends ""): another subscription has this one.
+                detail = "This sign-in is also the email of another subscription here. "
+                    + "Sign in with the email this subscription is for."
+            }
+        } else {
+            text = "Sign in to keep using this subscription"
+            detail = "This subscription still goes through the old proxy, which ModelDeck no longer uses for Claude. "
+                + "Sign in once and it moves to a direct connection by itself."
+        }
+        return SignInRecovery(text: text, tooltip: detail, accessibilityLabel: "\(text). \(detail)")
     }
 
     /// Issue #264 — the clocked derivation: presentation split from renewal

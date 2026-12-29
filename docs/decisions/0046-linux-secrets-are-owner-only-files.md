@@ -3,6 +3,7 @@
 - Date: 2026-10-31
 - Links: issue #806 (design comment), #807, decisions 0014, 0016, 0045
 - Status: recorded by the implementing session; Tim may overrule
+- Replaced in part by 0047 (2026-12-29): no new proxy key file is written for Claude; the mutation token stands
 
 On macOS the mutation token and the proxy client keys live in the login
 Keychain. A headless Linux box has no Keychain, so each secret becomes one file:

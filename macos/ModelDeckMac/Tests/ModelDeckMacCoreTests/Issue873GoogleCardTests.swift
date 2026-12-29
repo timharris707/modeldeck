@@ -93,6 +93,30 @@ struct Issue873GoogleCardTests {
         }
     }
 
+    /// Issue #883: opened while the service restarted after an app update, the
+    /// report was refused once and dropped, and Google's numbers stayed a week old.
+    @MainActor @Test func TRIPWIRE_anOpenDuringAServiceRestartIsReportedOnceItAnswers() async {
+        final class Restarting: @unchecked Sendable, DeckOpenReporting {
+            private let lock = NSLock()
+            private var tries = 0
+            let refusals: Int
+            init(refusals: Int) { self.refusals = refusals }
+            var count: Int { lock.withLock { tries } }
+            func reportDeckOpened() async throws -> Bool {
+                if lock.withLock({ tries += 1; return tries <= refusals }) { throw URLError(.cannotConnectToHost) }
+                return false
+            }
+        }
+        for (refusals, tries, reads) in [(2, 3, 2), (99, 4, 1)] {
+            let service = Restarting(refusals: refusals)
+            let calls = Calls(refreshing: false)
+            let model = MenuBarStatusModel(evaluator: StubEvaluator(results: [.success(nil)]), stateProvider: calls, deckOpenReporter: service, openFollowUpDelays: [], openRetryDelays: [0.001, 0.001, 0.001])
+            await model.deckOpened()
+            #expect(service.count == tries)
+            #expect(calls.all.count == reads)
+        }
+    }
+
     /// PR #874 review: a follow-up that met a read in flight was dropped.
     @MainActor @Test func TRIPWIRE_aFollowUpWaitsForAReadInFlightAndThenReadsAgain() async {
         let calls = Calls(refreshing: false, holdsReadUntilOpened: true)

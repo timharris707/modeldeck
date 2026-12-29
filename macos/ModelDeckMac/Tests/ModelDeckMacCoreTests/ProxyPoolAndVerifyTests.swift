@@ -4,10 +4,10 @@ import Testing
 
 // Issues #279 + #280 — the UI halves.
 //
-// #279: two independent per-account dimensions (pool membership, session
-// routing) that must never be conflated, a state machine for the three
-// daemon ops, and — the discipline that governs the whole feature — a
-// machine WITHOUT the proxy renders nothing anywhere (#149/#174).
+// #279: pool membership, a state machine for the daemon ops, and — the
+// discipline that governs the whole feature — a machine WITHOUT the proxy
+// renders nothing anywhere (#149/#174). What a Claude row says is in
+// ClaudeDirectTests.swift.
 //
 // #280: the seeded pill finally has an exit. The button's state machine
 // lives here; the daemon owns the promotion.
@@ -16,13 +16,11 @@ import Testing
 
 private func account(
     id: String = "a1",
-    provider: String = "claude",
+    provider: String = "codex",
     label: String = "Studio",
     identity: String? = nil,
     proxyPool: String? = nil,
-    proxyRouted: Bool? = nil,
-    cliproxyRouted: Bool? = nil,
-    helperRouted: Bool? = nil,
+    proxyMove: DeckAccount.ProxyMove? = nil,
     metadata: DeckAccountMetadata? = nil
 ) -> DeckAccount {
     DeckAccount(
@@ -31,71 +29,26 @@ private func account(
         enabled: true, isDefault: false,
         metadata: metadata,
         authState: "ok",
-        proxyPool: proxyPool, proxyRouted: proxyRouted,
-        cliproxyRouted: cliproxyRouted, helperRouted: helperRouted
+        proxyPool: proxyPool, proxyMove: proxyMove
     )
 }
 
 // MARK: - #279 derivations
 
-@Suite("Proxy pool + routing derivations (issue #279)")
+@Suite("Proxy pool derivations (issue #279)")
 struct ProxyPoolDerivationTests {
     @Test func aMachineWithoutTheProxyRendersNothing() {
         // THE rule of this feature. No `proxyPool` key means the daemon
         // could not know pool state — not "absent". Nothing may render.
-        let plain = account()
-        #expect(ProxyPool.statusText(for: plain) == nil)
-        #expect(ProxyPool.action(for: plain) == nil)
-        #expect(ProxyPool.offersUnroute(for: plain) == false)
-        // Even a Claude account whose routing flags ARE reported (they ride
-        // every Claude row since #263) stays silent without pool evidence.
-        let routedNoPool = account(proxyRouted: true, helperRouted: true)
-        #expect(ProxyPool.statusText(for: routedNoPool) == nil)
-        #expect(ProxyPool.action(for: routedNoPool) == nil)
-        #expect(ProxyPool.offersUnroute(for: routedNoPool) == false)
+        #expect(ProxyPool.statusText(for: account()) == nil)
+        #expect(ProxyPool.action(for: account()) == nil)
     }
 
-    @Test func memberAndRoutedIsTheSettledState() {
-        let a = account(proxyPool: "member", proxyRouted: true, helperRouted: true)
-        #expect(ProxyPool.statusText(for: a) == "In pool · routed")
-        #expect(ProxyPool.action(for: a) == nil)
-        #expect(ProxyPool.offersUnroute(for: a))
-    }
-
-    @Test func memberButUnroutedOffersRouting() {
-        // Tim's field state for LoanMeld and ModelDeck AI: in the pool for a
-        // week, own sessions never routed, and nothing surfaced it.
-        let a = account(proxyPool: "member", proxyRouted: false)
-        #expect(ProxyPool.statusText(for: a) == "In pool · not routed")
-        #expect(ProxyPool.action(for: a) == .route)
-        #expect(ProxyPool.offersUnroute(for: a) == false)
-    }
-
-    @Test func absentOffersTheJoin() {
-        // Tim's field state for Click AI: healthy in ModelDeck, invisible to
-        // the proxy.
-        let a = account(proxyPool: "absent", proxyRouted: false)
-        #expect(ProxyPool.statusText(for: a) == "Not in pool")
-        #expect(ProxyPool.action(for: a) == .join)
-        #expect(ProxyPool.offersUnroute(for: a) == false)
-        // Routed but NOT a member is a setup-order accident, not an expected
-        // half of the same fact — so that one combination IS stated.
-        let anomaly = account(proxyPool: "absent", proxyRouted: true)
-        #expect(ProxyPool.statusText(for: anomaly) == "Not in pool · routed")
-        #expect(ProxyPool.action(for: anomaly) == .join)
-        // And it can be unrouted from the ⋯ menu without joining first.
-        #expect(ProxyPool.offersUnroute(for: anomaly))
-    }
-
-    @Test func codexReportsMembershipOnly() {
-        // The daemon reports routing for Claude only, so a Codex row must
-        // not imply a routing state it has no evidence for — and routing is
-        // refused 400 for Codex, so no route/unroute affordance may appear.
-        let member = account(id: "x1", provider: "codex", label: "Codex One", proxyPool: "member")
+    @Test func aMemberIsTheSettledStateAndAbsentOffersTheJoin() {
+        let member = account(proxyPool: "member")
         #expect(ProxyPool.statusText(for: member) == "In pool")
         #expect(ProxyPool.action(for: member) == nil)
-        #expect(ProxyPool.offersUnroute(for: member) == false)
-        let absent = account(id: "x2", provider: "codex", label: "Codex Two", proxyPool: "absent")
+        let absent = account(proxyPool: "absent")
         #expect(ProxyPool.statusText(for: absent) == "Not in pool")
         #expect(ProxyPool.action(for: absent) == .join)
     }
@@ -104,28 +57,46 @@ struct ProxyPoolDerivationTests {
         // Forward skew: a value this build doesn't know is not a state it
         // may guess at (the #229/#235 downgrade contract in its own
         // direction).
-        let a = account(proxyPool: "quarantined", proxyRouted: false)
+        let a = account(proxyPool: "quarantined")
         #expect(ProxyPool.statusText(for: a) == nil)
         #expect(ProxyPool.action(for: a) == nil)
-        // CodeRabbit (PR #285): the ⋯ item must be gated the same way, or an
-        // unknown pool word offers an unroute the line itself won't render.
-        #expect(ProxyPool.offersUnroute(for: account(proxyPool: "quarantined", proxyRouted: true)) == false)
     }
 
-    @Test func unrouteRequiresTheLoopbackVerifiedFactWhenReported() {
-        // Adversarial review M4: `proxyRouted` is presence-only daemon-side
-        // (ANY ANTHROPIC_BASE_URL), so a corporate-gateway profile read as
-        // routed — and taking the offered "Stop routing sessions…" deletes
-        // the user's own config. `cliproxyRouted` is loopback-verified and
-        // decides when present.
-        let gateway = account(proxyPool: "member", proxyRouted: true, cliproxyRouted: false)
-        #expect(ProxyPool.offersUnroute(for: gateway) == false)
-        let loopback = account(proxyPool: "member", proxyRouted: true, cliproxyRouted: true)
-        #expect(ProxyPool.offersUnroute(for: loopback))
-        // An older daemon omits the field: the presence-only behavior is
-        // the only fact available and stays in force.
-        let oldDaemon = account(proxyPool: "member", proxyRouted: true, cliproxyRouted: nil)
-        #expect(ProxyPool.offersUnroute(for: oldDaemon))
+    /// Issue #784: membership and joining are the pool host's business.
+    @Test func aRemoteRoleMacNeverSaysPoolOrOffersTheJoin() {
+        for pool: String? in [nil, "member", "absent"] {
+            #expect(ProxyPool.statusText(for: account(proxyPool: pool), role: .remote) == nil)
+            #expect(ProxyPool.action(for: account(proxyPool: pool), role: .remote) == nil)
+        }
+    }
+
+    /// Decision 0047: once ModelDeck's own proxy is down and won't be started,
+    /// a join could only fail, and there is no pool to be outside of.
+    @Test @MainActor func aProxyThatWontStartOffersNoJoin() {
+        let absent = account(proxyPool: "absent")
+        #expect(ProxyPool.statusText(for: absent, proxyNotNeeded: true) == nil)
+        #expect(ProxyPool.action(for: absent, proxyNotNeeded: true) == nil)
+        let model = ProxyPoolModel(manager: ProxyManagerStub(join: .success(ProxyPoolJoin())), stateProvider: StateStub())
+        #expect(model.presentation(for: absent, proxyNotNeeded: true) == nil)
+        #expect(model.presentation(for: absent)?.display == .action(.join))
+        // A Claude row's own way out has nothing to do with that proxy.
+        let own = account(provider: "claude", proxyMove: .ownAddress)
+        #expect(model.presentation(for: own, proxyNotNeeded: true)?.display == .action(.connectDirectly))
+    }
+
+    /// Both deck layouts and the Settings row ask the lifecycle's phase. Not
+    /// `proxyNeeded` or the saved choice: a proxy the person runs, and the old
+    /// one while it still runs, can take a join.
+    @Test func TRIPWIRE_everySurfaceAsksWhetherTheProxyWontStart() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().appendingPathComponent("../../Sources/ModelDeckMac")
+        let deck = try String(contentsOf: sources.appendingPathComponent("DeckPopoverView.swift"), encoding: .utf8)
+        #expect(deck.contains("proxyNotNeeded: proxyModel.phase == .notNeeded,"), "two columns")
+        #expect(deck.contains("row: row.with(proxyNotNeeded: proxyNotNeeded),"), "two columns, the card")
+        #expect(deck.contains("row: row.with(proxyNotNeeded: proxyModel.phase == .notNeeded),"), "one column")
+        #expect(!deck.contains("row: row,"), "a card that leaves it out")
+        let settings = try String(contentsOf: sources.appendingPathComponent("SettingsWindowView.swift"), encoding: .utf8)
+        #expect(settings.contains("proxyNotNeeded: managedProxyModel.phase == .notNeeded"))
     }
 
     @Test func aJoinThatConfirmsNoMembershipIsNotReportedAsSuccess() {
@@ -149,84 +120,15 @@ struct ProxyPoolDerivationTests {
         let join = ProxyPool.joinConfirmation(label: "Click AI")
         #expect(join.contains("browser sign-in for Click AI"))
         #expect(join.contains("Nothing changes until"))
-        let route = ProxyPool.routeConfirmation(label: "LoanMeld")
-        #expect(route.contains("New LoanMeld sessions"))
-        #expect(route.contains("Running sessions are never touched"))
-        #expect(route.contains("reversible"))
-        let unroute = ProxyPool.unrouteConfirmation(label: "LoanMeld")
-        #expect(unroute.contains("stop going through the local proxy"))
-        #expect(unroute.contains("Running sessions are never touched"))
+        let direct = ProxyPool.connectDirectlyConfirmation(label: "LoanMeld")
+        #expect(direct.contains("New LoanMeld sessions"))
+        // A changed address reaches a session that is already open.
+        #expect(direct.hasSuffix("Sessions you have open switch over too, so this subscription "
+            + "needs its own Claude sign-in."))
         // The cancel copy never claims to abort an OAuth the daemon is
         // still watching for.
         #expect(ProxyPool.joinWaitStoppedText.contains("joins the pool on its own"))
         #expect(ProxyPool.joinWaitingText == "Waiting for browser sign-in…")
-    }
-}
-
-// MARK: - #784 routing off the pool host
-
-/// Issue #784 review: a remote-role daemon strips `proxyPool`, because pool
-/// membership is the host's business. Session routing is still this Mac's —
-/// through the forwarder on 127.0.0.1:8317 — so the row keeps its routing
-/// line, its Route offer and its Stop routing rollback, and never says
-/// "In pool".
-@Suite("Session routing stays on a remote-role Mac (issue #784)")
-struct ProxyPoolRemoteRoutingTests {
-    @Test func anUnroutedClaudeAccountOffersRouting() {
-        let a = account(proxyRouted: false, cliproxyRouted: false, helperRouted: false)
-        #expect(ProxyPool.statusText(for: a, role: .remote) == "Not routed")
-        #expect(ProxyPool.action(for: a, role: .remote) == .route)
-        #expect(ProxyPool.offersUnroute(for: a, role: .remote) == false)
-    }
-
-    @Test func aRoutedClaudeAccountKeepsItsRollback() {
-        let a = account(proxyRouted: true, cliproxyRouted: true, helperRouted: true)
-        #expect(ProxyPool.statusText(for: a, role: .remote) == "Routed")
-        #expect(ProxyPool.action(for: a, role: .remote) == nil)
-        #expect(ProxyPool.offersUnroute(for: a, role: .remote))
-        // The M4 rule holds here too: a gateway base URL that is not the
-        // local forwarder is the user's own config, never ours to delete.
-        let gateway = account(proxyRouted: true, cliproxyRouted: false)
-        #expect(ProxyPool.offersUnroute(for: gateway, role: .remote) == false)
-    }
-
-    @Test func membershipNeverShowsAndJoinIsNeverOffered() {
-        // Even a stray pool word from a skewed daemon says nothing here.
-        for pool: String? in [nil, "member", "absent"] {
-            let a = account(proxyPool: pool, proxyRouted: false)
-            #expect(ProxyPool.statusText(for: a, role: .remote)?.contains("pool") == false)
-            #expect(ProxyPool.action(for: a, role: .remote) != .join)
-        }
-        // Codex reports no routing, and joining happens on the host: nothing.
-        let codex = account(id: "x1", provider: "codex", label: "Codex One")
-        #expect(ProxyPool.statusText(for: codex, role: .remote) == nil)
-        #expect(ProxyPool.action(for: codex, role: .remote) == nil)
-        #expect(ProxyPool.offersUnroute(for: codex, role: .remote) == false)
-    }
-
-    @Test func theHostRowIsUnchanged() {
-        // The same remote-stripped account in host role renders nothing, as
-        // before #784 — and a host member row reads exactly as it did.
-        let stripped = account(proxyRouted: true, cliproxyRouted: true)
-        #expect(ProxyPool.statusText(for: stripped, role: .host) == nil)
-        #expect(ProxyPool.action(for: stripped, role: .host) == nil)
-        #expect(ProxyPool.offersUnroute(for: stripped, role: .host) == false)
-        let member = account(proxyPool: "member", proxyRouted: false)
-        #expect(ProxyPool.statusText(for: member, role: .host) == "In pool · not routed")
-        #expect(ProxyPool.action(for: member, role: .host) == .route)
-    }
-
-    @Test @MainActor func theRowPresentsRoutingInRemoteRole() {
-        let model = ProxyPoolModel(manager: ProxyManagerStub(), stateProvider: StateStub())
-        let unrouted = account(proxyRouted: false, cliproxyRouted: false)
-        #expect(model.presentation(for: unrouted, role: .remote)
-            == ProxyPoolRowPresentation(statusText: "Not routed", display: .action(.route), offersUnroute: false))
-        let routed = account(proxyRouted: true, cliproxyRouted: true)
-        #expect(model.presentation(for: routed, role: .remote)
-            == ProxyPoolRowPresentation(statusText: "Routed", display: .quiet, offersUnroute: true))
-        // Host role, same accounts: nothing, exactly as before.
-        #expect(model.presentation(for: unrouted, role: .host) == nil)
-        #expect(model.presentation(for: routed, role: .host) == nil)
     }
 }
 
@@ -236,7 +138,7 @@ struct ProxyPoolRemoteRoutingTests {
 struct ProxyPoolDecodingTests {
     private func decode(_ extra: String) throws -> DeckAccount {
         let json = """
-        {"id":"a1","provider":"claude","label":"Studio","enabled":true,"isDefault":false\(extra)}
+        {"id":"a1","provider":"codex","label":"Studio","enabled":true,"isDefault":false\(extra)}
         """
         return try JSONDecoder().decode(DeckAccount.self, from: Data(json.utf8))
     }
@@ -244,41 +146,32 @@ struct ProxyPoolDecodingTests {
     @Test func anOldDaemonRendersExactlyTodaysUI() throws {
         let a = try decode("")
         #expect(a.proxyPool == nil)
-        #expect(a.proxyRouted == nil)
-        #expect(a.helperRouted == nil)
         #expect(ProxyPool.statusText(for: a) == nil)
     }
 
     @Test func theNewFieldsDecode() throws {
-        let a = try decode(#","proxyPool":"member","proxyRouted":true,"cliproxyRouted":false,"helperRouted":true"#)
-        #expect(a.proxyPool == "member")
-        #expect(a.proxyRouted == true)
-        #expect(a.cliproxyRouted == false)
-        #expect(a.helperRouted == true)
+        #expect(try decode(#","proxyPool":"member""#).proxyPool == "member")
     }
 
     @Test func anUnexpectedShapeNeverFailsTheAccount() throws {
         // The AccountRenewAttempt policy: a field this build can't read is
         // an absent field, never a dead roster row.
-        let a = try decode(#","proxyPool":7,"proxyRouted":"yes","cliproxyRouted":"loopback","helperRouted":[1]"#)
+        let a = try decode(#","proxyPool":7"#)
         #expect(a.label == "Studio")
         #expect(a.proxyPool == nil)
-        #expect(a.proxyRouted == nil)
-        #expect(a.cliproxyRouted == nil)
-        #expect(a.helperRouted == nil)
     }
 
     @Test func everyPreExistingFieldStillDecodes() throws {
         // The custom decoder replaced a synthesized one — the pre-#279
         // fields must be byte-compatible, so pin a fully populated account.
         let json = """
-        {"id":"a1","provider":"claude","label":"Studio","identity":"placeholder@example.test",
+        {"id":"a1","provider":"codex","label":"Studio","identity":"placeholder@example.test",
          "purpose":"work","color":"blue","profileRef":"/tmp/p","enabled":true,"isDefault":true,
          "authState":"signin-required","signinReason":"expired",
          "lastRefreshError":{"message":"boom"},
          "claudeStatusline":{"installed":true},
          "renew":{"available":true,"authOverride":false},
-         "proxyWeight":8,"proxyFableExcluded":true}
+         "proxyWeight":8}
         """
         let a = try JSONDecoder().decode(DeckAccount.self, from: Data(json.utf8))
         #expect(a.identity == "placeholder@example.test")
@@ -292,7 +185,6 @@ struct ProxyPoolDecodingTests {
         #expect(a.claudeStatusline?.installed == true)
         #expect(a.renew?.available == true)
         #expect(a.proxyWeight == 8)
-        #expect(a.proxyFableExcluded == true)
     }
 }
 
@@ -337,7 +229,7 @@ struct ProxyPoolModelTests {
         // standard daemon error; the detail is sanitized daemon-side (the
         // child's output may carry tokened OAuth URLs) and renders verbatim.
         let manager = ProxyManagerStub(join: .failure(DaemonClientError.daemonError(
-            message: "CLIProxyAPI claude login timed out before a matching auth file appeared",
+            message: "CLIProxyAPI codex login timed out before a matching auth file appeared",
             status: 504
         )))
         let model = ProxyPoolModel(manager: manager, stateProvider: StateStub())
@@ -345,7 +237,7 @@ struct ProxyPoolModelTests {
         model.beginJoin(account: a)
         await model.joinTasks[a.id]?.value
         #expect(model.presentation(for: a)?.display
-            == .error("CLIProxyAPI claude login timed out before a matching auth file appeared"))
+            == .error("CLIProxyAPI codex login timed out before a matching auth file appeared"))
     }
 
     // Issue #784: a join the daemon set aside because the role moved to
@@ -415,57 +307,57 @@ struct ProxyPoolModelTests {
             "the abandoned attempt overwrote the live one's outcome")
     }
 
-    @Test func routingWritesReReadTheDaemonsTruth() async {
-        let manager = ProxyManagerStub(routing: .success(ProxyRoutingState(proxyRouted: true)))
+    @Test func connectingDirectlyReReadsTheDaemonsTruth() async {
+        let manager = ProxyManagerStub()
         let states = StateStub()
         let model = ProxyPoolModel(manager: manager, stateProvider: states)
         var applied = 0
         model.onStateChanged = { _ in applied += 1 }
-        let a = account(proxyPool: "member", proxyRouted: false)
+        let a = account(provider: "claude", proxyMove: .ownAddress)
 
-        await model.setRouting(account: a, enabled: true)
+        await model.connectDirectly(account: a)
 
-        #expect(manager.routingCalls.map(\.1) == [true])
+        #expect(manager.connectedIDs == ["a1"])
         #expect(model.phase(for: a.id) == nil)
         #expect(applied == 1, "the status line must render re-read state, never an optimistic echo")
     }
 
-    @Test func aRefusedRoutingWriteRendersTheRefusal() async {
-        let manager = ProxyManagerStub(routing: .failure(DaemonClientError.daemonError(
+    @Test func aRefusedConnectDirectlyRendersTheRefusal() async {
+        let manager = ProxyManagerStub(connectFailure: DaemonClientError.daemonError(
             message: "a renewal is in flight for this subscription", status: 409
-        )))
+        ))
         let model = ProxyPoolModel(manager: manager, stateProvider: StateStub())
-        let a = account(proxyPool: "member", proxyRouted: false)
+        let a = account(provider: "claude", proxyMove: .ownAddress)
 
-        await model.setRouting(account: a, enabled: true)
+        await model.connectDirectly(account: a)
 
         #expect(model.presentation(for: a)?.display
             == .error("a renewal is in flight for this subscription"))
         // And the armed action is NOT re-offered over an unread refusal.
-        #expect(model.presentation(for: a)?.display != .action(.route))
+        #expect(model.presentation(for: a)?.display != .action(.connectDirectly))
     }
 
     @Test func anUnreadOutcomeOutranksTheArmedAction() async {
-        let manager = ProxyManagerStub(routing: .failure(DaemonClientError.daemonError(
+        let manager = ProxyManagerStub(connectFailure: DaemonClientError.daemonError(
             message: "nope", status: 409
-        )))
+        ))
         let model = ProxyPoolModel(manager: manager, stateProvider: StateStub())
-        let a = account(proxyPool: "member", proxyRouted: false)
-        await model.setRouting(account: a, enabled: true)
+        let a = account(provider: "claude", proxyMove: .ownAddress)
+        await model.connectDirectly(account: a)
         #expect(model.presentation(for: a)?.display == .error("nope"))
         model.dismissOutcome(accountID: a.id)
-        #expect(model.presentation(for: a)?.display == .action(.route))
+        #expect(model.presentation(for: a)?.display == .action(.connectDirectly))
     }
 
-    @Test func aLateFailureStillAnswersEvenIfThePoolKeyVanishes() async {
+    @Test func aLateFailureStillAnswersEvenIfTheRowGoesQuiet() async {
         // #199's rule: a click's answer lands at the click site. If the
-        // daemon stops reporting pool state mid-attempt, the row must still
+        // daemon stops reporting the state mid-attempt, the row must still
         // show what happened rather than silently rendering nothing.
-        let manager = ProxyManagerStub(routing: .failure(DaemonClientError.daemonError(
+        let manager = ProxyManagerStub(connectFailure: DaemonClientError.daemonError(
             message: "gone", status: 409
-        )))
+        ))
         let model = ProxyPoolModel(manager: manager, stateProvider: StateStub())
-        await model.setRouting(account: account(proxyPool: "member", proxyRouted: false), enabled: true)
+        await model.connectDirectly(account: account(provider: "claude", proxyMove: .ownAddress))
         let presentation = model.presentation(for: account())
         #expect(presentation?.display == .error("gone"))
         #expect(presentation?.statusText == "")
@@ -480,11 +372,11 @@ struct ProxyPoolModelTests {
         // Adversarial review M7: the mandatory post-mutation re-read used
         // `try?` — a failure left the row rendering pre-mutation state with
         // no hint until the next auto-refresh. It must land on the row.
-        let manager = ProxyManagerStub(routing: .success(ProxyRoutingState(proxyRouted: true)))
+        let manager = ProxyManagerStub()
         let model = ProxyPoolModel(manager: manager, stateProvider: FailingStateStub())
-        let a = account(proxyPool: "member", proxyRouted: false)
+        let a = account(provider: "claude", proxyMove: .ownAddress)
 
-        await model.setRouting(account: a, enabled: true)
+        await model.connectDirectly(account: a)
 
         #expect(model.presentation(for: a)?.display == .note(ProxyPool.stateRefreshFailedText))
     }
@@ -492,13 +384,13 @@ struct ProxyPoolModelTests {
     @Test func aFailedRefreshRidesAnUnreadError() async {
         // An unread error outranks notes in `presentation`, so the refresh
         // failure appends there — a note behind the error would never render.
-        let manager = ProxyManagerStub(routing: .failure(DaemonClientError.daemonError(
+        let manager = ProxyManagerStub(connectFailure: DaemonClientError.daemonError(
             message: "nope", status: 409
-        )))
+        ))
         let model = ProxyPoolModel(manager: manager, stateProvider: FailingStateStub())
-        let a = account(proxyPool: "member", proxyRouted: false)
+        let a = account(provider: "claude", proxyMove: .ownAddress)
 
-        await model.setRouting(account: a, enabled: true)
+        await model.connectDirectly(account: a)
 
         #expect(model.presentation(for: a)?.display
             == .error("nope " + ProxyPool.stateRefreshFailedText))
@@ -530,7 +422,7 @@ struct ProxyPoolModelTests {
 @Suite("Deck ⑂ badge gains the absent state (issue #279)")
 struct ProxyAbsentBadgeTests {
     private func row(_ a: DeckAccount) -> DeckAccountRow {
-        DeckAccountRow(account: a, provider: .claude, windows: [], isActive: false)
+        DeckAccountRow(account: a, provider: .codex, windows: [], isActive: false)
     }
 
     @Test func absentRendersTheGlyphWithNoNumber() {
@@ -558,13 +450,20 @@ struct ProxyAbsentBadgeTests {
         // A weighted row keeps its pre-#279 wording exactly.
         let weighted = DeckAccountRow(
             account: DeckAccount(
-                id: "a1", provider: "claude", label: "Studio",
+                id: "a1", provider: "codex", label: "Studio",
                 enabled: true, isDefault: false, authState: "ok", proxyWeight: 3
             ),
-            provider: .claude, windows: [], isActive: false
+            provider: .codex, windows: [], isActive: false
         )
         #expect(weighted.accessibilityLabel(showsIdentity: false, isMenuBarSource: false)
             .contains("proxy routing weight 3"))
+    }
+
+    /// Decision 0047: the mark and the spoken label go together.
+    @Test func aProxyThatWontStartLeavesNoMark() {
+        let absent = row(account(proxyPool: "absent")).with(proxyNotNeeded: true)
+        #expect(absent.proxyWeightPresentation == nil)
+        #expect(!absent.accessibilityLabel(showsIdentity: false).contains("proxy pool"))
     }
 
     @Test func theBadgeTooltipNamesTheAbsentState() {
@@ -759,14 +658,13 @@ struct IdentityVerifyModelTests {
 
 private final class ProxyManagerStub: ProxyPoolManaging, @unchecked Sendable {
     enum JoinResult { case success(ProxyPoolJoin), failure(Error) }
-    enum RoutingResult { case success(ProxyRoutingState), failure(Error) }
 
     private let join: JoinResult
-    private let routing: RoutingResult
+    private let connectFailure: Error?
     private let lock = NSLock()
     private var _joinedIDs: [String] = []
     var joinedIDs: [String] { lock.withLock { _joinedIDs } }
-    private(set) var routingCalls: [(String, Bool)] = []
+    private(set) var connectedIDs: [String] = []
 
     /// Optional gate: when true, the FIRST join takes its queued outcome and
     /// parks — atomically, under the lock — until `releaseFirstJoin()`, so a
@@ -797,10 +695,10 @@ private final class ProxyManagerStub: ProxyPoolManaging, @unchecked Sendable {
 
     init(
         join: JoinResult = .success(ProxyPoolJoin()),
-        routing: RoutingResult = .success(ProxyRoutingState())
+        connectFailure: Error? = nil
     ) {
         self.join = join
-        self.routing = routing
+        self.connectFailure = connectFailure
     }
 
     /// Per-attempt results, consumed in order; falls back to `join` when
@@ -836,12 +734,9 @@ private final class ProxyManagerStub: ProxyPoolManaging, @unchecked Sendable {
         }
     }
 
-    func setProxyRouting(accountID: String, enabled: Bool) async throws -> ProxyRoutingState {
-        routingCalls.append((accountID, enabled))
-        switch routing {
-        case .success(let value): return value
-        case .failure(let error): throw error
-        }
+    func connectDirectly(accountID: String) async throws {
+        connectedIDs.append(accountID)
+        if let connectFailure { throw connectFailure }
     }
 }
 

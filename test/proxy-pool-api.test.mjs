@@ -102,7 +102,7 @@ async function request(app, route, { authenticated = true, method = 'POST' } = {
 test('proxy-pool and routing POSTs are token-gated and return their exact service shapes', async (t) => {
   const data = fixture(t);
   const routes = [
-    `/api/accounts/${data.claude.id}/proxy-pool/join`,
+    `/api/accounts/${data.codex.id}/proxy-pool/join`,
     `/api/accounts/${data.claude.id}/proxy-routing/wire`,
     `/api/accounts/${data.claude.id}/proxy-routing/unwire`,
   ];
@@ -117,8 +117,8 @@ test('proxy-pool and routing POSTs are token-gated and return their exact servic
   let result = await request(data.app, routes[0]);
   assert.equal(result.status, 200);
   assert.deepEqual(result.body, {
-    accountId: data.claude.id,
-    provider: 'claude',
+    accountId: data.codex.id,
+    provider: 'codex',
     proxyPool: 'member',
     alreadyMember: false,
   });
@@ -142,7 +142,7 @@ test('proxy-pool and routing POSTs are token-gated and return their exact servic
     helperRouted: false,
   });
   assert.deepEqual(data.calls, [
-    ['join', data.claude.id],
+    ['join', data.codex.id],
     ['wire', data.claude.id],
     ['unwire', data.claude.id],
   ]);
@@ -176,14 +176,14 @@ test('Claude-only routing returns the service provider-mismatch 400 for Codex', 
 });
 
 test('join and routing conflicts propagate as honest 409 JSON responses', async (t) => {
-  const joinMessage = 'a claude proxy-pool join is already in progress';
+  const joinMessage = 'a codex proxy-pool join is already in progress';
   const routingMessage = "cannot change proxy routing while this account's Claude renewal is in progress";
   const data = fixture(t, {
     async joinProxyPool() { throw statusError(joinMessage, 409); },
     async wireProxyRouting() { throw statusError(routingMessage, 409); },
   });
 
-  let result = await request(data.app, `/api/accounts/${data.claude.id}/proxy-pool/join`);
+  let result = await request(data.app, `/api/accounts/${data.codex.id}/proxy-pool/join`);
   assert.equal(result.status, 409);
   assert.deepEqual(result.body, { error: joinMessage });
 
@@ -199,16 +199,16 @@ function reloginFixture(t, overrides = {}) {
     async startProxyRelogin(accountId) {
       return {
         accountId,
-        provider: 'claude',
+        provider: 'codex',
         phase: 'awaiting-browser',
         url: 'https://provider.invalid/authorize',
       };
     },
     async proxyReloginState(accountId) {
-      return { accountId, provider: 'claude', phase: 'awaiting-browser' };
+      return { accountId, provider: 'codex', phase: 'awaiting-browser' };
     },
     async cancelProxyRelogin(accountId) {
-      return { accountId, provider: 'claude', phase: 'cancelled', cancelledUpstream: true };
+      return { accountId, provider: 'codex', phase: 'cancelled', cancelledUpstream: true };
     },
     ...overrides,
   });
@@ -216,7 +216,7 @@ function reloginFixture(t, overrides = {}) {
 
 test('the relogin start POST is token-gated and hands back the proxy authorize URL', async (t) => {
   const data = reloginFixture(t);
-  const route = `/api/accounts/${data.claude.id}/proxy-relogin`;
+  const route = `/api/accounts/${data.codex.id}/proxy-relogin`;
 
   const rejected = await request(data.app, route, { authenticated: false });
   assert.equal(rejected.status, 403);
@@ -224,8 +224,8 @@ test('the relogin start POST is token-gated and hands back the proxy authorize U
   const started = await request(data.app, route);
   assert.equal(started.status, 200);
   assert.deepEqual(started.body, {
-    accountId: data.claude.id,
-    provider: 'claude',
+    accountId: data.codex.id,
+    provider: 'codex',
     phase: 'awaiting-browser',
     url: 'https://provider.invalid/authorize',
   });
@@ -234,7 +234,7 @@ test('the relogin start POST is token-gated and hands back the proxy authorize U
 test('the relogin poll answers on GET, like every other daemon read', async (t) => {
   // Reading the phase of a flow the user already started is not a mutation.
   const data = reloginFixture(t);
-  const result = await request(data.app, `/api/accounts/${data.claude.id}/proxy-relogin`, {
+  const result = await request(data.app, `/api/accounts/${data.codex.id}/proxy-relogin`, {
     method: 'GET',
     authenticated: false,
   });
@@ -244,7 +244,7 @@ test('the relogin poll answers on GET, like every other daemon read', async (t) 
 
 test('relogin cancel is token-gated and reports whether the proxy dropped its session', async (t) => {
   const data = reloginFixture(t);
-  const route = `/api/accounts/${data.claude.id}/proxy-relogin/cancel`;
+  const route = `/api/accounts/${data.codex.id}/proxy-relogin/cancel`;
   assert.equal((await request(data.app, route, { authenticated: false })).status, 403);
   const cancelled = await request(data.app, route);
   assert.equal(cancelled.status, 200);
@@ -261,7 +261,7 @@ test('relogin routes 404 an unknown account and propagate the service refusal ve
   assert.equal(missing.status, 404);
   assert.deepEqual(missing.body, { error: 'account not found' });
 
-  const refused = await request(data.app, `/api/accounts/${data.claude.id}/proxy-relogin`);
+  const refused = await request(data.app, `/api/accounts/${data.codex.id}/proxy-relogin`);
   assert.equal(refused.status, 409);
   assert.deepEqual(refused.body, { error: message });
 });

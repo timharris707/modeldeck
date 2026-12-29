@@ -11,7 +11,7 @@ import { clientKeyService, clientKeyHelperCommand } from '../src/client-key-help
 
 const TOKEN = 'pool-key-placeholder-token';
 const HASH = 'a'.repeat(64);
-const ENTRY = { keySha256: HASH, machine: 'client-one', profileSlug: 'work', profileLabel: 'Work' };
+const ENTRY = { keySha256: HASH, machine: 'client-one', profileSlug: 'work', profileLabel: 'Work', provider: 'codex' };
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-pool-keys-'));
@@ -79,6 +79,26 @@ test('#786 pool-key API requires mutation auth, validates whole batches, and exp
   assert.ok(revoked.body.keys[0].revokedAt);
 });
 
+test('TRIPWIRE claude-no-pool-key: the daemon registers a key for Codex only, and whole batches are refused', async (t) => {
+  const data = fixture(t);
+  const codex = data.store.saveAccount({ provider: 'codex', label: 'Code', profileRef: path.join(data.home, 'codex') });
+  const add = (...entries) => request(data, undefined, { method: 'POST', body: { add: entries } });
+  for (const patch of [
+    { profileSlug: data.account.id }, { profileSlug: data.account.id, provider: undefined }, { profileSlug: 't3-claudeAgent' },
+    { profileSlug: null }, { profileSlug: undefined },
+    // What an older copy of the tool sends for a Claude id this Mac has never seen.
+    { provider: undefined }, { provider: 'claude' },
+  ]) {
+    const refused = await add({ ...ENTRY, keySha256: 'b'.repeat(64) }, { ...ENTRY, ...patch });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, 'claude-direct-only');
+    assert.equal(refused.body.error, 'ModelDeck no longer adds Claude to a proxy. Claude connects directly.');
+    assert.deepEqual(data.store.poolClientKeys(), []);
+  }
+  assert.equal((await add(ENTRY, { ...ENTRY, keySha256: 'b'.repeat(64), profileSlug: codex.id, provider: undefined })).status, 200);
+  assert.deepEqual((await request(data)).body.keys.map((row) => row.provider).filter(Boolean), ['codex'], 'only its own profiles are named');
+});
+
 test('#786 pool-key endpoints refuse remote role with 409', async (t) => {
   const data = fixture(t);
   data.store.saveSettings({ proxyRole: 'remote' });
@@ -98,7 +118,7 @@ test('#786 revokeWhere is token-gated and revokes only explicit hashes and initi
     { ...ENTRY, keySha256: 'c'.repeat(64), machine: 'client-two' },
     { ...ENTRY, keySha256: 'd'.repeat(64), profileSlug: null },
   ];
-  await request(data, undefined, { method: 'POST', body: { add: rows } });
+  for (const row of rows) data.store.addPoolClientKey(row);
   const post = (body, auth = true) => request(data, undefined, { method: 'POST', body, auth });
   const selection = { revokeWhere: { machine: 'client-one', profileSlug: 'work', keySha256s: [HASH], hashPrefixes: [] } };
   assert.equal((await post(selection, false)).status, 403);
@@ -193,33 +213,10 @@ test('#786 revokeWhere prefix uniqueness is checked within the machine/profile s
   assert.equal(data.store.poolClientKeys().filter((row) => row.revokedAt).length, 1);
 });
 
-test('#786 client helper accepts only consent for its role and still probes Keychain metadata', { skip: process.platform !== 'darwin' && 'per-profile Keychain items are macOS-only' }, async (t) => {
+test('the old client-key-helper request gets a refusal with its reason and changes nothing (decision 0047)', async (t) => {
   const data = fixture(t);
-  const route = `/api/accounts/${data.account.id}/client-key-helper`;
-  const post = (body) => request(data, route, { method: 'POST', body });
-  const host = await post({ poolHostVerified: true });
-  assert.equal(host.status, 409);
-  assert.equal(host.body.code, 'proxy-role-host');
+  const result = await request(data, `/api/accounts/${data.account.id}/client-key-helper`, { method: 'POST', body: { configWriteVerified: true } });
+  assert.equal(result.status, 409);
+  assert.equal(result.body.code, 'claude-direct-only');
   assert.equal(data.calls.length, 0);
-  data.store.saveSettings({ proxyRole: 'remote' });
-  for (const body of [{}, { configWriteVerified: true }, { poolHostVerified: true, configWriteVerified: true }]) {
-    const response = await post(body);
-    assert.equal(response.status, 409);
-    assert.equal(response.body.code, 'proxy-role-remote');
-  }
-  assert.equal(data.calls.length, 0);
-  const exec = data.service.exec;
-  data.service.exec = async () => { throw new Error('not found'); };
-  assert.equal((await post({ poolHostVerified: true })).status, 409);
-  data.service.exec = exec;
-  const result = await post({ poolHostVerified: true });
-  assert.equal(result.status, 200);
-  assert.equal(result.body.clientKeyHelper.complete, true);
-  assert.equal(result.body.clientKeyHelper.legacySharedKeyStillAdmitted, false,
-    'the pool host installed this profile key, not the client\'s legacy shared key');
-  assert.deepEqual(data.calls[0].slice(0, 2), ['/usr/bin/security', ['find-generic-password', '-s', clientKeyService(data.account.id)]]);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(data.home, 'settings.json'))).apiKeyHelper,
-    clientKeyHelperCommand(clientKeyService(data.account.id)));
-  data.store.saveSettings({ proxyRole: 'host' });
-  assert.equal((await post({ configWriteVerified: true })).status, 200);
 });

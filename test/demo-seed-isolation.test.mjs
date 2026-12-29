@@ -105,6 +105,8 @@ test('seeder succeeds in an isolated demo directory', (t) => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /"seeded":true/);
   assert.ok(fs.existsSync(path.join(demoDir, 'modeldeck.sqlite')));
+  // Claude connects directly (decision 0047): the demo has no Claude proxy sign-ins.
+  assert.equal(fs.existsSync(path.join(demoDir, 'cliproxy-auth')), false);
 });
 
 test('demo-daemon.sh refuses the live port and the live directory through a symlink', (t) => {

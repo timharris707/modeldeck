@@ -9,9 +9,9 @@ import Testing
 // the port answers and nothing behind it is theirs to manage. The daemon
 // reports `proxy: { role }` in /api/state and refuses pool work in remote
 // role. These pin the app's side: the role decodes tolerantly and is
-// remembered across launches, the first-launch question never appears off
-// the pool host, the header says where the pool is in one quiet label, and
-// the app is wired so a state's role lands before any launch-time decision.
+// remembered across launches, the header says where the pool is in one quiet
+// label, and the app is wired so a state's role lands before any launch-time
+// decision.
 //
 // The lifecycle half (never starts, stops only its own proxy, never waits
 // on the daemon) lives with its fakes in ManagedProxyTests.swift.
@@ -156,132 +156,15 @@ struct Issue784RoleCopyTests {
         #expect(!ProxyRoleCopy.isRemoteRefusal(URLError(.timedOut)))
     }
 
-    @Test("Settings states the reason in remote role and offers neither Enable nor Stop Managing")
+    @Test("Settings states the reason in remote role and offers no action")
     func settingsInRemoteRole() {
         for choice: ManagedProxyOnboardingChoice? in [nil, .adopted, .coexist, .managedEnabled, .managedDeclined] {
-            #expect(ManagedProxyOnboardingCopy.settingsSummary(for: choice, role: .remote)
-                == ProxyRoleCopy.remoteReason)
-            #expect(ManagedProxyOnboardingCopy.settingsSummary(for: choice, role: .host)
-                == ManagedProxyOnboardingCopy.settingsSummary(for: choice))
+            #expect(ManagedProxyOnboardingCopy.settingsLines(
+                choice: choice, role: .remote, phase: .remotePool, facts: nil
+            ) == [ProxyRoleCopy.remoteReason])
         }
         #expect(!managedProxySettingsOffersActions(role: .remote))
         #expect(managedProxySettingsOffersActions(role: .host))
-    }
-}
-
-// MARK: - The first-launch question
-
-/// Flips the role while supervision inspection is out — the window between
-/// the adoption click and the stop.
-private final class RoleFlippingInspector: ExternalProxySupervisionInspecting, @unchecked Sendable {
-    @MainActor var model: ManagedProxyOnboardingModel?
-
-    func inspectSupervision() async -> ExternalProxySupervision {
-        await MainActor.run { _ = model?.applyProxyRole(.remote) }
-        return .launchAgent(label: "com.example.cliproxyapi", plistPath: "/p.plist")
-    }
-}
-
-@MainActor
-@Suite("Issue #784 — no first-launch question off the pool host")
-struct Issue784OnboardingTests {
-    @Test("remote role asks nothing and never sends the handshake through the forwarder")
-    func remoteRoleAsksNothing() async {
-        let detector = FakeDetector([answeringConfirmed])
-        let model = makeOnboardingModel(detector: detector, proxyRole: .remote)
-        await model.evaluateOnLaunch()
-        #expect(model.phase == .hidden)
-        #expect(detector.calls == 0)
-    }
-
-    @Test("a remembered remote role asks nothing at launch; a state that says host asks then")
-    func rememberedRemoteAsksOnHost() async {
-        let detector = FakeDetector([.silent])
-        let model = makeOnboardingModel(detector: detector, proxyRole: .remote)
-        await model.evaluateOnLaunch()
-        #expect(model.phase == .hidden)
-        #expect(detector.calls == 0)
-
-        await model.applyProxyRole(.host)?.value
-        #expect(model.phase == .consent)
-        #expect(detector.calls == 1)
-    }
-
-    @Test("a card that is up is withdrawn when the role moves to remote, and asked again back on host")
-    func cardWithdrawnOnRemote() async {
-        let store = FakeOnboardingStore()
-        let model = makeOnboardingModel(detection: [answeringConfirmed], store: store)
-        await model.evaluateOnLaunch()
-        #expect(model.phase == .adoptionOffer(.cliProxyAPI))
-
-        #expect(model.applyProxyRole(.remote) == nil)
-        #expect(model.phase == .hidden)
-        // Withdrawn, not answered.
-        #expect(store.choice == nil)
-
-        await model.applyProxyRole(.host)?.value
-        #expect(model.phase == .adoptionOffer(.cliProxyAPI))
-    }
-
-    @Test("an answered question stays answered whatever the role does")
-    func answeredStaysAnswered() async {
-        let detector = FakeDetector([.silent])
-        let model = makeOnboardingModel(
-            store: FakeOnboardingStore(choice: .managedDeclined),
-            detector: detector,
-            proxyRole: .remote
-        )
-        await model.evaluateOnLaunch()
-        #expect(model.applyProxyRole(.host) == nil)
-        #expect(model.phase == .hidden)
-        #expect(detector.calls == 0)
-    }
-
-    @Test("adoption in remote role stops nothing, starts nothing, and is recorded")
-    func adoptionRefusedInRemoteRole() async {
-        let store = FakeOnboardingStore()
-        let spy = LifecycleSpy()
-        let stopper = FakeStopper(succeeds: true)
-        let model = makeOnboardingModel(
-            supervision: .launchAgent(label: "com.example.cliproxyapi", plistPath: "/p.plist"),
-            store: store, spy: spy, stopper: stopper, proxyRole: .remote
-        )
-        await model.adopt()
-
-        #expect(stopper.stopped.isEmpty)
-        #expect(spy.adoptions == 0)
-        #expect(spy.starts == 0)
-        #expect(store.choice == nil)
-        guard case .record(let record) = model.phase else {
-            Issue.record("a refused adoption is still a visible record, got \(model.phase)")
-            return
-        }
-        #expect(record == remoteRoleAdoptionRecord())
-        #expect(record.outcome == .refused(reason: ProxyRoleCopy.remoteReason))
-        // Never the generic advice to stop "your proxy": here that is the
-        // forwarder to the pool host.
-        #expect(!record.lines.joined().contains("Stop your proxy yourself"))
-    }
-
-    @Test("a role that moves to remote while adoption inspects stops nothing")
-    func roleMovesDuringAdoption() async {
-        let store = FakeOnboardingStore()
-        let spy = LifecycleSpy()
-        let stopper = FakeStopper(succeeds: true)
-        let inspector = RoleFlippingInspector()
-        let model = makeOnboardingModel(
-            detection: [answeringConfirmed, .silent],
-            store: store, spy: spy, stopper: stopper,
-            supervisionInspector: inspector
-        )
-        inspector.model = model
-        await model.evaluateOnLaunch()
-        await model.adopt()
-
-        #expect(stopper.stopped.isEmpty)
-        #expect(spy.adoptions == 0)
-        #expect(store.choice == nil)
-        #expect(model.lastAdoptionRecord == remoteRoleAdoptionRecord())
     }
 }
 
@@ -354,42 +237,42 @@ struct Issue784AppSourceTripwireTests {
         #expect(!view.contains(".accessibilityElement("))
     }
 
-    /// The startup ordering rests on three facts in the app: the onboarding
-    /// model starts from the lifecycle's remembered role, every fresh state
-    /// applies the role synchronously (not in a Task, which could run after
-    /// the launch-time evaluation), and the launch evaluates the proxy only
-    /// after the first read.
-    @Test("TRIPWIRE role-before-launch-decision: one remembered role, applied on every state, before the launch evaluates")
+    /// The startup ordering rests on two facts in the app: every fresh state
+    /// applies the role, and whether the proxy is still needed (decision
+    /// 0047), synchronously (not in a Task, which could run after the
+    /// launch-time evaluation), and the launch evaluates the proxy only after
+    /// the first read, for a saved yes only.
+    @Test("TRIPWIRE role-before-launch-decision: role and need applied on every state, before the launch evaluates")
     func appAppliesTheRoleBeforeTheLaunchDecision() throws {
         let app = try Self.source("Sources/ModelDeckMac/ModelDeckMacApp.swift")
-        #expect(app.contains("proxyRole: managedProxyModel.proxyRole"))
-
         let hook = try #require(app.range(of: "statusModel.onStateUpdate = {"))
         let firstTask = try #require(app.range(of: "Task {", range: hook.upperBound..<app.endIndex))
         let synchronous = app[hook.upperBound..<firstTask.lowerBound]
         #expect(synchronous.contains("managedProxyModel?.applyProxyRole(state.proxyRole)"))
-        #expect(synchronous.contains("proxyOnboardingModel?.applyProxyRole(state.proxyRole)"))
+        #expect(synchronous.contains("managedProxyModel?.applyProxyNeeded(state.managedProxyNeeded)"))
 
         let anchors = [
             "LaunchReconciliation.runAlongsideFirstRead(",
+            "if managedProxyMayRunAtLaunch(",
             "await managedProxyModel.evaluateOnLaunch()",
-            "await proxyOnboardingModel.evaluateOnLaunch()",
+            "managedProxyModel.startMonitoring()",
         ]
         let positions = anchors.map { app.range(of: $0)?.lowerBound }
         #expect(positions.allSatisfy { $0 != nil })
         #expect(positions.compactMap { $0 } == positions.compactMap { $0 }.sorted())
     }
 
-    /// Off the pool host there is no proxy of this Mac's own to enable or
-    /// hand back, so Settings → Managed proxy may render neither control
+    /// Off the pool host there is no proxy of this Mac's own to hand back or
+    /// clean up, so Settings → Managed proxy may render neither control
     /// outside the role gate.
-    @Test("TRIPWIRE settings-lifecycle-controls-behind-role-gate: Enable and Stop Managing render only inside it")
+    @Test("TRIPWIRE settings-lifecycle-controls-behind-role-gate: Stop Managing and the old sign-ins render only inside it")
     func settingsControlsSitBehindTheRoleGate() throws {
         let views = try Self.source("Sources/ModelDeckMac/ManagedProxyOnboardingViews.swift")
         let section = try Self.block(in: views[...], openingAt: "struct ManagedProxySection: View {")
         let body = try Self.block(in: section, openingAt: "var body: some View {")
-        let gate = try Self.block(in: body, openingAt: "if managedProxySettingsOffersActions(role: model.proxyRole) {")
-        for control in ["stopManaging", "ManagedProxyOnboardingCopy.enableFromSettingsTitle"] {
+        let gate = try Self.block(in: body, openingAt: "if managedProxySettingsOffersActions(role: proxyModel.proxyRole) {")
+        #expect(gate.contains("if managedProxyStopOffered(choice: model.choice, phase: proxyModel.phase) {\n                        stopManaging"))
+        for control in ["stopManaging", "signins\n"] {
             let inBody = body.components(separatedBy: control).count - 1
             let inGate = gate.components(separatedBy: control).count - 1
             #expect(inBody > 0, "\(control) no longer renders in the section; the tripwire must not pass on nothing")

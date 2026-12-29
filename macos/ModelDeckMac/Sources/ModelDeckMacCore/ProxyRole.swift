@@ -10,9 +10,9 @@ import Foundation
 // refuses pool sign-in, sign-in repair, weight and credential reads with
 // `code: "proxy-role-remote"` and the sentence below.
 //
-// The app's half: in remote role it never starts, adopts, probes, or offers
-// to set up the bundled proxy; it stops the one it started when the role
-// moves to remote; and the deck header says, quietly, where the pool is.
+// The app's half: in remote role it never starts or probes the bundled proxy;
+// it stops the one it started when the role moves to remote; and the deck
+// header says, quietly, where the pool is.
 //
 // Issue #788 (slice 4): once the daemon reports the pool host's usage page,
 // that label opens the page and says when it last answered. The app never
@@ -43,20 +43,30 @@ public enum ProxyRole: String, Codable, Equatable, Sendable {
 /// host.
 public protocol ProxyRoleRemembering: AnyObject, Sendable {
     var lastSeenRole: ProxyRole? { get set }
+    /// Whether a state last said ModelDeck's own proxy is still needed
+    /// (decision 0047). nil reads as needed.
+    var lastSeenNeeded: Bool? { get set }
 }
 
 /// Keeps the role for this process only: tests, previews, and dev builds.
 public final class EphemeralProxyRoleMemory: ProxyRoleRemembering, @unchecked Sendable {
     private let lock = NSLock()
     private var role: ProxyRole?
+    private var needed: Bool?
 
-    public init(_ role: ProxyRole? = nil) {
+    public init(_ role: ProxyRole? = nil, needed: Bool? = nil) {
         self.role = role
+        self.needed = needed
     }
 
     public var lastSeenRole: ProxyRole? {
         get { lock.withLock { role } }
         set { lock.withLock { role = newValue } }
+    }
+
+    public var lastSeenNeeded: Bool? {
+        get { lock.withLock { needed } }
+        set { lock.withLock { needed = newValue } }
     }
 }
 

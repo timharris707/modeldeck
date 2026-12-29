@@ -447,6 +447,7 @@ public final class MenuBarStatusModel: ObservableObject {
     private let usageRefresher: (any UsageRefreshing)?
     private let deckOpenReporter: (any DeckOpenReporting)?
     private let openFollowUpDelays: [TimeInterval]
+    private let openRetryDelays: [TimeInterval]
     /// Issue #660: nil makes every timeout read as unreachable (pre-#660).
     private let healthProbe: (any DaemonHealthProbing)?
     private let clock: @Sendable () -> Date
@@ -459,6 +460,7 @@ public final class MenuBarStatusModel: ObservableObject {
         deckOpenReporter: (any DeckOpenReporting)? = nil,
         // Google's program usually takes 4 seconds and is stopped at 30.
         openFollowUpDelays: [TimeInterval] = [8, 30],
+        openRetryDelays: [TimeInterval] = [1, 2, 4, 8, 15],
         healthProbe: (any DaemonHealthProbing)? = nil,
         thresholds: UsageThresholds = .default,
         clock: @escaping @Sendable () -> Date = { Date() },
@@ -470,6 +472,7 @@ public final class MenuBarStatusModel: ObservableObject {
         self.usageRefresher = usageRefresher
         self.deckOpenReporter = deckOpenReporter
         self.openFollowUpDelays = openFollowUpDelays
+        self.openRetryDelays = openRetryDelays
         self.healthProbe = healthProbe
         self.thresholds = thresholds
         self.clock = clock
@@ -503,12 +506,24 @@ public final class MenuBarStatusModel: ObservableObject {
     /// new reading is still on its way.
     public func deckOpened() async {
         await refresh()
-        guard let deckOpenReporter, let refreshing = try? await deckOpenReporter.reportDeckOpened() else { return }
+        guard let refreshing = await reportDeckOpened() else { return }
         await refreshAfterCurrent()
         for delay in refreshing ? openFollowUpDelays : [] {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             await refreshAfterCurrent()
         }
+    }
+
+    /// Issue #883: the service may be restarting (an app update does that), so
+    /// a refused report is sent again for half a minute. Nil when none got through.
+    private func reportDeckOpened() async -> Bool? {
+        guard let deckOpenReporter else { return nil }
+        for delay in [0] + openRetryDelays {
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            do { return try await deckOpenReporter.reportDeckOpened() }
+            catch { IconDebugLog.log("deck-opened report FAILED (\(error))") }
+        }
+        return nil
     }
 
     /// A read already in flight may have left before the news, so it is waited

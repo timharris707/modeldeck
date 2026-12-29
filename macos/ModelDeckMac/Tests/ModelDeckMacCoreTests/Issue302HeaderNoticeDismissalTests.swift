@@ -66,5 +66,6 @@ struct HeaderNoticeDismissalTests {
         // Renaming a case's raw value would silently resurrect every
         // dismissed notice on upgrade — pin the format.
         #expect(DeckPopoverModel.DeckHeaderNotice.menuBarSource.rawValue == "menuBarSource")
+        #expect(DeckPopoverModel.DeckHeaderNotice.builtInProxyEnding.rawValue == "builtInProxyEnding")
     }
 }

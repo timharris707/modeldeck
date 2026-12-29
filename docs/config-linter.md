@@ -70,10 +70,10 @@ instead of asserting.
 | id | check | severity | incident source |
 | --- | --- | --- | --- |
 | MD-L01 | `apiKeyHelper` present in a managed profile's `settings.json` (kills the identity read, so auto-renewal silently dies) | error | #263 |
-| MD-L02 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` set in a managed profile's `settings.json` env | error | #224 |
-| MD-L03 | `ANTHROPIC_BASE_URL` in `settings.json` pointing somewhere other than the expected proxy origin, or present on a profile the proxy roster doesn't know | warn | #224 (the classification half) |
+| MD-L02 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` set in a managed profile's `settings.json` env. An empty string counts as not set, as it does for Claude Code | error | #224 |
+| MD-L03 | `ANTHROPIC_BASE_URL` in `settings.json` pointing anywhere but `https://api.anthropic.com` | warn | #224 (the classification half), decision 0047 |
 | MD-L04 | `~/.claude` missing, not a symlink, or resolving outside the managed profiles dir while managed accounts exist; same for `~/.codex` vs `<DATA_DIR>/codex-profiles` (or its override), including a stale legacy target after migration | error | #62, #66, #647, onboarding runbook |
-| MD-L05 | Shell pinning absent or stale: no generated block in `~/.zshenv`, or `claude-env.sh` pinning a profile that is not the active one, or the pinned pair `CLAUDE_CONFIG_DIR` / `CLAUDE_SECURESTORAGE_CONFIG_DIR` diverging (the CLAUDE_IDENTITY.md invariant: divergence stores transcripts under one profile while authenticating as another) | error | #66, docs/CLAUDE_IDENTITY.md |
+| MD-L05 | Shell pinning absent or stale: no generated block in `~/.zshenv`, or `claude-env.sh` pinning a profile that is not the active one, or a `CLAUDE_SECURESTORAGE_CONFIG_DIR` in it that differs from `CLAUDE_CONFIG_DIR` (that stores transcripts under one profile while authenticating as another; since 1.1.31 the file only names the folder) | error | #66, docs/CLAUDE_IDENTITY.md |
 | MD-L06 | No Codex pinning while multiple Codex homes exist (a plain `codex login` then lands wherever `~/.codex` points, destroying another profile's single-use refresh token) | warn | #161 |
 | MD-L07 | Duplicate identity: two Codex homes whose `auth.json` carry the same `tokens.account_id`, or the daemon's duplicate-token fingerprint (shared weekly reset instant) flagging two Claude profiles | error | #108, #161, docs/CLAUDE_IDENTITY.md |
 | MD-L08 | Profile home or profiles root group/other-accessible or wrong owner (the shared-scope engine silently refuses such profiles today; the linter says so out loud) | warn | src/shared-scope.mjs managedProfiles() |
@@ -85,6 +85,14 @@ instead of asserting.
 | MD-L14 | Proxy `.mgmt-key` file missing while the proxy is managed, or readable by group/other | warn | managed-proxy-adoption.md |
 | MD-L15 | `MODELDECK_*` environment overrides active on the running daemon that point config/auth dirs at different installs (the split the CLIPROXY_AUTH_DIR comment in paths.mjs guards: reporting on one install while reading auth metadata from another) | warn | PR #430 review note in paths.mjs |
 | MD-L17 | The daemon's usage-queue consumer is on, but the proxy's `config.yaml` keeps unread usage records (`redis-usage-queue-retention-seconds`, default 60; proxy v8's `observability.usage` spelling wins when both exist) for less than two of the daemon's 5-minute pulls, so usage can be dropped before it is read. Only that one number is read from the file. MD-L16 is reserved for #585 | warn | #785 |
+
+MD-L01 and MD-L03 say one of two things about a profile with another address
+(decision 0047). If the address and the key setting are exactly what ModelDeck
+wrote, the advice is to sign in, and ModelDeck then connects the profile
+directly by itself. Any other address is the person's own: the finding names it
+and says how to take it out. The values ModelDeck writes to connect a
+profile directly (that address, an empty `ANTHROPIC_API_KEY` and an empty
+`ANTHROPIC_AUTH_TOKEN`) raise nothing.
 
 MD-L11 is `info` in v1. PATH enumeration is deterministic and sorted, but the
 linter cannot establish every reachable executable's version without spawning

@@ -1,6 +1,6 @@
 {
   "name": "modeldeck",
-  "version": "1.1.30",
+  "version": "1.1.31",
   "private": true,
   "type": "module",
   "description": "Local project-aware AI account and usage control plane.",
@@ -10,11 +10,11 @@
   "scripts": {
     "dev": "node --watch src/server.mjs",
     "start": "node src/server.mjs",
-    "test": "node --test",
+    "test": "node --import ./test/fixtures/own-home.mjs --test",
     "test:cliproxyapi-pin": "node --test test/cliproxyapi-pin-compat.test.mjs && node scripts/cliproxyapi-compat.mjs verify",
     "release:check": "node scripts/release-checks.mjs",
     "skew:check": "node scripts/version-skew-check.mjs",
-    "test:coverage": "node --test --experimental-test-coverage",
+    "test:coverage": "node --import ./test/fixtures/own-home.mjs --test --experimental-test-coverage",
     "demo:seed": "node scripts/seed-demo.mjs",
     "usage:ingest": "node scripts/ingest-usage.mjs",
     "usage:estimate:refit": "node scripts/refit-usage-estimates.mjs",

@@ -2,6 +2,7 @@
 
 - Date: 2026-08-12
 - Links: #398, #401
+- Replaced in part by 0047 (2026-12-29): a person may delete one named, leftover Claude sign-in from the proxy ModelDeck runs. That is the only exception
 
 Under management, ModelDeck owns starting/stopping CLIProxyAPI and its config, but
 CLIProxyAPI remains the only writer of its auth files at ~/.config/cliproxyapi;

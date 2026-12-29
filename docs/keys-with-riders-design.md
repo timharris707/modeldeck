@@ -1,5 +1,9 @@
 # Keys with riders — design (issue #500)
 
+_Kept as history. Since decision 0047 (2026-12-29) Claude connects directly:
+ModelDeck gives Claude profiles no proxy key and no longer sends them to a
+proxy. Codex keys follow decision 0045._
+
 _Design lane, 2026-08-17. Deliverable of #500: the grilling-approved keys-with-riders
 change (close record ruling 5), designed within decisions 0002 (stock pin), 0006
 (never auth files), 0032/0033/0034, and the discard-hardening. No implementation in

@@ -72,7 +72,9 @@ function fixture({
     pauseWhileActive,
   });
   const clock = new FakeClock();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-auto-refresh-'));
   const service = new ModelDeckService(store, {
+    ...ownFolders(root),
     now: clock.now,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
@@ -80,8 +82,18 @@ function fixture({
     listProviderProcesses,
     demoFixtures,
   });
-  return { store, clock, service, close: () => { service.stopAutoRefresh(); store.close(); } };
+  return { store, clock, service, close: () => { service.stopAutoRefresh(); store.close(); fs.rmSync(root, { recursive: true, force: true }); } };
 }
+
+// Starting the service repairs files in these, so none may be the default.
+const ownFolders = (root) => ({
+  dataDir: path.join(root, 'data'),
+  claudeProfilesDir: path.join(root, 'claude-profiles'),
+  claudeActiveLink: path.join(root, 'active', '.claude'),
+  codexActiveLink: path.join(root, 'active', '.codex'),
+  claudeShellEnvFile: path.join(root, 'claude-env.sh'),
+  claudeStatuslineDir: path.join(root, 'statusline'),
+});
 
 test('TRIPWIRE api-shutdown-drains-startup-writers — shutdown waits for startup filesystem work', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-shutdown-'));
@@ -93,9 +105,7 @@ test('TRIPWIRE api-shutdown-drains-startup-writers — shutdown waits for startu
   store.saveSettings({ autoRefreshEnabled: false });
   store.saveAccount({ provider: 'claude', label: 'Work', profileRef });
   const service = new ModelDeckService(store, {
-    claudeProfilesDir: profilesDir,
-    claudeActiveLink: path.join(root, 'active', '.claude'),
-    claudeStatuslineDir: path.join(root, 'statusline'),
+    ...ownFolders(root),
     platform: 'linux',
   });
 

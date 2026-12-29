@@ -31,12 +31,12 @@ function fixture(t) {
     save();
     return file;
   };
-  const run = (mode, id, input = '', prefix = '') => {
+  const run = (mode, id, prefix = '') => {
     const argv = ['-I', '-c', prefix + T3_POOL_KEY_SCRIPT, mode, ...(id === undefined ? [] : [id])];
     const env = { PATH: '/usr/bin:/bin', HOME: root };
     assert.equal(JSON.stringify({ argv, env }).includes(KEY), false);
     const result = spawnSync('/usr/bin/python3', argv, {
-      input, env, encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      env, encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
     });
     assert.equal(result.stderr.replaceAll("python3: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead\n", ''), '');
     if (mode !== 'list') assert.equal(result.stdout, '');
@@ -82,7 +82,7 @@ test('#795 review: T3 enabled defaults to on and only exactly false disables it'
     else instance.enabled = enabled;
     f.add('claudeAgent', instance);
     assert.deepEqual(parseT3PoolInstances(f.run('list').stdout), [{ id: 'claudeAgent', displayName: 'Claude pool' }]);
-    for (const mode of ['check', 'read', 'install']) assert.equal(f.run(mode, 'claudeAgent', mode === 'install' ? KEY : '').status, 0);
+    assert.equal(f.run('read', 'claudeAgent').status, 0);
   }
 });
 
@@ -102,24 +102,17 @@ test('#795 review: T3 discovery parser accepts exactly keyable and skipped metad
   ]) assert.throws(() => parseT3PoolInstances(JSON.stringify(bad)), { message: 'invalid T3 discovery' });
 });
 
-test('#795 T3 install is atomic, exactly replaces the existing secret with mode 0600 and leaves all other files alone', (t) => {
+test('T3 read sends the current key only over fd 3 and nothing can install one any more', (t) => {
   const f = fixture(t);
   const file = f.add('claude-pool');
-  const other = f.add('other');
-  const settings = fs.readFileSync(f.settings);
-  const otherBefore = fs.readFileSync(other);
-  const names = fs.readdirSync(f.secrets);
-  assert.equal(f.run('check', 'claude-pool').status, 0);
-  assert.equal(fs.readFileSync(file, 'utf8') === OLD, true);
-  assert.equal(f.run('install', 'claude-pool', KEY).status, 0);
-  assert.equal(fs.readFileSync(file, 'utf8') === KEY, true);
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  assert.ok(fs.readFileSync(f.settings).equals(settings));
-  assert.ok(fs.readFileSync(other).equals(otherBefore));
-  assert.deepEqual(fs.readdirSync(f.secrets), names);
+  const before = fs.statSync(file);
   const read = f.run('read', 'claude-pool');
   assert.equal(read.status, 0);
-  assert.equal(read.output[3] === KEY, true, 'current key must travel only over fd 3');
+  assert.equal(read.output[3] === OLD, true, 'current key must travel only over fd 3');
+  for (const mode of ['check', 'install']) assert.equal(f.run(mode, 'claude-pool').status, 21);
+  assert.equal(fs.readFileSync(file, 'utf8') === OLD, true);
+  assert.deepEqual([fs.statSync(file).ino, fs.statSync(file).mtimeMs], [before.ino, before.mtimeMs]);
+  assert.deepEqual(fs.readdirSync(f.secrets), [secretName('claude-pool')]);
 });
 
 for (const missing of ['secret', 'secrets', 'settings', 'userdata']) {
@@ -130,7 +123,7 @@ for (const missing of ['secret', 'secrets', 'settings', 'userdata']) {
     fs.rmSync(target, { recursive: true });
     const noKey = ['secret', 'secrets'].includes(missing);
     assert.deepEqual(JSON.parse(f.run('list').stdout), noKey ? [{ id: 'claude-pool', skipped: 24 }] : []);
-    for (const mode of ['check', 'install', 'read']) assert.equal(f.run(mode, 'claude-pool', mode === 'install' ? KEY : '').status, noKey ? 24 : 20);
+    assert.equal(f.run('read', 'claude-pool').status, noKey ? 24 : 20);
     assert.equal(fs.existsSync(target), false);
   });
 }
@@ -143,7 +136,7 @@ for (const target of ['secret', 'secrets', 'userdata', '.t3', 'home', 'settings'
     const real = `${link}-real`;
     fs.renameSync(link, real); fs.symlinkSync(real, link);
     t.after(() => fs.rmSync(real, { recursive: true, force: true }));
-    for (const mode of ['check', 'install', 'read']) assert.equal(f.run(mode, 'claude-pool', mode === 'install' ? KEY : '').status, 22);
+    assert.equal(f.run('read', 'claude-pool').status, 22);
     const list = f.run('list');
     if (['secret', 'secrets'].includes(target)) { assert.equal(list.status, 0); assert.deepEqual(JSON.parse(list.stdout), [{ id: 'claude-pool', skipped: 22 }]); }
     else assert.equal(list.status, 22);
@@ -151,40 +144,26 @@ for (const target of ['secret', 'secrets', 'userdata', '.t3', 'home', 'settings'
   });
 }
 
-for (const input of ['', 'x'.repeat(31), 'x'.repeat(129), 'x'.repeat(4097), `${KEY}\n`, `${KEY} `, `!${KEY}`, 'é'.repeat(32)]) {
-  test(`#795 T3 bad stdin is refused with fixed code and the file untouched (${input.length} chars)`, (t) => {
-    const f = fixture(t); const file = f.add('claude-pool');
-    assert.equal(f.run('install', 'claude-pool', input).status, 21);
-    assert.equal(fs.readFileSync(file, 'utf8') === OLD, true);
-    assert.deepEqual(fs.readdirSync(f.secrets), [secretName('claude-pool')]);
-  });
-}
-
 test('#795 T3 accepts the key length boundaries and refuses bad ids and malformed settings with fixed errors', (t) => {
-  const f = fixture(t); f.add('claude-pool');
+  const f = fixture(t); const file = f.add('claude-pool');
   assert.equal(Object.isFrozen(T3_POOL_KEY_ERRORS), true);
-  for (const length of [32, 128]) assert.equal(f.run('install', 'claude-pool', 'x'.repeat(length)).status, 0);
-  for (const id of ['', '../escape', 'bad.id', 'x'.repeat(65), 'newline\n']) assert.equal(f.run('check', id).status, 21);
+  for (const [length, status] of [[31, 21], [32, 0], [128, 0], [129, 21]]) {
+    fs.writeFileSync(file, 'x'.repeat(length));
+    assert.equal(f.run('read', 'claude-pool').status, status);
+  }
+  for (const id of ['', '../escape', 'bad.id', 'x'.repeat(65), 'newline\n']) assert.equal(f.run('read', id).status, 21);
   fs.writeFileSync(f.settings, `bad-json-${OLD}`);
   assert.equal(f.run('list').status, 21);
 });
 
-test('#795 T3 secret ownership is checked before reading or replacing it', (t) => {
+test('#795 T3 secret ownership is checked before reading it', (t) => {
   const f = fixture(t); const file = f.add('claude-pool');
   // The first uid check belongs to settings, the second to the secret. Simulate
   // a different owner without privileges or changing any real ownership.
   const prefix = `import os\n_real_uid = os.getuid\n_calls = 0\ndef test_uid():\n    global _calls\n    _calls += 1\n    return _real_uid() if _calls == 1 else _real_uid() + 1\nos.getuid = test_uid\n`;
-  for (const mode of ['check', 'read', 'install']) assert.equal(f.run(mode, 'claude-pool', mode === 'install' ? KEY : '', prefix).status, 22);
-  assert.deepEqual(JSON.parse(f.run('list', undefined, '', prefix).stdout), [{ id: 'claude-pool', skipped: 22 }]);
+  assert.equal(f.run('read', 'claude-pool', prefix).status, 22);
+  assert.deepEqual(JSON.parse(f.run('list', undefined, prefix).stdout), [{ id: 'claude-pool', skipped: 22 }]);
   assert.equal(fs.readFileSync(file, 'utf8') === OLD, true);
-  assert.deepEqual(fs.readdirSync(f.secrets), [secretName('claude-pool')]);
-});
-
-test('#795 T3 concurrent secret replacement aborts without clobbering it or leaving a backup', (t) => {
-  const f = fixture(t); const file = f.add('claude-pool');
-  const prefix = `import os\n_real_fsync = os.fsync\ndef test_fsync(fd):\n    _real_fsync(fd)\n    os.unlink(${JSON.stringify(file)})\n    with open(${JSON.stringify(file)}, 'wb') as replacement:\n        replacement.write(b'concurrent-placeholder')\nos.fsync = test_fsync\n`;
-  assert.equal(f.run('install', 'claude-pool', KEY, prefix).status, 23);
-  assert.equal(fs.readFileSync(file, 'utf8'), 'concurrent-placeholder');
   assert.deepEqual(fs.readdirSync(f.secrets), [secretName('claude-pool')]);
 });
 
@@ -206,14 +185,12 @@ test('#795 T3 refuses ids whose secret names alias the same file on a case-insen
   }
   assert.equal(secretName('AAG').toLowerCase(), secretName('AAa').toLowerCase());
   assert.deepEqual(JSON.parse(f.run('list').stdout), [{ id: 'AAG', skipped: 22 }, { id: 'AAa', skipped: 22 }]);
-  for (const id of ['AAG', 'AAa']) for (const mode of ['check', 'read', 'install']) {
-    assert.equal(f.run(mode, id, mode === 'install' ? KEY : '').status, 22);
-  }
+  for (const id of ['AAG', 'AAa']) assert.equal(f.run('read', id).status, 22);
   assert.equal(fs.readFileSync(first, 'utf8') === OLD, true);
   assert.equal(fs.readFileSync(second, 'utf8') === OLD, true);
 });
 
-for (const [id, otherId] of [['aaa', 'aaG'], ['aaA', 'aa[']]) for (const mode of ['list', 'check', 'read', 'install']) {
+for (const [id, otherId] of [['aaa', 'aaG'], ['aaA', 'aa[']]) for (const mode of ['list', 'read']) {
   test(`#795 review: T3 ${mode} refuses a routed/direct secret alias (${id}) and leaves the direct key untouched`, (t) => {
     const f = fixture(t);
     const first = f.add(id);
@@ -226,7 +203,7 @@ for (const [id, otherId] of [['aaa', 'aaG'], ['aaA', 'aa[']]) for (const mode of
     }
     assert.equal(secretName(id).toLowerCase(), secretName(otherId).toLowerCase());
     const before = fs.statSync(first);
-    const result = f.run(mode, mode === 'list' ? undefined : id, mode === 'install' ? KEY : '');
+    const result = f.run(mode, mode === 'list' ? undefined : id);
     if (mode === 'list') assert.deepEqual(parseT3PoolInstances(result.stdout), [{ id, skipped: 22 },
       otherId === 'aaG' ? { id: otherId, skipped: 20 } : { id: 'invalid-id', skipped: 21 }]);
     else assert.equal(result.status, 22);
@@ -241,12 +218,12 @@ for (const [id, otherId] of [['aaa', 'aaG'], ['aaA', 'aa[']]) for (const mode of
 
 for (const [kind, content] of [['binary', Buffer.from([0, 255, 128, 1])], ['empty', Buffer.alloc(0)],
   ['short', Buffer.alloc(15, 0x61)], ['oversize', Buffer.alloc(513, 0x61)], ['newline', Buffer.from(`${OLD}\n`)]]) {
-  for (const mode of ['list', 'check', 'install']) {
+  for (const mode of ['list', 'read']) {
     test(`#795 review: T3 ${mode} rejects ${kind} existing secret content without changing the file`, (t) => {
       const f = fixture(t); const file = f.add('claude-pool');
       fs.writeFileSync(file, content);
       const before = fs.statSync(file);
-      const result = f.run(mode, mode === 'list' ? undefined : 'claude-pool', mode === 'install' ? KEY : '');
+      const result = f.run(mode, mode === 'list' ? undefined : 'claude-pool');
       if (mode === 'list') assert.deepEqual(parseT3PoolInstances(result.stdout), [{ id: 'claude-pool', skipped: 21 }]);
       else assert.equal(result.status, 21);
       assert.ok(fs.readFileSync(file).equals(content));
@@ -258,12 +235,10 @@ for (const [kind, content] of [['binary', Buffer.from([0, 255, 128, 1])], ['empt
   }
 }
 
-test('#795 review: T3 check and install accept existing plain-token boundaries and punctuation', (t) => {
+test('#795 review: T3 list accepts existing plain-token boundaries and punctuation', (t) => {
   for (const length of [16, 512]) {
     const f = fixture(t); const file = f.add('claude-pool');
     fs.writeFileSync(file, 'Aa0._~+/=-'.padEnd(length, 'x'));
-    assert.equal(f.run('check', 'claude-pool').status, 0);
-    assert.equal(f.run('install', 'claude-pool', KEY).status, 0);
-    assert.equal(fs.readFileSync(file, 'utf8') === KEY, true);
+    assert.deepEqual(parseT3PoolInstances(f.run('list').stdout), [{ id: 'claude-pool', displayName: 'Claude pool' }]);
   }
 });

@@ -306,28 +306,20 @@ test('a proxy-routed profile renews on the no-flip rung while Claude is running'
   });
 });
 
-test('service-wired routing preserves the #263 renewal isolation pin', async () => {
+test('a profile 1.1.30 routed keeps the #263 renewal isolation pin', async () => {
   const data = fixture({
     settings: {
       opaque: {
         nested: ['placeholder', { enabled: false }],
         whitespace: '  value bytes survive  ',
       },
-      env: { KEEP_ME: 'unrelated-value' },
+      env: { KEEP_ME: 'unrelated-value', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' },
+      apiKeyHelper: LEGACY_CLIENT_KEY_HELPER,
     },
   });
   try {
     const settingsPath = path.join(data.targetHome, 'settings.json');
-    const routed = await data.service.wireProxyRouting(data.target.id);
-    assert.deepEqual(routed, {
-      accountId: data.target.id,
-      provider: 'claude',
-      proxyRouted: true,
-      cliproxyRouted: true,
-      helperRouted: true,
-    });
-
-    // Capture the REAL profile after the routing mutation. Renewal must treat
+    // Renewal must treat
     // these bytes as read-only: its settings-free scratch config is the #263
     // boundary that keeps apiKeyHelper from blinding the identity rung.
     const wiredSettings = fs.readFileSync(settingsPath, 'utf8');

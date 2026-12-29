@@ -2,6 +2,7 @@
 
 - Date: 2026-08-18
 - Links: docs/keys-with-riders-design.md (the reviewed design, PR #506), issue #500, control-plane grilling close record ruling 5, 0032, 0034
+- Replaced in part by 0047 (2026-12-29): Claude profiles take no proxy key any more; D6 stands
 
 Tim signed off the keys-with-riders design and ruled its six open decisions,
 all per the design lane's recommendations (in-session, 2026-08-18):

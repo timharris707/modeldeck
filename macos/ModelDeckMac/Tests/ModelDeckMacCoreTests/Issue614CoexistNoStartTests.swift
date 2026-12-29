@@ -11,19 +11,19 @@ import Testing
 // click during an outage launched the bundled (pinned, older) binary onto
 // port 8317 ahead of his upgraded launch agent, which then failed to bind
 // for two days. The bundled proxy must not be startable from the deck where
-// the user has said they run their own, declined a managed one, or has not
-// answered yet.
+// the user has said they run their own, declined a managed one, or never
+// answered. Decision 0047: nor where nothing needs it.
 
 @Suite("Issue #614 — coexist offers no Start for the bundled proxy")
 @MainActor
 struct CoexistNoStartTests {
     @Test("the deck offers Start only where ModelDeck owns the proxy")
     func startIsOfferedOnlyUnderAnOwningChoice() {
-        #expect(!managedProxyStartOffered(recordedChoice: .coexist))
-        #expect(!managedProxyStartOffered(recordedChoice: .managedDeclined))
-        #expect(!managedProxyStartOffered(recordedChoice: nil))
-        #expect(managedProxyStartOffered(recordedChoice: .adopted))
-        #expect(managedProxyStartOffered(recordedChoice: .managedEnabled))
+        #expect(!managedProxyStartOffered(recordedChoice: .coexist, needed: true))
+        #expect(!managedProxyStartOffered(recordedChoice: .managedDeclined, needed: true))
+        #expect(!managedProxyStartOffered(recordedChoice: nil, needed: true))
+        #expect(managedProxyStartOffered(recordedChoice: .adopted, needed: true))
+        #expect(managedProxyStartOffered(recordedChoice: .managedEnabled, needed: true))
     }
 
     @Test("the gate and the launch rule agree, so the deck can never start what launch refuses")
@@ -31,9 +31,10 @@ struct CoexistNoStartTests {
         let choices: [ManagedProxyOnboardingChoice?] = [nil, .coexist, .managedDeclined, .adopted, .managedEnabled]
         for choice in choices {
             #expect(
-                managedProxyStartOffered(recordedChoice: choice) == managedProxyMayRunAtLaunch(recordedChoice: choice),
+                managedProxyStartOffered(recordedChoice: choice, needed: true) == managedProxyMayRunAtLaunch(recordedChoice: choice),
                 "\(String(describing: choice)) must be startable from the deck exactly when it may run at launch"
             )
+            #expect(!managedProxyStartOffered(recordedChoice: choice, needed: false), "no Start for a proxy nothing needs")
         }
     }
 
@@ -42,7 +43,8 @@ struct CoexistNoStartTests {
     @Test("TRIPWIRE coexist-offers-no-start: every deck call that can start the bundled proxy sits behind the gate")
     func everyStartCallInTheDeckIsGated() throws {
         let source = try deckPopoverSource()
-        let gate = "if managedProxyStartOffered(recordedChoice: onboardingModel.choice) {"
+        #expect(source.contains("managedProxyStartOffered(recordedChoice: onboardingModel.choice, needed: proxyModel.proxyNeeded)"))
+        let gate = "if proxyStartOffered {"
         let lines = source.components(separatedBy: "\n")
         var calls = 0
         for (index, line) in lines.enumerated() where line.contains("proxyModel.startManaging()") || line.contains("proxyModel.retry()") {

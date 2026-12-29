@@ -100,7 +100,7 @@ struct ClientKeyConsentCard: View {
 /// that silence is the tested default, not an oversight.
 struct ClientKeyAttributionSection: View {
     /// The daemon's wiring report for the profile in view, once an owner
-    /// fetches it (`DaemonClient.clientKeyHelperWiring(accountID:)`).
+    /// fetches it.
     var wiring: ClientKeyHelperWiring?
     /// The consented write path, once an owner instantiates it.
     var consentModel: ConsentedConfigWriteModel?

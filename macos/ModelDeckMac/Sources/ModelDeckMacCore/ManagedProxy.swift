@@ -5,21 +5,23 @@ import Foundation
 // deck. Management touches CONFIG + PROCESS only — never auth files (#398),
 // which CLIProxyAPI remains the sole writer of. State lives at
 // ~/.config/cliproxyapi, the SAME directory an external instance uses, so an
-// existing install is adoptable without any credential migration.
+// existing install needs no credential migration.
 //
 // Everything side-effectful lives behind the protocols below so the state
 // machine is fully unit-testable and tests NEVER spawn a proxy, touch port
 // 8317, or read a real auth file.
 //
 // The safety rail (#400 double-consume): a managed instance is NEVER started
-// while an EXTERNAL proxy answers on the port. Slice C refuses loudly and
-// reports honestly — no offers, no consent screens, and it never stops a
-// process the user started. The adoption UX is slice D (#422).
+// while an EXTERNAL proxy answers on the port, and a process the user started
+// is never stopped.
 //
 // Issue #784: the pool may live on another Mac, reached through a forwarder
 // on this Mac's port. Off the pool host nothing starts, and the lifecycle
 // stands down when the role moves away. The role is remembered across
 // launches, so launch never waits on the daemon to decide.
+//
+// Decision 0047: Claude connects directly, so the proxy winds down. Nothing
+// starts once nothing needs it; a running one is left to finish.
 
 // MARK: - Paths
 
@@ -241,7 +243,6 @@ public enum ManagedProxyReportPhase {
     public static let stopped = "stopped"
     public static let restart = "restart"
     public static let crashGaveUp = "crash-gave-up"
-    public static let adopted = "adopted"
     /// Issue #784: management stopped because the role moved to remote.
     /// Named after the daemon's own refusal code, so the report says why.
     public static let proxyRoleRemote = ProxyRoleCopy.remoteRefusalCode
@@ -443,8 +444,11 @@ public final class ManagedProxyModel: ObservableObject {
         case externalInstanceDetected
         case failed(String)
         /// Issue #784: this Mac uses the proxy pool on another machine. Its
-        /// port is the forwarder's: nothing to start, adopt, probe, or offer.
+        /// port is the forwarder's: nothing to start, probe, or offer.
         case remotePool
+        /// Decision 0047: nothing uses the proxy any more, so it stays down
+        /// until a daemon state says something does.
+        case notNeeded
     }
 
     public struct Dependencies {
@@ -458,8 +462,9 @@ public final class ManagedProxyModel: ObservableObject {
         public var reportFailure: @Sendable (String) -> Void
         /// The port the config seeds and the health probe watches.
         public var port: Int
-        /// Issue #784 review: the last pool role a state reported, across
-        /// launches. Never recorded reads as host.
+        /// Issue #784 review: the last pool role a state reported, and
+        /// whether it needed the proxy, across launches. Never recorded reads
+        /// as host, and as needed.
         public var roleMemory: any ProxyRoleRemembering
 
         public init(
@@ -487,7 +492,6 @@ public final class ManagedProxyModel: ObservableObject {
         }
     }
 
-    public static let externalInstanceMessage = "Another CLIProxyAPI is already running on port \(ManagedProxyDefaults.port). ModelDeck left it alone and did not start its own — two proxies would each drain half the usage queue."
     public static let crashLoopMessage = "The bundled proxy keeps stopping right after it starts. ModelDeck stopped restarting it."
 
     @Published public private(set) var phase: Phase = .idle
@@ -509,6 +513,10 @@ public final class ManagedProxyModel: ObservableObject {
     /// Issue #784: the pool role this lifecycle acts on — the remembered one
     /// at launch, then the latest state's. Nothing starts unless it is host.
     @Published public private(set) var proxyRole: ProxyRole
+
+    /// Decision 0047: whether anything still needs this proxy — the
+    /// remembered answer at launch, then the latest state's.
+    @Published public private(set) var proxyNeeded: Bool
 
     public var isAvailable: Bool { deps.bundle.isAvailable }
 
@@ -541,6 +549,7 @@ public final class ManagedProxyModel: ObservableObject {
         // waiting for the daemon — after an update it can stay busy for
         // minutes (#660/#675), and a host's routed sessions need the proxy.
         self.proxyRole = dependencies.roleMemory.lastSeenRole ?? .host
+        self.proxyNeeded = dependencies.roleMemory.lastSeenNeeded ?? true
         self.maxRestarts = max(1, maxRestarts)
         self.healthyResetInterval = max(0, healthyResetInterval)
         self.clock = clock
@@ -602,24 +611,27 @@ public final class ManagedProxyModel: ObservableObject {
         }
     }
 
+    // MARK: Wind-down (decision 0047)
+
+    /// Applies, and remembers, whether anything still needs the proxy. Never
+    /// stops one that runs: only `launch` acts on it, on a later tick.
+    public func applyProxyNeeded(_ needed: Bool) {
+        guard needed != proxyNeeded else { return }
+        proxyNeeded = needed
+        deps.roleMemory.lastSeenNeeded = needed
+        // One that gave up crashing gets past the ladder to `launch`, which
+        // settles it as not needed instead of leaving a failure on the deck.
+        if !needed { restartCount = 0 }
+    }
+
     // MARK: User actions
 
     /// Explicit start (from the deck's stopped/failed state). Clears the
     /// crash-loop counter — a user asking again is a fresh mandate.
     public func startManaging() async {
-        await startManaging(reportPhase: ManagedProxyReportPhase.started)
-    }
-
-    /// Adoption is still a slice-C launch; the distinct phase preserves the
-    /// observed handover event without adding a second lifecycle owner.
-    public func startManagingAfterAdoption() async {
-        await startManaging(reportPhase: ManagedProxyReportPhase.adopted)
-    }
-
-    private func startManaging(reportPhase: String) async {
         desiredState = .running
         restartCount = 0
-        await superviseOnce(startReportPhase: reportPhase)
+        await superviseOnce()
     }
 
     /// User-initiated stop: the process goes down AND STAYS down. The
@@ -650,7 +662,7 @@ public final class ManagedProxyModel: ObservableObject {
 
     /// One supervision tick: classify what is on the port, decide, act.
     /// Internal so tests can drive it deterministically without a timer.
-    func superviseOnce(startReportPhase: String = ManagedProxyReportPhase.started) async {
+    func superviseOnce() async {
         guard !isSupervising else { return }
         isSupervising = true
         defer { isSupervising = false }
@@ -681,8 +693,7 @@ public final class ManagedProxyModel: ObservableObject {
         case .remotePool:
             await standDownForRemotePool()?.value
         case .refuseExternalInstance:
-            // Refusal only. No offer, no consent screen, and emphatically no
-            // stopping the user's process — that is slice D's story (#422).
+            // Refusal only, and emphatically no stopping the user's process.
             phase = .externalInstanceDetected
         case .stayStopped:
             phase = .stopped
@@ -697,7 +708,7 @@ public final class ManagedProxyModel: ObservableObject {
             }
             phase = .running
         case .start:
-            await launch(reportPhase: startReportPhase)
+            await launch(reportPhase: ManagedProxyReportPhase.started)
         case .restart(let attempt):
             phase = .restarting(attempt: attempt)
             await sleep(managedProxyRestartDelay(attempt: attempt))
@@ -767,6 +778,20 @@ public final class ManagedProxyModel: ObservableObject {
         // too, so no path can start one off the pool host — a role that
         // moved during the restart path's last probe stops here.
         guard proxyRole == .host else { return }
+        // A Stop Managing during that same probe counts too.
+        guard desiredState == .running else { return }
+        // Decision 0047: here for the same reason. App launch, a crash
+        // restart, a role change, an old copy exiting and the deck's Start
+        // all come through this one place.
+        guard proxyNeeded else {
+            if phase != .notNeeded { phase = .notNeeded }
+            restartCount = 0
+            if hasManagedState {
+                hasManagedState = false
+                enqueueReport(managed: false, phase: ManagedProxyReportPhase.stopped, pid: nil)
+            }
+            return
+        }
         phase = .starting
         let configFile: URL
         do {

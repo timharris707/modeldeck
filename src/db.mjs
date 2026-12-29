@@ -2303,22 +2303,12 @@ export class Store {
     `).run(before).changes;
   }
 
-  requestFailureStreak({ accountId = null, provider = null, source = null } = {}) {
-    let selector;
-    let selectorParameters;
-    if (typeof accountId === 'string' && accountId.trim()) {
-      selector = 'account_id = ?';
-      selectorParameters = [accountId.trim()];
-    } else {
-      if (!['claude', 'codex'].includes(provider)) {
-        throw new Error('request failure streak provider must be claude or codex');
-      }
-      if (typeof source !== 'string' || !source.trim()) {
-        throw new Error('request failure streak source is required');
-      }
-      selector = 'account_id IS NULL AND provider = ? AND source_raw = ? COLLATE NOCASE';
-      selectorParameters = [provider, source.trim()];
+  requestFailureStreak({ provider, source } = {}) {
+    if (typeof source !== 'string' || !source.trim()) {
+      throw new Error('request failure streak source is required');
     }
+    const selector = 'account_id IS NULL AND provider = ? AND source_raw = ? COLLATE NOCASE';
+    const selectorParameters = [provider, source.trim()];
 
     const latestSuccess = this.db.prepare(`
       SELECT observed_at, id

@@ -117,6 +117,7 @@ if [[ "$mode" == host ]]; then
 fi
 
 printf 'Plan (%s):\n' "$mode"
+printf 'Note: the pool is for Codex. Claude connects directly; a Claude profile still waiting for its sign-in uses the pool until then.\n'
 if [[ "$mode" == remote ]]; then
   action "$SYSTEMCTL" --user disable --now "$REBALANCE_UNIT"
   action "$SYSTEMCTL" --user disable --now "$PROXY_UNIT"
@@ -129,7 +130,7 @@ else
   action "$SYSTEMCTL" --user enable --now "$PROXY_UNIT"
   action "$SYSTEMCTL" --user enable --now "$REBALANCE_UNIT" '(if present)'
   printf 'Action: wait up to 10 seconds for %s to return {"status":"ok"}\n' "$HEALTH"
-  printf 'Action: admit this machine'"'"'s pool-client-key and Codex bearers to the local proxy'"'"'s api-keys after health succeeds.\n'
+  printf 'Action: admit Codex bearers, and this machine'"'"'s pool-client-key for Claude profiles still waiting to move, to the local proxy'"'"'s api-keys after health succeeds.\n'
 fi
 printf 'Action: validate inputs and snapshot previous settings and units for undo before applying changes.\n'
 if [[ "$yes" != true ]]; then printf 'Dry-run: nothing changed. Add --yes to apply.\n'; exit 0; fi

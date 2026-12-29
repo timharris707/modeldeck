@@ -53,8 +53,8 @@ struct ModelDeckMacApp: App {
     /// without the pinned binary resolve to an unavailable state that offers
     /// nothing; a proxy the user already runs is never touched.
     @StateObject private var managedProxyModel: ManagedProxyModel
-    /// Issue #422: the first-launch flow — adoption offer, consent screen,
-    /// remembered choice, and the "stop managing" rollback.
+    /// Issue #422: the remembered proxy choice, the "stop managing" rollback,
+    /// and the Claude sign-ins the proxy no longer needs.
     @StateObject private var proxyOnboardingModel: ManagedProxyOnboardingModel
     /// Launch-at-login state shared by the popover gear menu and the General
     /// settings pane. The SMAppService.status XPC read happens once in the
@@ -226,13 +226,9 @@ struct ModelDeckMacApp: App {
         // Issue #784: plus the pool role the last daemon state reported,
         // remembered in UserDefaults; never recorded reads as host.
         let managedProxyModel = ManagedProxyModel(dependencies: .live(reporter: client))
-        // Issue #422: all seams live (one named management handshake for
-        // detection, launchd/process discovery for adoption, UserDefaults
-        // for the remembered choice). Nothing acts without a button press.
-        // Issue #784: it starts from the same remembered role.
+        // Issue #422: nothing acts without a button press.
         let proxyOnboardingModel = ManagedProxyOnboardingModel(
-            dependencies: .live(proxy: managedProxyModel),
-            proxyRole: managedProxyModel.proxyRole
+            dependencies: .live(proxy: managedProxyModel, signins: client)
         )
         // Issue #59: the status-item context menu shares the same update
         // model as the gear menu and Settings — one check state everywhere.
@@ -361,17 +357,17 @@ struct ModelDeckMacApp: App {
             }
         }
         // Every fresh daemon state feeds the notification transition check.
-        statusModel.onStateUpdate = { [weak notifications, weak modelDropNotifications, weak statusModel, weak deckModel, weak daemonSetupModel, weak appUpdateStagedPrompt, weak proxyReloginModel, weak managedProxyModel, weak proxyOnboardingModel] worst, state in
+        statusModel.onStateUpdate = { [weak notifications, weak modelDropNotifications, weak statusModel, weak deckModel, weak daemonSetupModel, weak appUpdateStagedPrompt, weak proxyReloginModel, weak managedProxyModel] worst, state in
             // Issue #784: every fresh state carries the daemon's pool role,
             // applied (and remembered) here synchronously and in state
             // order, so a first read that lands at launch decides before
             // the launch-time proxy evaluation. Off the pool host the
             // lifecycle starts nothing, and stops its own proxy when the
-            // role moves to remote; the first-launch question waits for a
-            // host role too.
+            // role moves to remote. Decision 0047: the same for whether
+            // anything still needs the proxy.
             if let state {
                 managedProxyModel?.applyProxyRole(state.proxyRole)
-                proxyOnboardingModel?.applyProxyRole(state.proxyRole)
+                managedProxyModel?.applyProxyNeeded(state.managedProxyNeeded)
             }
             Task { @MainActor [weak notifications] in
                 await notifications?.evaluate(worst: worst, state: state)
@@ -487,6 +483,9 @@ struct ModelDeckMacApp: App {
         // re-read truth ("In pool · routed"), which IS the feedback.
         proxyPoolModel.onStateChanged = { [weak statusModel] state in
             statusModel?.apply(deckState: state)
+        }
+        proxyPoolModel.onConnectedDirectly = { [weak deckModel] accountID in
+            deckModel?.dismissClaudeMoves([accountID])
         }
         // Issue #396: a completed re-login lands the daemon's fresh state,
         // where the member's credential reads healthy again — the visible
@@ -787,13 +786,13 @@ struct ModelDeckMacApp: App {
                         read: { await statusModel.refresh() }
                     )
                     // Issue #421: after the daemon reconciliation.
-                    // Starts the bundled proxy — or refuses loudly when one
-                    // is already answering — then watches for a crash.
+                    // Starts the bundled proxy — or refuses when one is
+                    // already answering, or nothing needs it any more
+                    // (decision 0047) — then watches for a crash.
                     // Issue #422: NEVER silent-on. The lifecycle only runs
-                    // for a user who said yes; anyone undecided or declined
-                    // is held stopped (which also keeps the supervisor from
-                    // starting one on its monitoring tick) until they choose
-                    // — at the card below, or later in Settings.
+                    // for a user who once said yes; anyone else is held
+                    // stopped, which also keeps the supervisor from starting
+                    // one on its monitoring tick.
                     // Issue #784: never waits on the daemon. The pool role
                     // is the one the last state reported, remembered across
                     // launches (never recorded = host, so a host behaves
@@ -807,10 +806,6 @@ struct ModelDeckMacApp: App {
                         await managedProxyModel.stopManaging()
                     }
                     managedProxyModel.startMonitoring()
-                    // Issue #422: after slice C has said what is on the port,
-                    // ask the ONE first-launch question — and only if the
-                    // user has never answered it.
-                    await proxyOnboardingModel.evaluateOnLaunch()
                     // Issue #60: honors the stored preference; no-op when
                     // automatic checks are off.
                     appUpdateAutoChecker.start()
@@ -852,7 +847,7 @@ struct ModelDeckMacApp: App {
                 appUpdateInstallModel: appUpdateInstallModel,
                 daemonSetupModel: daemonSetupModel,
                 proxyOnboardingModel: proxyOnboardingModel,
-                managedProxyAvailable: managedProxyModel.isAvailable,
+                managedProxyModel: managedProxyModel,
                 launchAtLoginModel: launchAtLoginModel,
                 sharedScopeModel: sharedScopeModel
             )

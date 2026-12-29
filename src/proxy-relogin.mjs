@@ -9,11 +9,11 @@
 // write of any kind.
 //
 // The flow, all against the proxy's loopback management API:
-//   1. GET  /v0/management/{anthropic,codex}-auth-url?is_webui=1  -> {url, state}
+//   1. GET  /v0/management/codex-auth-url?is_webui=1  -> {url, state}
 //      `is_webui=1` makes the PROXY bind the provider's fixed callback port
-//      (54545 anthropic / 1455 codex) and hand the exchange to itself. That
-//      is the whole reason the user never touches a terminal: ModelDeck only
-//      has to open `url` in a browser.
+//      (1455) and hand the exchange to itself. That is the whole reason the
+//      user never touches a terminal: ModelDeck only has to open `url` in a
+//      browser.
 //   2. GET  /v0/management/get-auth-status?state=...  -> {"status":"ok"|"wait"|"error"}
 //   3. DELETE /v0/management/oauth-session?state=...  to stop waiting.
 //
@@ -44,10 +44,8 @@ const DEFAULT_CLIPROXY_BASE_URL = 'http://127.0.0.1:8317';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 /// Provider -> the management route that starts THAT provider's own OAuth.
-/// Only the two providers ModelDeck pools today; anything else is refused
-/// with a reason rather than guessed at.
+/// Codex only: Claude connects directly and never signs in to a proxy.
 export const PROXY_RELOGIN_AUTH_URL_PATHS = Object.freeze({
-  claude: '/v0/management/anthropic-auth-url',
   codex: '/v0/management/codex-auth-url',
 });
 export const PROXY_RELOGIN_STATUS_PATH = '/v0/management/get-auth-status';
@@ -98,7 +96,7 @@ export function decideProxyReloginAvailability({
   if (!Object.hasOwn(PROXY_RELOGIN_AUTH_URL_PATHS, provider)) {
     return {
       available: false,
-      reason: 'In-app proxy sign-in is available for Claude and Codex accounts only.',
+      reason: 'In-app proxy sign-in is available for Codex subscriptions only.',
     };
   }
   if (!isLoopbackManagementBaseUrl(baseUrl)) {
@@ -227,38 +225,28 @@ export function proxyCredentialHealthOf(entry, now = Date.now()) {
   return null;
 }
 
-/// Fold the auth-file entries into per-identity health, keyed the way the
-/// daemon already joins pool members (Claude by lowercased email, Codex by
-/// remembered account id).
+/// Fold the auth-file entries into per-account health, keyed the way the
+/// daemon already joins pool members: Codex by remembered account id. Claude
+/// files are skipped, because no Claude account is a pool member.
 ///
 /// Two entries can share one identity — a re-login can leave an older file
-/// behind. HEALTHY WINS here, the opposite of the weight reader's benched-wins
-/// rule, and for the same reason: both refuse to overstate the problem. If any
-/// live file for this identity still serves traffic, the account is not the
-/// one to send the user to a browser for.
+/// behind. HEALTHY WINS here, so the problem is never overstated: if any live
+/// file for this identity still serves traffic, the account is not the one to
+/// send the user to a browser for.
 export function proxyCredentialHealthFromAuthFiles(entries, now = Date.now()) {
-  const byClaudeEmail = new Map();
   const byCodexAccountId = new Map();
-  const merge = (map, key, health, detail) => {
-    if (!key || !health) return;
-    const seen = map.get(key);
-    if (seen?.health === 'ok') return;
-    if (health === 'ok') { map.set(key, { health, detail: null }); return; }
-    if (seen) return;
-    map.set(key, { health, detail: detail || null });
-  };
   for (const entry of entries) {
+    if (entry.provider !== 'codex' && entry.provider !== 'openai') continue;
     const health = proxyCredentialHealthOf(entry, now);
-    const detail = health === 'resting'
-      ? new Date(entry.nextRetryAfter).toISOString()
-      : entry.statusMessage || null;
-    if (entry.provider === 'claude' || entry.provider === 'anthropic') {
-      merge(byClaudeEmail, entry.email, health, detail);
-    } else if (entry.provider === 'codex' || entry.provider === 'openai') {
-      merge(byCodexAccountId, entry.codexAccountId, health, detail);
-    }
+    if (!entry.codexAccountId || !health) continue;
+    const seen = byCodexAccountId.get(entry.codexAccountId);
+    if (seen && (seen.health === 'ok' || health !== 'ok')) continue;
+    const detail = health === 'ok' ? null
+      : health === 'resting' ? new Date(entry.nextRetryAfter).toISOString()
+        : entry.statusMessage || null;
+    byCodexAccountId.set(entry.codexAccountId, { health, detail });
   }
-  return { byClaudeEmail, byCodexAccountId };
+  return { byCodexAccountId };
 }
 
 /// The flow's phases, as the app renders them.
@@ -438,7 +426,7 @@ export function proxyReloginFailureText(reason, { status = null } = {}) {
     case 'malformed':
       return 'CLIProxyAPI answered in a shape ModelDeck does not recognize. The proxy may be a different version than this build expects.';
     case 'unsupported-provider':
-      return 'In-app proxy sign-in is available for Claude and Codex accounts only.';
+      return 'In-app proxy sign-in is available for Codex subscriptions only.';
     case 'bad-state':
       return 'The sign-in ModelDeck was tracking is no longer identifiable. Start the sign-in again.';
     case 'expired':

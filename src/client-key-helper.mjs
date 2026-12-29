@@ -109,7 +109,7 @@ export function readClientKey(service, {
 
 /// The exact string every ModelDeck release before #522 wrote into
 /// `settings.json` on macOS, or this machine's key-file helper elsewhere. It
-/// is a CONSTANT, not a pattern — see `classifyClaudeHelper`.
+/// is a CONSTANT, not a pattern — see `isOwnClaudeHelper` (claude-direct.mjs).
 export const LEGACY_CLIENT_KEY_HELPER = clientKeyHelperCommand(LEGACY_CLIENT_KEY_SERVICE);
 
 /// The Keychain service a profile's wiring must point at, from the recorded
@@ -120,32 +120,4 @@ export function clientKeyServiceForRecord(record) {
   return record?.mode === 'per-profile' && typeof record.service === 'string'
     ? assertClientKeyService(record.service)
     : LEGACY_CLIENT_KEY_SERVICE;
-}
-
-/// The foreign-helper guard (design §2.5, security review should-fix 7 as
-/// sharpened by CodeRabbit).
-///
-/// Recognition as "ours" is PROVEN OWNERSHIP, never pattern inference. A
-/// helper is ours only when it is byte-identical to the string this profile's
-/// own record says ModelDeck last wrote. A string that merely LOOKS generated
-/// — right shape, even a real account's slug — has no ownership record behind
-/// it and may be the user's own hand-authored wiring (including deliberate
-/// cross-profile wiring), so it is refused, never overwritten or deleted.
-///
-/// The one accepted string with no per-profile record is the legacy shared
-/// helper. That is not a pattern match either: it is equality against the
-/// single fixed string every prior release wrote, which is why an install
-/// that predates per-profile keys keeps working (design §2.5, D6).
-///
-/// Returns 'absent' | 'recorded' | 'legacy' | 'foreign'.
-export function classifyClaudeHelper(helper, record) {
-  if (typeof helper !== 'string' || !helper.trim()) return 'absent';
-  const recorded = typeof record?.helper === 'string' && record.helper ? record.helper : null;
-  if (recorded) return helper === recorded ? 'recorded' : 'foreign';
-  return helper === LEGACY_CLIENT_KEY_HELPER ? 'legacy' : 'foreign';
-}
-
-export function claudeHelperIsOurs(helper, record) {
-  const verdict = classifyClaudeHelper(helper, record);
-  return verdict === 'recorded' || verdict === 'legacy';
 }

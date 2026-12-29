@@ -9,9 +9,9 @@ import { KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, MUTATION_TOKEN_FILE } from '../src/
 import { readSecretFile } from '../src/secret-file.mjs';
 import { runPoolClientKeys } from '../src/pool-client-keys.mjs';
 
-// Never collect stderr: security -i echoes the secret-bearing command there.
-// Only discovery, wire HTTP status and the host token lookup capture stdout. Child errors are
-// replaced here too, so no argv, input, output or cause can reach the terminal.
+// Never collect stderr. Only the client's state, its home and the host token
+// lookup capture stdout. Child errors are replaced here too, so no argv, input,
+// output or cause can reach the terminal.
 function command(spawn, env, binary, argv, { stdin = '', captureStdout = false } = {}) {
   return new Promise((resolve, reject) => {
     let child;

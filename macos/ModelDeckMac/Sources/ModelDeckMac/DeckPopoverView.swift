@@ -43,9 +43,7 @@ struct DeckPopoverView: View {
     /// Issue #421: the bundle-embedded CLIProxyAPI's lifecycle. Health shows
     /// here as a live banner; healthy and dev-build states render nothing.
     @ObservedObject var proxyModel: ManagedProxyModel
-    /// Issue #422: the first-launch surface — the adoption offer when a
-    /// proxy of the user's own answers, or the one consent screen when none
-    /// does. Asked once; `.hidden` (the steady state) renders nothing.
+    /// Issue #422: the saved managed-proxy choice.
     @ObservedObject var onboardingModel: ManagedProxyOnboardingModel
     /// Shared with the Settings pane; the SMAppService status read happens
     /// once in the model's load(), never in this struct's initializer (an
@@ -86,12 +84,9 @@ struct DeckPopoverView: View {
             menuBarSourceLine
             stagedUpdateBanner
             connectionBanner
-            // Issue #422: the first-launch card owns the surface while it is
-            // up — one question, one screen, never a wizard.
-            if onboardingModel.phase.needsPopoverCard {
-                ManagedProxyOnboardingCard(model: onboardingModel)
-            }
+            claudeMovedBanner
             proxyBanner
+            builtInProxyEndingNotice
             memberBlackoutBanner
             modelDropBanner
             gitHubStarLine
@@ -140,18 +135,15 @@ struct DeckPopoverView: View {
         // closed by Settings fronting, and that must not reach the deck
         // window the user chose to keep open.
         .background { if !isFloating { DeckWindowCaptureView() } }
-        .onAppear {
+        .background(DeckOpenObserver {
             // Tim directive 2026-08-02: one diff per open, against the
             // snapshot stored at the PREVIOUS open — changed cards glow, and
             // any display-safe number transition runs in DeckAccountRowView.
-            // Cards animate via onChange, so parent-after-child onAppear
-            // ordering is fine.
             deckModel.captureUsageChanges(state: statusModel.deckState)
             deckModel.noteDeckOpenedForStarPrompt()
-            // Issue #852: the deck stays alive between opens, so `.task` runs
-            // once; re-read the daemon's cached state on every open.
+            // Issue #852: re-read the daemon's cached state on every open.
             Task { await statusModel.deckOpened() }
-        }
+        })
         .task {
             launchAtLoginModel.load()
             await statusModel.refresh()
@@ -552,8 +544,7 @@ struct DeckPopoverView: View {
     private var externalProxyGlyph: some View {
         if case .headerGlyph(let tooltip) = ProxyCoexistNotice.display(
             phase: proxyModel.phase,
-            choice: onboardingModel.choice,
-            onboardingCardPresented: onboardingModel.phase.needsPopoverCard
+            choice: onboardingModel.choice
         ) {
             Image(systemName: ProxyCoexistNotice.glyphSystemImage)
                 .font(.system(size: 10, weight: .medium))
@@ -574,8 +565,9 @@ struct DeckPopoverView: View {
     private var proxyBanner: some View {
         switch proxyModel.phase {
         // Issue #784: a remote-role Mac's story is the header's "Remote pool"
-        // label; it costs no row here.
-        case .idle, .unavailable, .starting, .running, .remotePool:
+        // label; it costs no row here. Decision 0047: a proxy nothing needs
+        // is not news.
+        case .idle, .unavailable, .starting, .running, .remotePool, .notNeeded:
             EmptyView()
         case .externalInstanceDetected:
             // Issue #445 (Tim's ruling): this state may not cost a deck row.
@@ -592,7 +584,7 @@ struct DeckPopoverView: View {
         // a Start link there launches the bundled binary onto the user's own
         // port (2026-09-01 incident; see managedProxyStartOffered).
         case .stopped:
-            if managedProxyStartOffered(recordedChoice: onboardingModel.choice) {
+            if proxyStartOffered {
                 HStack(spacing: 6) {
                     Label("Proxy stopped", systemImage: "pause.circle")
                         .font(.caption)
@@ -603,7 +595,7 @@ struct DeckPopoverView: View {
                 }
             }
         case .failed(let message):
-            if managedProxyStartOffered(recordedChoice: onboardingModel.choice) {
+            if proxyStartOffered {
                 HStack(spacing: 6) {
                     Label("Proxy stopped working", systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -615,6 +607,37 @@ struct DeckPopoverView: View {
                 }
             }
         }
+    }
+
+    private var proxyStartOffered: Bool {
+        managedProxyStartOffered(recordedChoice: onboardingModel.choice, needed: proxyModel.proxyNeeded)
+    }
+
+    /// Decision 0047: said once, to someone whose built-in proxy holds, or may
+    /// hold, more than Claude, before the next version removes it.
+    @ViewBuilder
+    private var builtInProxyEndingNotice: some View {
+        if builtInProxyEndingPending {
+            DismissibleHeaderNotice(
+                dismissHelp: "Dismiss. This won't show again.",
+                dismissAccessibilityLabel: "Dismiss built-in proxy notice",
+                onDismiss: { deckModel.dismissHeaderNotice(.builtInProxyEnding) }
+            ) {
+                Text(ManagedProxyOnboardingCopy.builtInProxyEnding)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+            }
+        }
+    }
+
+    private var builtInProxyEndingPending: Bool {
+        !deckModel.isHeaderNoticeDismissed(.builtInProxyEnding) && builtInProxyEndingNoticeShown(
+            choice: onboardingModel.choice,
+            role: proxyModel.proxyRole,
+            facts: statusModel.deckState?.managedProxy
+        )
     }
 
     /// Issue #395: live, self-clearing evidence from the existing routed-
@@ -721,7 +744,7 @@ struct DeckPopoverView: View {
     /// No other header line with real news is showing.
     private var headerHasNoNews: Bool {
         if case .prompting = stagedPromptModel.state { return false }
-        if setupModel.phase.needsPopoverCard || onboardingModel.phase.needsPopoverCard { return false }
+        if setupModel.phase.needsPopoverCard || builtInProxyEndingPending { return false }
         if case .unreachable = statusModel.connection { return false }
         if case .busy = statusModel.connection { return false }
         if launchAtLoginModel.lastError != nil || setupModel.didReregisterForUpdate { return false }
@@ -729,7 +752,35 @@ struct DeckPopoverView: View {
         if AppUpdateInstallModel.statusText(for: appUpdateInstallModel.phase) != nil { return false }
         if !(statusModel.deckState?.memberBlackout?.alerts ?? []).isEmpty { return false }
         if !(statusModel.deckState?.modelDrop?.drops ?? []).isEmpty { return false }
+        if deckModel.claudeMovedNotice(for: statusModel.deckState) != nil { return false }
         return true
+    }
+
+    @ViewBuilder
+    private var claudeMovedBanner: some View {
+        if let notice = deckModel.claudeMovedNotice(for: statusModel.deckState) {
+            DismissibleHeaderNotice(
+                dismissHelp: "Dismiss. This comes back only if another subscription moves.",
+                dismissAccessibilityLabel: "Dismiss Claude connection message",
+                onDismiss: { deckModel.dismiss(notice) }
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(notice.title)
+                        .font(.caption.weight(.semibold))
+                    Text(notice.body)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(nsColor: .quaternarySystemFill))
+            )
+        }
     }
 
     @ViewBuilder
@@ -899,6 +950,7 @@ struct DeckPopoverView: View {
                                 : nil,
                             menuBarSourceAccountID: sourceID,
                             menuBarSourceTooltip: sourceTooltip,
+                            proxyNotNeeded: proxyModel.phase == .notNeeded,
                             staleness: { statusModel.cardStaleness(for: $0) },
                             signInRecovery: { statusModel.signInRecovery(for: $0) },
                             renewPresentation: { renewModel.presentation(for: $0.account) },
@@ -934,7 +986,7 @@ struct DeckPopoverView: View {
                 VStack(spacing: 6) {
                     ForEach(deckModel.interleavedRows(for: state)) { row in
                         DeckAccountRowView(
-                            row: row,
+                            row: row.with(proxyNotNeeded: proxyModel.phase == .notNeeded),
                             deckModel: deckModel,
                             showsProviderMark: true,
                             showsIdentity: deckModel.showAccountEmails,
@@ -1616,6 +1668,8 @@ struct DeckColumnView: View {
     /// Issue #131: the source checkmark's tooltip (only the source row
     /// renders it).
     var menuBarSourceTooltip: String = ""
+    /// Decision 0047: whether the cards leave out "not in the proxy pool".
+    var proxyNotNeeded: Bool = false
     /// Issue #89: per-card staleness derivation, supplied by the popover so
     /// the column stays free of the status model (interval + clock live
     /// there). Defaults to no markers for previews/tests.
@@ -1735,7 +1789,7 @@ struct DeckColumnView: View {
             } else {
                 ForEach(column.rows) { row in
                     DeckAccountRowView(
-                        row: row,
+                        row: row.with(proxyNotNeeded: proxyNotNeeded),
                         deckModel: deckModel,
                         showsProviderMark: false,
                         showsIdentity: deckModel.showAccountEmails,
@@ -3454,18 +3508,11 @@ struct RemotePoolHeaderLabel: View {
 struct ProxyWeightBadge: View {
     let presentation: DeckAccountRow.ProxyWeightPresentation
 
-    /// Issue #272: while benched for Fable, the badge's 0 is the effective
-    /// Fable weight — the tooltip carries the rest of the story so the live
-    /// weight is one hover away, not hidden.
     private var tooltip: String {
         // Issue #279: the pool has this machine but not this account — the
         // quiet fact, stated; the join affordance lives in Settings.
         if presentation.absentFromPool {
             return ProxyPool.notInPoolTooltip
-        }
-        if presentation.benchedForFable {
-            return "Benched for Fable routing — weight \(presentation.liveWeight) "
-                + "still routes this subscription's other-model traffic"
         }
         return "Proxy routing weight \(presentation.weight) — "
             + "rebalanced every few minutes from remaining quota"
@@ -3488,9 +3535,7 @@ struct ProxyWeightBadge: View {
         .accessibilityLabel(
             presentation.absentFromPool
                 ? ProxyPool.notInPoolTooltip
-                : presentation.benchedForFable
-                    ? "Benched for Fable routing, weight \(presentation.liveWeight) for other models"
-                    : "Proxy routing weight \(presentation.weight)"
+                : "Proxy routing weight \(presentation.weight)"
         )
     }
 }

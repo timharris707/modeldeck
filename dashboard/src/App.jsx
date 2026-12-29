@@ -433,7 +433,7 @@ export default function App() {
         <p>
           <strong>*</strong> Cost is an API-$ equivalent, priced from measured provider-truth tokens at
           the pinned {PRICE_SOURCE} snapshot of {PRICE_SNAPSHOT_DATE}. Nothing here is a bill — these
-          subscriptions are flat-rate.
+          subscriptions are flat-rate. Claude work that connects directly is not in the cost figures.
           <Why text="Rates are vendored in the build and never fetched at runtime. A model id absent from the rate list is priced through its nearest sibling and marked ≈ in the model table." />
         </p>
         <p>Read-only — nothing on this page writes.</p>

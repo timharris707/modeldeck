@@ -55,7 +55,7 @@ function fixture(t, options = {}) {
     const pathname = new URL(url).pathname;
     requests.push(pathname);
     const payload = pathname.endsWith('/auth-files')
-      ? { files: [{ type: 'claude', email: 'probe@example.invalid', status: 'active' }] }
+      ? { files: [{ type: 'codex', id_token: { chatgpt_account_id: 'probe-account' }, status: 'active' }] }
       : { usage: [] };
     return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
   };
@@ -204,8 +204,8 @@ test('TRIPWIRE remote role never calls management or reads auth files across que
 test('remote state omits local pool, weight, credential and repair fields even with cached host health', async (t) => {
   const data = fixture(t);
   const host = await data.service.state();
-  assert.equal(host.accounts.find((account) => account.id === data.claude.id).proxyPool, 'member');
-  assert.equal(host.accounts.find((account) => account.id === data.claude.id).proxyCredential, 'ok');
+  assert.equal(host.accounts.find((account) => account.id === data.codex.id).proxyPool, 'member');
+  assert.equal(host.accounts.find((account) => account.id === data.codex.id).proxyCredential, 'ok');
   data.store.saveSettings({ proxyRole: 'remote' });
   data.requests.length = 0;
   const state = await data.service.state();
@@ -224,15 +224,13 @@ test('remote state omits local pool, weight, credential and repair fields even w
 test('remote join and repair endpoints refuse with 409 and the role code without spawning or fetching', async (t) => {
   const data = fixture(t);
   data.store.saveSettings({ proxyRole: 'remote' });
-  for (const account of [data.claude, data.codex]) {
-    assert.deepEqual(data.service.proxyReloginAvailabilityFor(account, true), {
-      available: false, code: 'proxy-role-remote', reason: REMOTE_REASON,
-    });
-    for (const action of ['proxy-pool/join', 'proxy-relogin', 'proxy-relogin/cancel']) {
-      const result = await request(data, `/api/accounts/${account.id}/${action}`, { method: 'POST' });
-      assert.equal(result.status, 409);
-      assert.deepEqual(result.body, { error: REMOTE_REASON, code: 'proxy-role-remote' });
-    }
+  assert.deepEqual(data.service.proxyReloginAvailabilityFor(data.codex, true), {
+    available: false, code: 'proxy-role-remote', reason: REMOTE_REASON,
+  });
+  for (const action of ['proxy-pool/join', 'proxy-relogin', 'proxy-relogin/cancel']) {
+    const result = await request(data, `/api/accounts/${data.codex.id}/${action}`, { method: 'POST' });
+    assert.equal(result.status, 409);
+    assert.deepEqual(result.body, { error: REMOTE_REASON, code: 'proxy-role-remote' });
   }
   assert.deepEqual(data.requests, []);
   assert.deepEqual(data.spawns, []);
@@ -241,12 +239,12 @@ test('remote join and repair endpoints refuse with 409 and the role code without
 
 test('remote repair polling suppresses an existing host session and makes no management call', async (t) => {
   const data = fixture(t);
-  data.service.proxyReloginSessions.set(data.claude.id, {
-    accountId: data.claude.id, provider: 'claude', state: 'placeholder-state',
+  data.service.proxyReloginSessions.set(data.codex.id, {
+    accountId: data.codex.id, provider: 'codex', state: 'placeholder-state',
     phase: 'awaiting-browser', startedAt: data.service.proxyReloginNow(),
   });
   data.store.saveSettings({ proxyRole: 'remote' });
-  const result = await request(data, `/api/accounts/${data.claude.id}/proxy-relogin`);
+  const result = await request(data, `/api/accounts/${data.codex.id}/proxy-relogin`);
   assert.equal(result.status, 200);
   assert.equal(result.body.available, false);
   assert.equal(result.body.code, 'proxy-role-remote');
@@ -427,7 +425,7 @@ test('a role change during a repair key read prevents the management request', a
     }
     return 'placeholder-management-key';
   } });
-  const pending = request(data, `/api/accounts/${data.claude.id}/proxy-relogin`, { method: 'POST' });
+  const pending = request(data, `/api/accounts/${data.codex.id}/proxy-relogin`, { method: 'POST' });
   await entered.promise;
   data.store.saveSettings({ proxyRole: 'remote' });
   release.resolve();
@@ -451,8 +449,10 @@ test('TRIPWIRE a role change to remote during a pool join stops the login helper
     proxyJoinWait: async () => { data.store.saveSettings({ proxyRole: 'remote' }); return false; },
   });
   fs.writeFileSync(path.join(path.dirname(data.cliproxyAuthDir), 'config.yaml'), 'port: 1\n');
-  const other = data.store.saveAccount({ provider: 'claude', label: 'Other', identity: 'other@example.invalid',
-    profileRef: path.join(data.root, 'claude-profiles', 'other') });
+  const otherHome = path.join(data.root, 'codex-profiles', 'other');
+  fs.mkdirSync(otherHome, { mode: 0o700 });
+  const other = data.store.saveAccount({ provider: 'codex', label: 'Other', profileRef: otherHome });
+  data.service.codexAccountIdentifiers.set(other.id, 'other-account');
   await assert.rejects(data.service.joinProxyPool(other.id), (error) => error.code === 'proxy-role-remote');
   assert.ok(child, 'the login helper was spawned while the role was host');
   assert.deepEqual(kills, ['SIGTERM', 'SIGKILL']);
@@ -469,20 +469,20 @@ test('a role change during a repair status poll reports the role, not a failed s
     }
     return 'placeholder-management-key';
   } });
-  data.service.proxyReloginSessions.set(data.claude.id, {
-    accountId: data.claude.id, provider: 'claude', state: 'placeholderstate123',
+  data.service.proxyReloginSessions.set(data.codex.id, {
+    accountId: data.codex.id, provider: 'codex', state: 'placeholderstate123',
     phase: 'awaiting-browser', startedAt: data.service.proxyReloginNow(), detail: null,
   });
   const held = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
   gate = held;
-  const pending = data.service.proxyReloginState(data.claude.id);
+  const pending = data.service.proxyReloginState(data.codex.id);
   await held.entered.promise;
   data.store.saveSettings({ proxyRole: 'remote' });
   held.release.resolve();
   const during = await pending;
   assert.equal(during.phase, 'idle');
   assert.equal(during.code, 'proxy-role-remote');
-  assert.equal(data.service.proxyReloginSessions.get(data.claude.id).phase, 'awaiting-browser');
+  assert.equal(data.service.proxyReloginSessions.get(data.codex.id).phase, 'awaiting-browser');
   assert.deepEqual(data.requests, []);
 });
 
@@ -496,7 +496,8 @@ test('remote role raises no pool lint findings for a profile routed through the 
     runtimeEnv: {}, readLaunchd: async () => ({ status: 'not-installed' }),
   }));
   const list = Array.isArray(findings) ? findings : findings.findings || [];
-  assert.deepEqual(list.filter((finding) => /MD-L(03|13|14)/.test(finding.ruleId || finding.rule || '')), []);
+  assert.deepEqual(list.filter((finding) => /MD-L(03|13|14)/.test(finding.ruleId || finding.rule || '')).map((finding) => finding.ruleId),
+    ['MD-L03'], 'only the address itself is reported (decision 0047)');
 });
 
 test('a lint report taken as host is not served after the role becomes remote', async (t) => {

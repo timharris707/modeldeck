@@ -302,11 +302,13 @@ func loopbackBaseURL(port: Int) -> URL {
 
 // MARK: - Remembered pool role
 
-/// Issue #784 review: the last pool role a daemon state reported, in the
-/// app's own defaults domain (same convention as the onboarding choice). A
-/// stored name this build does not know stands down like remote.
+/// Issue #784 review: the last pool role a daemon state reported, and whether
+/// it still needed ModelDeck's proxy, in the app's own defaults domain (same
+/// convention as the onboarding choice). A stored role this build does not
+/// know stands down like remote.
 public final class UserDefaultsProxyRoleMemory: ProxyRoleRemembering, @unchecked Sendable {
     private static let key = "proxyRoleLastSeen"
+    private static let neededKey = "managedProxyNeededLastSeen"
     private let defaults: UserDefaults
 
     public init(defaults: UserDefaults = .standard) {
@@ -322,6 +324,11 @@ public final class UserDefaultsProxyRoleMemory: ProxyRoleRemembering, @unchecked
                 defaults.removeObject(forKey: Self.key)
             }
         }
+    }
+
+    public var lastSeenNeeded: Bool? {
+        get { defaults.object(forKey: Self.neededKey) as? Bool }
+        set { defaults.set(newValue, forKey: Self.neededKey) }
     }
 }
 

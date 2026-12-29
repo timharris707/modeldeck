@@ -22,17 +22,18 @@ const POOL_FIELDS = ['proxyPool', 'proxyWeight', 'proxyFableExcluded', 'proxyCre
 const flush = async () => { for (let turn = 0; turn < 80; turn++) await Promise.resolve(); };
 
 // The hub daemon's own /api/state, as the Mini reports it: its names, its
-// identities, its pool fields. One account is signed in but not pooled.
+// identities, its pool fields. One account is signed in but not pooled. The
+// Claude member is what a hub on an older version still sends.
 const hubState = () => ({
   accounts: [
-    { id: 'h1', provider: 'claude', label: 'ClickAI Skills', enabled: true, identity: 'Click@Example.invalid',
-      proxyPool: 'member', proxyWeight: 9, proxyFableExcluded: true, proxyCredential: 'ok' },
-    { id: 'h2', provider: 'claude', label: 'Model Deck', enabled: true, identity: 'deck@example.invalid',
+    { id: 'h0', provider: 'claude', label: 'Old Member', enabled: true, identity: 'old@example.invalid',
+      proxyPool: 'member', proxyWeight: 6, proxyFableExcluded: true, proxyCredential: 'error' },
+    { id: 'h1', provider: 'codex', label: 'ClickAI Skills', enabled: true, codexAccountId: 'acct-placeholder-1',
+      proxyPool: 'member', proxyWeight: 9, proxyCredential: 'ok' },
+    { id: 'h2', provider: 'codex', label: 'Model Deck', enabled: true, codexAccountId: 'acct-placeholder-2',
       proxyPool: 'member', proxyWeight: 0, proxyCredential: 'error', proxyCredentialDetail: 'refresh token expired' },
-    { id: 'h3', provider: 'claude', label: 'Outside Pool', enabled: true, identity: 'lend@example.invalid',
+    { id: 'h3', provider: 'codex', label: 'Outside Pool', enabled: true, codexAccountId: 'acct-placeholder-3',
       proxyPool: 'absent', authState: 'signin-required' },
-    { id: 'h4', provider: 'codex', label: 'Codex Probe', enabled: true, codexAccountId: 'acct-placeholder-1',
-      proxyPool: 'member', proxyWeight: 4, proxyCredential: 'ok' },
   ],
   usage: [],
 });
@@ -59,8 +60,8 @@ function fixture(t) {
   // a remote daemon must never read them.
   const cliproxyAuthDir = path.join(root, 'proxy', 'auth');
   fs.mkdirSync(cliproxyAuthDir, { recursive: true });
-  fs.writeFileSync(path.join(cliproxyAuthDir, 'claude.json'), JSON.stringify({
-    type: 'claude', email: 'click@example.invalid', weight: 1, access_token: 'placeholder-not-a-credential',
+  fs.writeFileSync(path.join(cliproxyAuthDir, 'codex.json'), JSON.stringify({
+    type: 'codex', account_id: 'acct-placeholder-1', weight: 1, access_token: 'placeholder-not-a-credential',
   }));
   const managementKeyPath = path.join(root, 'proxy', '.mgmt-key');
   fs.writeFileSync(managementKeyPath, 'placeholder-management-key', { mode: 0o600 });
@@ -68,10 +69,10 @@ function fixture(t) {
   store.saveSettings({ autoRenewEnabled: false, autoRefreshEnabled: false });
   const profile = (name) => { const dir = path.join(root, 'profiles', name); fs.mkdirSync(dir, { recursive: true }); return dir; };
   const accounts = {
-    click: store.saveAccount({ provider: 'claude', label: 'Click AI', identity: 'click@example.invalid', profileRef: profile('click') }),
-    deck: store.saveAccount({ provider: 'claude', label: 'ModelDeck', identity: 'DECK@example.invalid ', profileRef: profile('deck') }),
-    lend: store.saveAccount({ provider: 'claude', label: 'Outside Pool', identity: 'lend@example.invalid', profileRef: profile('lend') }),
-    codex: store.saveAccount({ provider: 'codex', label: 'codex-probe', profileRef: profile('codex') }),
+    old: store.saveAccount({ provider: 'claude', label: 'Old Member', identity: 'old@example.invalid', profileRef: profile('old') }),
+    click: store.saveAccount({ provider: 'codex', label: 'Click AI', profileRef: profile('click') }),
+    deck: store.saveAccount({ provider: 'codex', label: 'ModelDeck', profileRef: profile('deck') }),
+    lend: store.saveAccount({ provider: 'codex', label: 'Outside Pool', profileRef: profile('lend') }),
   };
   let now = Date.now(); // the hub page stamps readAt with the real clock
   const timers = new Map();
@@ -102,7 +103,9 @@ function fixture(t) {
     },
     clearTimeout: (timer) => timers.delete(timer),
   });
-  service.codexAccountIdentifiers.set(accounts.codex.id, 'acct-placeholder-1');
+  service.codexAccountIdentifiers.set(accounts.click.id, 'acct-placeholder-1');
+  service.codexAccountIdentifiers.set(accounts.deck.id, 'acct-placeholder-2');
+  service.codexAccountIdentifiers.set(accounts.lend.id, 'acct-placeholder-3');
   t.after(async () => { await service.stopAutoRefresh(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const state = async () => {
     const value = await service.state();
@@ -130,20 +133,23 @@ function fixture(t) {
 
 test('TRIPWIRE remote deck shows the hub weights and sign-in verdicts, matched by identity, not by name', async (t) => {
   const d = fixture(t);
+  // This version's page sends nothing about Claude; an older hub's still does.
+  const page = JSON.parse(await hubStatusBody());
+  const claude = poolMemberTag('claude', 'old@example.invalid');
+  assert.equal(page.pool.members.some((member) => member.match === claude), false);
+  page.pool.members.push({ ...page.pool.members[0], match: claude });
+  d.setReply(async () => new Response(JSON.stringify(page)));
   await d.goRemote();
   const cards = await d.state();
   assert.deepEqual(d.pool(cards.click), {
-    proxyPool: 'member', proxyWeight: 9, proxyFableExcluded: true, proxyCredential: 'ok',
+    proxyPool: 'member', proxyWeight: 9, proxyCredential: 'ok',
     proxyRelogin: { available: false, reason: REMOTE_REASON },
   }, '"Click AI" here is "ClickAI Skills" on the hub');
   assert.deepEqual(d.pool(cards.deck), {
     proxyPool: 'member', proxyWeight: 0, proxyCredential: 'error',
     proxyRelogin: { available: false, reason: REMOTE_REASON },
-  }, 'the hub\'s sign-in warning reaches the card (without the proxy\'s own text); case and spaces in the email do not matter');
-  assert.deepEqual(d.pool(cards.codex), {
-    proxyPool: 'member', proxyWeight: 4, proxyCredential: 'ok',
-    proxyRelogin: { available: false, reason: REMOTE_REASON },
-  }, 'Codex matches by the remembered account id');
+  }, 'the hub\'s sign-in warning reaches the card (without the proxy\'s own text)');
+  assert.deepEqual(d.pool(cards.old), {}, 'a Claude member from an older hub is accepted and ignored');
   assert.deepEqual(d.pool(cards.lend), {}, 'an account outside the pool shows no weight and no sign-in warning');
   assert.deepEqual(d.forbidden, [], 'no management call, key read or auth-file read on a remote Mac');
   assert.ok(d.hubRequests.every(([url, init]) => url === `${HUB}/api/status` && init.method === 'GET'
@@ -223,12 +229,12 @@ test('a hub clock running ahead cannot keep a record alive past 10 minutes from 
 test('the proxy\'s own status text never reaches a remote Mac; only a retry time or "provider overloaded"', async (t) => {
   const d = fixture(t);
   const state = hubState();
-  const [click, deck, , codex] = state.accounts;
+  const [, click, deck, lend] = state.accounts;
   Object.assign(click, { proxyCredential: 'resting', proxyCredentialDetail: '2026-11-02T07:30:00Z' });
   Object.assign(deck, { proxyCredential: 'error',
     proxyCredentialDetail: 'service_unavailable for person@example.invalid refresh_token=rt_lowercase1234567890abc' });
-  Object.assign(codex, { proxyCredential: 'error',
-    proxyCredentialDetail: 'cannot read /etc/cliproxyapi/auth/acct-placeholder-1.json' });
+  Object.assign(lend, { proxyPool: 'member', proxyCredential: 'error',
+    proxyCredentialDetail: 'cannot read /etc/cliproxyapi/auth/acct-placeholder-3.json' });
   const body = await hubStatusBody(state);
   for (const leak of ['person@', 'rt_lowercase', '/etc/', 'acct-placeholder', 'service_unavailable']) {
     assert.ok(!body.includes(leak), `the hub page published ${leak}`);
@@ -238,8 +244,8 @@ test('the proxy\'s own status text never reaches a remote Mac; only a retry time
   const cards = await d.state();
   assert.equal(cards.click.proxyCredentialDetail, '2026-11-02T07:30:00.000Z', 'the deck can say "back at" a time');
   assert.equal(cards.deck.proxyCredentialDetail, 'provider overloaded', 'an overload stays an overload, not "sign-in expired"');
-  assert.equal(cards.codex.proxyCredential, 'error');
-  assert.equal(Object.hasOwn(cards.codex, 'proxyCredentialDetail'), false);
+  assert.equal(cards.lend.proxyCredential, 'error');
+  assert.equal(Object.hasOwn(cards.lend, 'proxyCredentialDetail'), false);
 
   // A hub that sends any other text is refused outright.
   const value = JSON.parse(body);
@@ -273,7 +279,7 @@ test('a page without a pool block, a malformed one, or a tag listed twice pairs 
     for (const card of Object.values(await d.state())) assert.deepEqual(d.pool(card), {});
   }
 
-  const click = pool.members.find((member) => member.match === poolMemberTag('claude', 'click@example.invalid'));
+  const click = pool.members.find((member) => member.match === poolMemberTag('codex', 'acct-placeholder-1'));
   send({ ...status, pool: { ...pool, members: [...pool.members, { ...click, weight: 1 }] } });
   await d.advance(POOL_HUB_POLL_MS);
   const cards = await d.state();

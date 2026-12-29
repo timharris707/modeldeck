@@ -2,7 +2,8 @@
 //
 // The Mac app owns the bundled proxy's PROCESS (#397), so the daemon reports
 // only what it can OBSERVE about the shared ~/.config/cliproxyapi state dir
-// (#398) — never management state it cannot see, never auth-file contents.
+// (#398) — never management state it cannot see, never a token. Whether the
+// proxy is still needed is tested in proxy-claude-signins.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -48,6 +49,13 @@ test('/api/state carries a managed-proxy block describing the shared state dir',
     configPresent: true,
     authDirPresent: true,
     lastQueueContactAt: null,
+    // No sign-in folder is configured here, so it cannot tell: needed.
+    needed: true,
+    otherThanClaude: null,
+    claudeStillUsing: [],
+    claudeUnreadable: [],
+    claudeSignins: 0,
+    clientKeys: 0,
   });
 });
 
@@ -72,7 +80,7 @@ test('an unwired config dir reports unknown, never a developer\'s real install',
   assert.equal(typeof state.managedProxy.baseUrl, 'string');
 });
 
-test('the block checks presence only — it never opens an auth file', async (t) => {
+test('the presence checks look at config.yaml and the auth folder, never at a file in it', async (t) => {
   const checked = [];
   const root = makeRoot(t);
   const { service } = makeService(t, root, {

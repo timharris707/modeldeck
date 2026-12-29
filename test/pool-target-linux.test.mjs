@@ -54,7 +54,7 @@ if (name === 'curl') {
   if (args.includes('PUT')) { let text = ''; for await (const c of process.stdin) text += c; fs.writeFileSync(process.env.HEADERS, text); console.log('{}'); }
   else if (args.includes('--config')) { let text = ''; for await (const c of process.stdin) text += c; fs.appendFileSync(process.env.MANAGEMENT_INPUT, JSON.stringify({ args, config: text }) + '\\n'); console.log(args.includes('PATCH') ? '{}' : '{"api-keys":["placeholder-other-key"]}'); }
   else if (args.at(-1).endsWith('/healthz')) { if (process.env.BAD_HEALTH === '1') process.exit(7); console.log('{"status":"ok"}'); }
-  else if (args.at(-1).endsWith('/api/state')) console.log('{"accounts":[]}');
+  else if (args.at(-1).endsWith('/api/state')) console.log(process.env.STATE ?? '{"accounts":[]}');
   else console.log(process.env.SETTINGS);
 }
 `;
@@ -271,11 +271,14 @@ test('status and the plan check every URL before using or printing it', (t) => {
   assert.deepEqual(f.calls(), []);
 });
 
-test('host mode says so when the machine key file is missing', { skip: process.platform === 'darwin' && 'the machine key is Linux-only' }, (t) => {
-  const f = fixture(t, { settings: `{"proxyRole":"remote","poolHubUrl":"${PAGE}"}` });
-  fs.mkdirSync(path.join(f.home, '.config', 'cliproxyapi'), { recursive: true });
-  fs.writeFileSync(path.join(f.home, '.config', 'cliproxyapi', '.mgmt-key'), 'placeholder-management-key\n');
-  const result = f.run('host', '--yes');
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /No .*pool-client-key: this machine's Claude profiles have no key/);
+test('host mode says so when a Claude profile still needs the machine key file and it is missing', { skip: process.platform === 'darwin' && 'the machine key is Linux-only' }, (t) => {
+  for (const routed of [true, false]) {
+    const STATE = JSON.stringify({ accounts: [{ id: 'one', provider: 'claude', cliproxyRouted: routed, helperRouted: routed }] });
+    const f = fixture(t, { settings: `{"proxyRole":"remote","poolHubUrl":"${PAGE}"}`, env: { STATE } });
+    fs.mkdirSync(path.join(f.home, '.config', 'cliproxyapi'), { recursive: true });
+    fs.writeFileSync(path.join(f.home, '.config', 'cliproxyapi', '.mgmt-key'), 'placeholder-management-key\n');
+    const result = f.run('host', '--yes');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(/No .*pool-client-key: a Claude profile here still goes through the local proxy/.test(result.stderr), routed, result.stderr);
+  }
 });

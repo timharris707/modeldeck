@@ -3,6 +3,7 @@
 - Date: 2026-09-03
 - Links: issue #625, decision 0010, docs/live-proxy-ops.md
 - Status: recorded by the implementing session; Tim may overrule
+- Replaced in part by 0047 (2026-12-29): pool sign-in is for Codex only
 
 Settings' "Add to proxy pool…" spawns CLIProxyAPI's login helper. Under
 coexist the daemon's static PATH could not see `~/bin`, and the helper ran

@@ -95,7 +95,7 @@ struct Issue572TransientBlackoutTests {
             "threshold": 3,
             "alerts": [{
               "accountId": "placeholder-account",
-              "provider": "claude",
+              "provider": "codex",
               "label": "Placeholder Sub",
               "consecutiveFailures": 4,
               "lastFailureAt": "2026-08-24T05:17:07.000Z",
@@ -123,7 +123,7 @@ struct Issue572TransientBlackoutTests {
             "threshold": 3,
             "alerts": [{
               "accountId": "placeholder-account",
-              "provider": "claude",
+              "provider": "codex",
               "label": "Placeholder Sub",
               "consecutiveFailures": 4,
               "lastFailureAt": "2026-08-24T05:17:07.000Z",

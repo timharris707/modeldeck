@@ -8,8 +8,10 @@ import { Store } from './db.mjs';
 import { startDaemonErrorLogMaintenance } from './daemon-error-log.mjs';
 import { scopeFindings } from './diagnostician.mjs';
 import { ModelDeckService } from './service.mjs';
+import { deleteProxyClaudeSignin, listProxyClaudeSignins } from './proxy-claude-signins.mjs';
 import { readLaneRuns, tagSessionsWithLaneRuns } from './lane-manifest.mjs';
 import { resolveMutationToken } from './token.mjs';
+import { CLAUDE_DIRECT_ONLY, claudeDirectOnlyError } from './claude-direct-refusal.mjs';
 import { OTEL_INGEST_BATCH_SIZE, parseOtlpLogs, parseOtlpMetrics } from './otel-ingest.mjs';
 import { usageEstimateReport } from './usage-estimate.mjs';
 import {
@@ -48,6 +50,7 @@ const GIT_COMMIT = typeof __MODELDECK_GIT_COMMIT__ === 'string' && __MODELDECK_G
 
 const EXPOSED_ERROR_CODES = new Set([
   'active-link-blocked',
+  'claude-direct-only',
   'not-managed',
   'manage-required',
   'management-in-progress',
@@ -55,6 +58,7 @@ const EXPOSED_ERROR_CODES = new Set([
   'profile-exists',
   'proxy-role-remote',
   'proxy-role-host',
+  CLAUDE_DIRECT_ONLY,
   'claude-activation-operation-timeout',
   'claude-activation-operation-still-running',
   'claude-activation-queue-timeout',
@@ -259,6 +263,12 @@ export function createApp({
       // app write. The service keeps only the last report in memory.
       if (req.method === 'POST' && url.pathname === '/api/managed-proxy/report') {
         return json(res, 200, { appReport: ownedService.reportManagedProxy(await body(req)) });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/proxy-claude-signins') {
+        return json(res, 200, { signins: await listProxyClaudeSignins(ownedService) });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/proxy-claude-signins/delete') {
+        return json(res, 200, { signins: await deleteProxyClaudeSignin(ownedService, await body(req)) });
       }
       // Issue #520: the app owns raw client keys and reports only SHA-256
       // hashes. Full-state and idempotent — the store applies it atomically
@@ -611,9 +621,7 @@ export function createApp({
         if (!account) return json(res, 404, { error: 'account not found' });
         return json(res, 200, await ownedService.cancelProxyRelogin(account.id));
       }
-      // Session routing is deliberately separate from pool membership: any
-      // combination is legal. Claude-only until Codex provider routing can be
-      // detected and mutated honestly.
+      // Decision 0047: wire refuses; unwire is "Connect directly".
       const proxyRoutingMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/proxy-routing\/(wire|unwire)$/);
       if (req.method === 'POST' && proxyRoutingMatch) {
         const account = ownedStore.getAccount(decodeURIComponent(proxyRoutingMatch[1]));
@@ -623,22 +631,10 @@ export function createApp({
           : await ownedService.unwireProxyRouting(account.id);
         return json(res, 200, routing);
       }
-      // Issue #522: the legacy→per-profile client-key helper migration, daemon
-      // half. GET reports honest state (including a migration that stopped
-      // between its two files); POST performs the settings + shell-env stages
-      // and refuses unless the app reports #521's consented config write
-      // landed. The app keeps the raw key and the config edit; the daemon
-      // never sees either.
+      // Decision 0047: Claude never takes a proxy key again. 1.1.30's tools
+      // still ask, so they get the reason instead of a 404.
       const clientKeyHelperMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/client-key-helper$/);
-      if (clientKeyHelperMatch && (req.method === 'GET' || req.method === 'POST')) {
-        const account = ownedStore.getAccount(decodeURIComponent(clientKeyHelperMatch[1]));
-        if (!account) return json(res, 404, { error: 'account not found' });
-        return json(res, 200, {
-          clientKeyHelper: req.method === 'POST'
-            ? await ownedService.migrateClaudeClientKeyHelper(account.id, await body(req))
-            : await ownedService.claudeClientKeyWiring(account.id),
-        });
-      }
+      if (clientKeyHelperMatch && req.method === 'POST') throw claudeDirectOnlyError();
       // Issue #174: per-profile statusline capture opt-in. Both writes stay
       // inside the profile's OWN settings.json (never the active-profile
       // symlink) and are token-gated like every mutation.

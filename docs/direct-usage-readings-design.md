@@ -7,7 +7,8 @@ side.
 
 ## Rule
 
-ModelDeck never reads, copies or moves a sign-in token and never calls Anthropic for usage.
+This reader never reads, copies or moves a sign-in token and never calls Anthropic for usage.
+(The app's own usage cards still do read the saved sign-in; the README's privacy table says how.)
 It reads only what Claude Code reports through documented interfaces:
 
 - **T3 conversations (Agent SDK):** the `rate_limit_event` message. T3 saves it in

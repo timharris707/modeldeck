@@ -140,11 +140,13 @@ private final class ReportFailureRecorder: @unchecked Sendable {
     var messages: [String] { lock.withLock { recorded } }
 }
 
+/// Reports are sent from the main actor, which the whole suite shares: on a
+/// loaded machine one can take seconds, so the wait is long and ends early.
 private func awaitReports(
     _ reporter: RecordingManagedProxyReporter,
     count: Int
 ) async -> [ManagedProxyAppReport] {
-    for _ in 0..<1_000 {
+    for _ in 0..<10_000 {
         let reports = await reporter.snapshot()
         if reports.count >= count { return reports }
         try? await Task.sleep(for: .milliseconds(1))
@@ -605,8 +607,8 @@ struct ManagedProxyModelTests {
         #expect(await reporter.snapshot().count == 3)
     }
 
-    @Test("issue #432 crash give-up and adoption report once each")
-    func terminalAndAdoptionTransitionsReportOnce() async {
+    @Test("issue #432 crash give-up reports once")
+    func terminalTransitionReportsOnce() async {
         let crashReporter = RecordingManagedProxyReporter()
         let crashing = makeHarness(maxRestarts: 1, reporter: crashReporter)
         await crashing.model.evaluateOnLaunch()
@@ -626,12 +628,6 @@ struct ManagedProxyModelTests {
             #expect(crashReports[2].managed)
             #expect(crashReports[2].pid == nil)
         }
-
-        let adoptionReporter = RecordingManagedProxyReporter()
-        let adopted = makeHarness(reporter: adoptionReporter)
-        await adopted.model.startManagingAfterAdoption()
-        let adoptionReports = await awaitReports(adoptionReporter, count: 1)
-        #expect(adoptionReports.map(\.phase) == [ManagedProxyReportPhase.adopted])
     }
 
     @Test("issue #432 reporting failures are logged and never break lifecycle")
@@ -664,6 +660,163 @@ struct ManagedProxyModelTests {
         await neverStarted.model.stopManaging()
         for _ in 0..<20 { await Task.yield() }
         #expect(await reporter.snapshot().isEmpty)
+    }
+}
+
+// MARK: - Wind-down (decision 0047)
+
+@Suite("Decision 0047 — a proxy nothing needs is never started, and never stopped")
+@MainActor
+struct ManagedProxyNeededTests {
+    private func unneeded(answering: Bool = false, reporter: any ManagedProxyReporting = NoopManagedProxyReporter()) -> Harness {
+        makeHarness(answering: answering, roleMemory: EphemeralProxyRoleMemory(needed: false), reporter: reporter)
+    }
+
+    @Test("TRIPWIRE unneeded-proxy-never-starts: launch, two monitor ticks and every button start nothing")
+    func launchAndTicksStartNothing() async {
+        let harness = unneeded()
+        await harness.model.evaluateOnLaunch()
+        for _ in 0..<2 { await harness.model.superviseOnce() }
+        #expect(harness.model.phase == .notNeeded)
+        await harness.model.startManaging()
+        await harness.model.retry()
+        #expect(harness.process.startCount == 0)
+        #expect(harness.config.writes.isEmpty)
+        #expect(harness.model.phase == .notNeeded)
+    }
+
+    @Test("TRIPWIRE unneeded-proxy-never-starts: an outside copy on the port that then exits is not replaced")
+    func outsideCopyExits() async {
+        let harness = unneeded(answering: true)
+        await harness.model.evaluateOnLaunch()
+        #expect(harness.model.phase == .externalInstanceDetected)
+        harness.health.answering = false
+        for _ in 0..<2 { await harness.model.superviseOnce() }
+        #expect(harness.process.startCount == 0)
+        #expect(harness.config.writes.isEmpty)
+        #expect(harness.model.phase == .notNeeded)
+    }
+
+    @Test("TRIPWIRE unneeded-proxy-never-starts: a crash after it stopped being needed is not restarted, and is reported once")
+    func crashIsNotRestarted() async {
+        let reporter = RecordingManagedProxyReporter()
+        let harness = makeHarness(reporter: reporter)
+        await harness.model.evaluateOnLaunch()
+        harness.model.applyProxyNeeded(false)
+        harness.process.simulateCrash()
+        for _ in 0..<2 { await harness.model.superviseOnce() }
+        #expect(harness.process.startCount == 1)
+        #expect(harness.model.phase == .notNeeded)
+        let reports = await awaitReports(reporter, count: 2)
+        #expect(reports.map(\.phase) == [ManagedProxyReportPhase.started, ManagedProxyReportPhase.stopped])
+        #expect(reports.last?.managed == false)
+    }
+
+    /// `launch` is the only check between a restart's last probe and the
+    /// spawn, so an answer landing during that probe has to stop there.
+    @Test("TRIPWIRE unneeded-proxy-never-starts: the answer landing during a restart's last probe stops that restart")
+    func answerDuringTheLastProbe() async {
+        await duringTheLastProbe(endsAs: .notNeeded) { $0.applyProxyNeeded(false) }
+    }
+
+    @Test("TRIPWIRE stop-managing-stays-stopped: Stop Managing during a restart's last probe stops that restart")
+    func stopDuringTheLastProbe() async {
+        await duringTheLastProbe(endsAs: .stopped) { await $0.stopManaging() }
+    }
+
+    private func duringTheLastProbe(
+        endsAs phase: ManagedProxyModel.Phase, _ step: @escaping @MainActor @Sendable (ManagedProxyModel) async -> Void
+    ) async {
+        let process = FakeProxyProcess()
+        let box = ModelBox()
+        // Probe 1: the launch. 2: the tick that finds the crash. 3: after the
+        // backoff wait.
+        let health = SteppingProxyHealth(stepAt: 3) {
+            if let model = await box.model { await step(model) }
+        }
+        let model = ManagedProxyModel(
+            dependencies: .init(
+                bundle: ManagedProxyBundle(binaryURL: URL(fileURLWithPath: "/fixture/Contents/Resources/cliproxyapi/cliproxyapi")),
+                paths: ManagedProxyPaths(configDirectory: URL(fileURLWithPath: "/tmp/modeldeck-tests-never-written/.config/cliproxyapi", isDirectory: true)),
+                process: process,
+                health: health,
+                config: RecordingConfigWriter()
+            ),
+            sleep: { _ in }
+        )
+        box.model = model
+        await model.evaluateOnLaunch()
+        process.simulateCrash()
+        await model.superviseOnce()
+        #expect(health.probeCount == 3)
+        #expect(process.startCount == 1)
+        #expect(model.phase == phase)
+    }
+
+    @Test("a Mac that takes the pool back over still starts nothing it does not need")
+    func roleChangeStartsNothing() async {
+        let harness = makeHarness(roleMemory: EphemeralProxyRoleMemory(.remote, needed: false))
+        await harness.model.evaluateOnLaunch()
+        _ = harness.model.applyProxyRole(.host)
+        await harness.model.superviseOnce()
+        #expect(harness.process.startCount == 0)
+        #expect(harness.model.phase == .notNeeded)
+    }
+
+    @Test("a running proxy is left alone when nothing needs it any more")
+    func runningIsNeverStopped() async {
+        let harness = makeHarness()
+        await harness.model.evaluateOnLaunch()
+        harness.model.applyProxyNeeded(false)
+        harness.health.answering = true
+        for _ in 0..<2 { await harness.model.superviseOnce() }
+        #expect(harness.process.stopCount == 0)
+        #expect(harness.model.phase == .running)
+    }
+
+    @Test("needed again, and it starts at the next tick")
+    func neededAgainStarts() async {
+        let harness = unneeded()
+        await harness.model.evaluateOnLaunch()
+        #expect(harness.process.startCount == 0)
+        harness.model.applyProxyNeeded(true)
+        await harness.model.superviseOnce()
+        #expect(harness.process.startCount == 1)
+        #expect(harness.model.phase == .running)
+        #expect(harness.delays.recorded.isEmpty, "a first start, not a crash restart")
+    }
+
+    @Test("a proxy that gave up crashing stops being a failure once nothing needs it")
+    func givenUpSettles() async {
+        let harness = makeHarness(maxRestarts: 1)
+        await harness.model.evaluateOnLaunch()
+        for _ in 0..<3 {
+            harness.process.simulateCrash()
+            await harness.model.superviseOnce()
+        }
+        #expect(harness.model.phase == .failed(ManagedProxyModel.crashLoopMessage))
+        harness.model.applyProxyNeeded(false)
+        await harness.model.superviseOnce()
+        #expect(harness.model.phase == .notNeeded)
+        #expect(harness.process.startCount == 2)
+    }
+
+    @Test("never recorded reads as needed, and the last answer decides the next launch")
+    func remembered() async {
+        let memory = EphemeralProxyRoleMemory()
+        let first = makeHarness(roleMemory: memory)
+        #expect(first.model.proxyNeeded)
+        first.model.applyProxyNeeded(false)
+        let next = makeHarness(roleMemory: memory)
+        await next.model.evaluateOnLaunch()
+        #expect(next.process.startCount == 0)
+
+        let defaults = ScratchDefaults.make("proxy-needed")
+        let stored = UserDefaultsProxyRoleMemory(defaults: defaults)
+        #expect(stored.lastSeenNeeded == nil)
+        stored.lastSeenNeeded = false
+        #expect(UserDefaultsProxyRoleMemory(defaults: defaults).lastSeenNeeded == false)
+        #expect(!ManagedProxyModel(dependencies: .live(reporter: NoopManagedProxyReporter(), defaults: defaults)).proxyNeeded)
     }
 }
 
@@ -775,15 +928,14 @@ private func statusModel(
 struct ManagedProxyRoleTests {
     // TRIPWIRE remote-role-never-starts-bundled-proxy: the forwarder that
     // reaches the pool host holds this Mac's port 8317. Every way the app can
-    // ask for a start (launch, the deck's Start, adoption, Try Again, a
-    // monitoring tick) must start nothing, write no config, and never probe
+    // ask for a start (launch, the deck's Start, Try Again, a monitoring
+    // tick) must start nothing, write no config, and never probe
     // the port, which answers as the forwarder.
     @Test("TRIPWIRE remote-role-never-starts-bundled-proxy: no start, no config, no probe")
     func remoteRoleNeverStarts() async {
         let harness = makeHarness(answering: true, roleMemory: EphemeralProxyRoleMemory(.remote))
         await harness.model.evaluateOnLaunch()
         await harness.model.startManaging()
-        await harness.model.startManagingAfterAdoption()
         await harness.model.retry()
         for _ in 0..<3 { await harness.model.superviseOnce() }
 

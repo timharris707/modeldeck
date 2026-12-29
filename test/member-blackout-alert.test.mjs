@@ -37,11 +37,11 @@ function queueResponse(records) {
 function fixture(t, { membership = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-member-blackout-'));
   const store = new Store(path.join(root, 'modeldeck.sqlite'));
-  const profileRef = path.join(root, 'claude-placeholder-profile');
+  const profileRef = path.join(root, 'codex-placeholder-profile');
   fs.mkdirSync(profileRef, { mode: 0o700 });
   // CodeRabbit (PR #434): the alert scopes to CONFIRMED pool members, so the
   // fixture supplies the same membership evidence readProxyWeights() consumes
-  // live — parseable auth files carrying identity + placeholder credential.
+  // live — parseable auth files carrying the account id.
   const authDir = path.join(root, 'cliproxy-auth');
   if (membership) {
     fs.mkdirSync(authDir, { mode: 0o700 });
@@ -57,12 +57,7 @@ function fixture(t, { membership = true } = {}) {
       weight: 1,
     }));
   }
-  const account = store.saveAccount({
-    provider: 'claude',
-    label: 'Blackout Placeholder',
-    identity: 'blackout-member@example.invalid',
-    profileRef,
-  });
+  const account = store.saveAccount({ provider: 'codex', label: 'Blackout Placeholder', profileRef });
   const responses = [];
   const requests = [];
   const service = new ModelDeckService(store, {
@@ -84,6 +79,7 @@ function fixture(t, { membership = true } = {}) {
     logUsageQueueGuard: () => {},
     platform: 'linux',
   });
+  service.codexAccountIdentifiers.set(account.id, 'acct-blackout-placeholder');
   const app = createApp({
     store,
     service,
@@ -133,7 +129,7 @@ test('TRIPWIRE member-blackout-alert — consecutive failures fire, disable supp
     threshold: 3,
     alerts: [{
       accountId: data.account.id,
-      provider: 'claude',
+      provider: 'codex',
       label: 'Blackout Placeholder',
       consecutiveFailures: 3,
       firstFailureAt: '2026-08-14T12:00:00.000Z',
@@ -153,40 +149,27 @@ test('TRIPWIRE member-blackout-alert — consecutive failures fire, disable supp
   await data.service.pullUsageQueue();
   assert.deepEqual((await apiState(data.app)).memberBlackout.alerts, [], 'one routed success resets the streak');
 
-  // Codex request rows remain source-keyed in the warehouse. The daemon's
-  // already-remembered account_id identifier supplies the observational join;
-  // no auth file is opened by this detector.
-  const codexHome = path.join(path.dirname(data.account.profileRef), 'codex-placeholder-profile');
-  fs.mkdirSync(codexHome, { mode: 0o700 });
-  const codex = data.store.saveAccount({
-    provider: 'codex',
-    label: 'Codex Blackout Placeholder',
-    profileRef: codexHome,
-  });
-  const codexSource = 'acct-blackout-placeholder';
-  data.service.codexAccountIdentifiers.set(codex.id, codexSource);
-  data.responses.push(stream.failureBatches.flat().map((record, index) => ({
-    ...record,
-    provider: 'codex',
-    source: codexSource,
-    model: 'gpt-placeholder-model',
-    request_id: `codex-blackout-request-placeholder-${index + 1}`,
-  })));
-  await data.service.pullUsageQueue();
-  state = await apiState(data.app);
-  assert.deepEqual(
-    state.memberBlackout.alerts.map((alert) => [alert.accountId, alert.provider, alert.consecutiveFailures]),
-    [[codex.id, 'codex', 3]],
-  );
-  data.store.saveAccount({ ...codex, enabled: false });
-  assert.deepEqual((await apiState(data.app)).memberBlackout.alerts, [], 'a disabled Codex member is also benched');
-
   assert.deepEqual(data.requests, [
     `http://127.0.0.1:${TEST_PORT}/v0/management/usage-queue?count=500`,
     `http://127.0.0.1:${TEST_PORT}/v0/management/usage-queue?count=500`,
     `http://127.0.0.1:${TEST_PORT}/v0/management/usage-queue?count=500`,
-    `http://127.0.0.1:${TEST_PORT}/v0/management/usage-queue?count=500`,
   ]);
+});
+
+// Claude left the pool, but its old proxy requests stay in the archive and its
+// old file may stay in the pool folder. Neither may tell anyone to sign in.
+test('TRIPWIRE member-blackout-alert — a Claude subscription never raises it', async (t) => {
+  const data = fixture(t);
+  const claudeHome = path.join(path.dirname(data.account.profileRef), 'claude-placeholder-profile');
+  fs.mkdirSync(claudeHome, { mode: 0o700 });
+  data.store.saveAccount({
+    provider: 'claude', label: 'Old Member', identity: 'blackout-member@example.invalid', profileRef: claudeHome,
+  });
+  data.responses.push(stream.failureBatches.flat().map((record) => ({
+    ...record, provider: 'claude', source: 'blackout-member@example.invalid', endpoint: '/v1/messages',
+  })));
+  await data.service.pullUsageQueue();
+  assert.deepEqual((await apiState(data.app)).memberBlackout, { threshold: 3, alerts: [] });
 });
 
 // Issue #572 — a day-old HTTP 529 blip wore the red 'sign in again' banner.

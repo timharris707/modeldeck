@@ -38,11 +38,11 @@ struct Issue836HubUsageTests {
         #expect(row.remotePoolNotice(now: now)?.text == "Read 1 min ago")
     }
 
-    @Test func ownRowsKeepThePoolLineAndAFailingPageStillWarns() throws {
+    @Test func ownRowsSayNotSignedInHereAndAFailingPageStillWarns() throws {
         let own = UsageSnapshot(accountId: "deck", scope: "weekly", remainingPercent: 50,
                                 observedAt: iso.string(from: now.addingTimeInterval(-60)), source: "claude-oauth-api")
         let plain = try #require(DeckBuilder.rows(state: state(usage: [own]), now: now).first)
-        #expect(plain.remotePoolNotice(now: now)?.text == "Uses the pool on 100.72.124.113")
+        #expect(plain.remotePoolNotice(now: now)?.text == "Not signed in on this Mac")
         let failing = try #require(DeckBuilder.rows(state: state(usage: [pageRow(minutesAgo: 9, source: "Linux · T3")], failed: true), now: now).first)
         #expect(failing.remotePoolNotice(now: now)?.text == "Pool hub on 100.72.124.113 is not answering")
     }

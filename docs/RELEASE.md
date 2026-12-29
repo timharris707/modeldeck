@@ -140,7 +140,9 @@ questions, not one:
 2. **Compatibility**: does any skipped release carry a change staying behind
    would break — a bumped client fingerprint or minimum client version,
    support for a new provider model, or a CLI protocol change? Holding is
-   only safe when both answers are no.
+   only safe when both answers are no. Only Codex counts here since
+   decision 0047: Claude does not go through the proxy, so a new Claude model
+   or client is no reason to bump.
 
 A compatibility-relevant finding converts the hold into a bump that rides
 the next app release, pulled forward on the calendar when the incompatibility

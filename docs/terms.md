@@ -13,10 +13,15 @@ per the domain-memory binding in docs/agents/team-workflow.md._
   on-ramp tier. Both providers carry per-turn token splits. Limits: no
   per-account wire truth, and workload attribution stays modeled until the
   per-profile keys change lands.
-- **wire grade** — insight measured at the request path by the bundled proxy
-  (`request_usage`); requires routing through it; the upgrade tier.
-- **pool depth** — features that only exist with multiple accounts behind the
-  proxy (routing, rebalancing, right-sizing, quarantine); the operator tier.
+- **wire grade** — insight measured at the request path by a proxy
+  (`request_usage`). Codex only since decision 0047: Claude connects directly,
+  so new Claude work has no wire-grade record and is not in the cost figures.
+  Claude records from before the move stay.
+- **pool depth** — features that only exist with several accounts behind the
+  proxy (routing, rebalancing, right-sizing, quarantine). Never for Claude
+  (decision 0047).
+- **direct** — Claude Code talks to Anthropic with the subscription's own
+  sign-in, with no proxy between them. The only way ModelDeck sets Claude up.
 - **burn pathology** — a deterministic, receipt-detectable pattern of avoidable
   quota burn with a one-line fix: cold-cache churn, context bloat, retry storms,
   swarm bursts, the >272K long-context multiplier.

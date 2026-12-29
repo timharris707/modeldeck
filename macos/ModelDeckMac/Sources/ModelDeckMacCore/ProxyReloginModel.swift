@@ -3,7 +3,7 @@ import Foundation
 // Issue #396 — the UI half of the in-app credential repair.
 //
 // The field incident: a pool credential expired and the only recovery was
-// Tim hand-running `cliproxyapi -claude-login` in a terminal. This model is
+// Tim hand-running the proxy's own login in a terminal. This model is
 // the reason that never has to happen again. It does NOT perform a login:
 // it asks the daemon to have CLIProxyAPI start the PROXY'S OWN OAuth (#398 —
 // the proxy remains the sole writer of auth files), opens the authorize page

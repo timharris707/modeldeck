@@ -243,11 +243,11 @@ test('Claude secure-storage activation handles darwin success, failure, non-darw
     try {
       const account = data.store.saveAccount({ provider: 'claude', label: 'Work', profileRef: data.firstHome });
       await data.service.activateAccount(account.id);
-      // Issue #66: both variables are pinned via launchd, always together
-      // and always to the same resolved real path.
+      // Issue #66: the folder is pinned via launchd, to its real path. The
+      // second name 1.1.30 set is cleared first (docs/CLAUDE_IDENTITY.md).
       const realHome = fs.realpathSync(data.firstHome);
-      assert.deepEqual(calls.at(-2), ['/bin/launchctl', ['setenv', 'CLAUDE_CONFIG_DIR', realHome]]);
-      assert.deepEqual(calls.at(-1), ['/bin/launchctl', ['setenv', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', realHome]]);
+      assert.deepEqual(calls.slice(-3), [['unsetenv', 'CLAUDE_SECURESTORAGE_CONFIG_DIR'], ['setenv', 'CLAUDE_CONFIG_DIR', realHome], ['setenv', 'MODELDECK_LAUNCHD_CLAUDE_PIN', realHome]]
+        .map((args) => ['/bin/launchctl', args]));
       assert.equal(data.service.claudeSecureStorage.status, 'active');
     } finally { data.close(); }
   });
@@ -341,7 +341,7 @@ test('Claude activation pins proxy credentials by Keychain pointer and removes t
   let content = fs.readFileSync(envFile, 'utf8');
   const firstReal = fs.realpathSync(data.firstHome);
   assert.ok(content.includes(`export CLAUDE_CONFIG_DIR='${firstReal}'`));
-  assert.ok(content.includes(`export CLAUDE_SECURESTORAGE_CONFIG_DIR='${firstReal}'`));
+  assert.ok(content.includes('unset CLAUDE_SECURESTORAGE_CONFIG_DIR') && !content.includes('export CLAUDE_SECURESTORAGE_CONFIG_DIR'));
   // #278 review, major 1: guarded pointer — only a non-empty lookup exports.
   assert.ok(content.includes(`__modeldeck_key="$(${clientKeyShellFetch(LEGACY_CLIENT_KEY_SERVICE)} 2>/dev/null || true)"`));
   assert.ok(content.includes('export ANTHROPIC_API_KEY="$__modeldeck_key"'));
@@ -361,7 +361,6 @@ test('Claude activation pins proxy credentials by Keychain pointer and removes t
   content = fs.readFileSync(envFile, 'utf8');
   const secondReal = fs.realpathSync(data.secondHome);
   assert.ok(content.includes(`export CLAUDE_CONFIG_DIR='${secondReal}'`));
-  assert.ok(content.includes(`export CLAUDE_SECURESTORAGE_CONFIG_DIR='${secondReal}'`));
   assert.ok(!content.includes(firstReal));
   // No EXPORT for an unproxied profile — but the guarded clear must be
   // present, or a nested shell keeps the key it inherited from the proxied
@@ -379,12 +378,12 @@ test('Claude activation pins proxy credentials by Keychain pointer and removes t
   // Per-profile items are macOS-only; elsewhere the Mac app never writes one (#808).
   if (process.platform === 'darwin') {
     const service = `cli-proxy-api-client.${first.id}`;
-    data.service.saveClaudeClientKeyRecord(first.id, {
+    data.store.saveAccount({ ...data.store.getAccount(first.id), metadata: { clientKeyHelper: {
       mode: 'per-profile',
       service,
       helper: `security find-generic-password -s ${service} -w`,
       writtenAt: new Date().toISOString(),
-    });
+    } } });
     await data.service.activateAccount(first.id);
     content = fs.readFileSync(envFile, 'utf8');
     assert.ok(content.includes(`find-generic-password -s ${service} -w`));

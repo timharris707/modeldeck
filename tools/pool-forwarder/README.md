@@ -1,5 +1,9 @@
 # Pool forwarder
 
+For Codex. Claude connects directly to Anthropic (decision 0047), and no new
+Claude setup uses this. A Claude profile that still waits for a sign-in keeps
+working through it until it moves.
+
 Keeps a client's proxy address at `127.0.0.1:8317` while sending inference to
 one pool host. The host must expose `/v1` and `/healthz` over Tailscale HTTPS.
 `/healthz` must return `{"status":"ok"}`. Management routes are never forwarded.
@@ -50,10 +54,10 @@ and the session cookie go from Keychain through standard input, never arguments
 or environment variables. Service commands and file utilities have environment
 path overrides for isolated tests.
 
-After the local proxy is healthy, host mode reads routed Claude profiles from
-the daemon and admits their per-profile Keychain keys to the local proxy. It
-compares SHA-256 hashes to skip existing keys and appends missing keys through
-the local management API. The local management key comes from
+After the local proxy is healthy, host mode asks the daemon which Claude
+profiles still point at the proxy and admits their per-profile Keychain keys to
+the local proxy. It compares SHA-256 hashes to skip existing keys and appends
+missing keys through the local management API. The local management key comes from
 `~/.config/cliproxyapi/.mgmt-key` (`MANAGEMENT_KEY_FILE` overrides the path).
 Keys travel only through captured output, memory and curl stdin, on this Mac.
 If the daemon is down, host mode still restores the local jobs and prints the

@@ -8,11 +8,13 @@ A native macOS menu bar app + local daemon that tracks usage limits across
 all of your Claude Code and Codex CLI accounts — live "% left" meters,
 reset countdowns, and optional account switching.
 
-**Local-first. No cloud backend. No telemetry. Your provider credentials
-are never copied, stored, or transmitted by ModelDeck.** The only secrets
-ModelDeck creates are its own local Keychain items — the token that guards
-the daemon's API and, if you use the managed proxy, a client key per
-profile — and they contain nothing of yours. The only optional outbound calls of
+**Local-first. No cloud backend. No telemetry.** You sign in with each
+provider's own program, on that provider's own page. To show your Claude usage,
+ModelDeck opens the sign-in Claude Code saved on your Mac and asks Anthropic for
+the percentages. It sends that sign-in to nobody else and keeps no copy of it.
+[Privacy](#privacy-local-first-by-design) says exactly what is read and when.
+The only secret the app creates is the token that guards its own local API, kept
+in your Keychain. The only optional outbound calls of
 ModelDeck's own are the daily update check (reads this repository's public
 releases feed) and the update download you approve (fetches the release
 asset) — update checks are off unless you enable them.
@@ -88,7 +90,8 @@ ModelDeck puts all of it in your menu bar:
   right-click menu and its percentage stays in the menu bar continuously.
 - **Guided add-account flow** — three steps: name it, sign in through the
   provider's own browser login, confirm the identity ModelDeck read back.
-  ModelDeck never sees your password or token.
+  The sign-in happens between you and the provider; ModelDeck never sees your
+  password.
 - **CLI health** — installed vs. latest versions of Claude Code and Codex
   CLI, with auth-state chips per account ("Healthy" / "Sign in again").
 - **Launch at login and one-click updates** — start with your Mac, and
@@ -110,10 +113,14 @@ This is the point of the tool, so it's worth being explicit:
 |---|---|
 | Cloud services | **None.** No backend, no sync, no accounts. |
 | Telemetry | **None.** Nothing is phoned home, ever. |
-| Provider credentials | Sign-in happens in the provider's own browser flow; credentials stay in the profile/Keychain. The one-time Codex profile directory migration moves existing homes into ModelDeck's data directory; when the two are on different volumes it copies and retains an owner-only recovery backup there, and on the same volume it renames in place with no backup. |
-| ModelDeck's own secrets | A few Keychain items of its own, all locally generated: one random token that authorizes the app to the daemon's localhost API, plus — only if you use the managed proxy — one client key per profile (service `cli-proxy-api-client.<profile>`) that ModelDeck mints for its own local proxy. None contain provider data. |
-| Network | Daemon binds to `127.0.0.1` only. Outbound calls go solely to the providers you already use, with credentials they already hold. |
-| Removal | Removing an account deletes only ModelDeck's reference. Deleting ModelDeck's data directory also deletes its managed Codex profiles and migration backups; Keychain entries remain. Custom profile-directory overrides must be removed separately. |
+| Provider sign-ins | You sign in through the provider's own browser flow. A profile's sign-in stays in its folder or the Keychain, where the provider's program put it. |
+| When ModelDeck uses a sign-in | **Claude usage:** at each refresh the daemon opens the saved Claude sign-in (a file or a Keychain item), sends it to Anthropic to ask for the percentages, and keeps no copy. It asks an address Anthropic does not document, and it identifies itself as Claude Code. **Codex usage:** the official `codex app-server` answers with its own sign-in; ModelDeck reads only the plan name and the account id from Codex's sign-in file. **Grok usage:** read the same way as Claude's and sent only to Grok. **Automatic renewal:** when an idle Claude sign-in has expired, ModelDeck runs Anthropic's own `claude` with a one-word prompt, at most 6 times a day per subscription. That uses a little of your allowance. It is on by default; turn it off in Settings. |
+| When a sign-in is copied | Only on your Mac, when you bring an existing Claude folder into ModelDeck: the copy can include a saved sign-in file. The one-time Codex profile directory migration moves existing homes into ModelDeck's data directory; when the two are on different volumes it copies and retains an owner-only recovery backup there, and on the same volume it renames in place with no backup. |
+| Claude and proxies | Claude connects straight to Anthropic. ModelDeck does not put a Claude subscription behind a proxy ([why](docs/decisions/0047-claude-connects-directly.md)). |
+| If you use the proxy pool | The proxy keeps its own sign-in files in `~/.config/cliproxyapi/auth`. ModelDeck reads only the type, email, account id and routing fields from them, and none of that leaves your own devices. Old Claude ones stay until you delete them. |
+| ModelDeck's own secrets | One random token in your Keychain that authorizes the app to the daemon's localhost API. It holds no provider data. Older versions could also create proxy keys, named `cli-proxy-api-client.<profile>`; [Uninstall](#uninstall) shows how to remove them. |
+| Network | Daemon binds to `127.0.0.1` only. A sign-in is sent only to the provider it belongs to. Other calls: the npm registry, for the latest Claude Code and Codex versions, and this repository's releases if update checks are on. |
+| Removal | Removing an account deletes only ModelDeck's reference. If ModelDeck kept a copy of that profile's old settings, it stays in `claude-settings-before-direct` in ModelDeck's data folder until you delete it. Deleting ModelDeck's data directory also deletes its managed Codex profiles and migration backups; Keychain entries remain. Custom profile-directory overrides must be removed separately. |
 
 ## Install
 
@@ -190,8 +197,13 @@ security delete-generic-password -s modeldeck -a mutation-token
 ```
 
 The `cli-proxy-api-client.*` items exist only if you used the managed
-proxy feature, one per profile; delete each with
+proxy feature of an older version, one per profile; delete each with
 `security delete-generic-password -s "cli-proxy-api-client.<profile>" -a ""`.
+
+**The proxy's folder (both install methods)**
+
+If you used the proxy pool, its settings and sign-in files are in
+`~/.config/cliproxyapi`. Delete that folder yourself once nothing uses the proxy.
 
 ## How it works
 
@@ -215,9 +227,10 @@ flowchart LR
   `usageAnalyticsEnabled` setting and opened from the app.
 - **Usage reads** go through each provider's own channel: Codex via the
   official `codex app-server` stdio protocol, Claude via Anthropic's native
-  usage endpoint using only the credential already stored in that profile —
-  ModelDeck never initiates logins, never refreshes tokens, and never
-  persists credentials.
+  usage endpoint with the sign-in already stored in that profile. ModelDeck
+  opens that sign-in, sends it to Anthropic only, and keeps no copy. It never
+  signs in for you and never renews a token itself: automatic renewal runs
+  Anthropic's own `claude`, which does the renewing.
 
 ## Development
 

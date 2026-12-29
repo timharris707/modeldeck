@@ -876,19 +876,17 @@ test('Claude probe env pins the secure-storage scope even over an ambient value'
   assert.equal(env.CLAUDE_SECURESTORAGE_CONFIG_DIR, '/profiles/selected');
 });
 
-test('pinned env file exports both variables with one identical quoted path', () => {
+test('pinned env file exports the quoted folder and clears the separate sign-in folder', () => {
   const content = claudePinnedEnvFileContent("/profiles/o'brien");
   const lines = content.split('\n').map((line) => line.trim());
   const expected = `'/profiles/o'\\''brien'`;
   assert.ok(lines.includes(`export CLAUDE_CONFIG_DIR=${expected}`));
-  assert.ok(lines.includes(`export CLAUDE_SECURESTORAGE_CONFIG_DIR=${expected}`));
-  // Both vars must carry the exact same string (issue #66 spike caveat).
-  const values = lines.filter((line) => line.startsWith('export CLAUDE')).map((line) => line.split('=').slice(1).join('='));
-  assert.equal(values.length, 2);
-  assert.equal(values[0], values[1]);
+  assert.ok(lines.includes('unset CLAUDE_SECURESTORAGE_CONFIG_DIR'));
+  assert.equal(lines.filter((line) => line.startsWith('export CLAUDE')).length, 1);
   // #278 review, blocker 3: the whole block is guarded so a nested shell
   // that already carries a pin is never repinned to a later activation.
-  assert.ok(content.includes('if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then'), 'repin guard present');
+  // Which windows are, is run in test/claude-shell-pin.test.mjs.
+  assert.ok(content.includes('if [ -z "${CLAUDE_CONFIG_DIR:-}" ] || {'), 'repin guard present');
   // CodeRabbit (PR #278): an unproxied profile must EXPORT no key, but it
   // must still CLEAR one ModelDeck previously exported. The clear is
   // guarded on our own marker so a key the user set for their own tooling
@@ -904,7 +902,7 @@ test('proxy-routed pinned env file adds the guarded Keychain pointer without cha
   const content = claudePinnedEnvFileContent("/profiles/o'brien", true);
   const expected = `'/profiles/o'\\''brien'`;
   assert.ok(content.includes(`export CLAUDE_CONFIG_DIR=${expected}`));
-  assert.ok(content.includes(`export CLAUDE_SECURESTORAGE_CONFIG_DIR=${expected}`));
+  assert.ok(content.includes('unset CLAUDE_SECURESTORAGE_CONFIG_DIR'));
   // #278 review, major 1: absolute-path lookup (with a test-only seam),
   // captured into a scratch variable; only a NON-EMPTY value is exported —
   // an empty ANTHROPIC_API_KEY would override stored OAuth.

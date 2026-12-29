@@ -14,7 +14,7 @@ struct MemberBlackoutTests {
             "threshold": 3,
             "alerts": [{
               "accountId": "placeholder-account",
-              "provider": "claude",
+              "provider": "codex",
               "label": "Blackout Placeholder",
               "consecutiveFailures": 3,
               "firstFailureAt": "2026-08-14T12:00:00.000Z",

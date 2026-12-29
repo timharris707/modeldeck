@@ -114,18 +114,17 @@ Bound 2026-08-14 (full-binding re-run).
 ## Orchestration (pointers — ModelDeck's own machinery is authoritative)
 
 - **Runner inventory & policy**: `docs/lane-routing-policy.md` — the routing
-  rule (backend → codex CLI, frontend/UI/judgment → Claude/Fable lane), the
+  rule (Codex is off for agent work since 2026-12-22; backend runs on the
+  session's own model, frontend/UI/judgment on a Claude lane), the
   reasoning-effort table (Tim, 2026-08-07), and the review-machinery tier
-  table (Tim, 2026-08-08), including the no-silent-fallback and
-  no-runner-inheritance rules.
-- **Launcher**: `scripts/lane-codex.sh` (mandatory codex wrapper; a
-  PreToolUse hook denies bare `codex exec`). Watch with
-  `scripts/lane-watch.mjs`.
-- **Announce model/effort**: on — `.claude/lane-logs/manifest.jsonl` is the
-  authority on what a lane ACTUALLY ran (model + effort, launch/exit
-  records, issue stamping); read actuals from it rather than trusting any
-  doc. This recorded-actuals discipline is how the repo satisfies the pack's
-  announce rule.
+  table (Tim, 2026-08-08), including the no-silent-fallback rule.
+- **Launcher**: none for Codex. `scripts/lane-codex.sh` stays in the repo but
+  is not to be run (see the routing policy).
+- **Announce model/effort**: on — take what a lane ACTUALLY ran (model + effort)
+  from its own session record: the T3 thread's details, or the Claude
+  session's transcript. If a record does not show one of them, say so.
+  `.claude/lane-logs/manifest.jsonl` covers only past Codex runs made
+  through the wrapper.
 - **Merge flow**: orchestrator-only merges after independent verification and
   CodeRabbit triage, per the orchestrate fork
   (`.claude/skills/orchestrate/SKILL.md`) and the routing policy's launch

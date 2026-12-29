@@ -251,7 +251,9 @@ extension DeckFreshness {
                 + "subscriptions pause their usage data until they're next used "
                 + "or signed in."
         let lead = breakdown.allExplained ? explainedLead : agedLead
-        let header = breakdown.allExplained ? "Paused:" : "Waiting on:"
+        let hasWrongLogin = breakdown.stale.contains { $0.reason == .wrongLogin }
+        let header = !breakdown.allExplained ? "Waiting on:"
+            : hasWrongLogin ? "Paused, or needs a sign-in:" : "Paused:"
         let lines = breakdown.stale.map { entry in
             let age = entry.observedAt.map { "data from \(ageText(observedAt: $0, now: now))" }
                 ?? "data age unknown"
@@ -271,6 +273,8 @@ extension DeckFreshness {
             return "idle, renews on next use"
         case .signedOut:
             return "sign in needed"
+        case .wrongLogin:
+            return "signed in as someone else"
         case .keychainAccess:
             return "needs Keychain access"
         case .unexplained(let errorMessage):

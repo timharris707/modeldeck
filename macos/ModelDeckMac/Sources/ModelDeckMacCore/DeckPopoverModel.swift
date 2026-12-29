@@ -512,34 +512,10 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
 
     public var id: String { account.id }
 
-    /// Issue #272: the ⑂ badge's per-view value. The proxy holds ONE weight
-    /// per account, but since the two-tier split policy that number can be
-    /// general-pace duty for an account benched from Fable via
-    /// `excluded-models` — true for Sonnet/Opus routing, false for Fable.
-    /// The Fable view therefore shows the EFFECTIVE weight, 0, with the
-    /// live weight preserved for the tooltip's fuller truth; the Weekly
-    /// view (and Codex, which has no Fable concept) shows the weight as-is.
-    ///
-    /// Issue #287 (supersedes #272's toggle keying): "Fable view" is
-    /// decided by the window the row actually DISPLAYS, not the #254
-    /// toggle position. The toggle stood in for the displayed window until
-    /// the fallback path bit: Weekly focus with no measurable general
-    /// weekly keeps the Fable window on screen (`worstWindow`'s
-    /// no-preference-may-hide-data guard), and the toggle-keyed badge then
-    /// rendered the live weight beside a Fable number — overstating
-    /// routing for a benched account, exactly what #272's accuracy
-    /// invariant forbids. The general-weekly window is the only window a
-    /// benched account's live weight truthfully describes; any other
-    /// displayed window (Fable weekly, 5-hour burst, spend fallback, or no
-    /// window at all) tells the Fable-side story: effective weight 0.
+    /// The ⑂ badge: the proxy's routing weight for this account.
     public struct ProxyWeightPresentation: Equatable, Sendable {
         /// The number the badge renders.
         public var weight: Int
-        /// True when this is a Fable-view rendering of a benched account —
-        /// the badge shows 0 and the tooltip explains the split.
-        public var benchedForFable: Bool
-        /// The live routing weight (what `weight` hides while benched).
-        public var liveWeight: Int
         /// Issue #279: true when a real pool exists on this machine and the
         /// daemon says this account is NOT in it (`proxyPool: "absent"`).
         /// The badge then renders the branch glyph with no number and the
@@ -547,48 +523,32 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
         /// join action lives in Settings → Accounts, never on the deck.
         public var absentFromPool: Bool
 
-        public init(
-            weight: Int,
-            benchedForFable: Bool,
-            liveWeight: Int,
-            absentFromPool: Bool = false
-        ) {
+        public init(weight: Int, absentFromPool: Bool = false) {
             self.weight = weight
-            self.benchedForFable = benchedForFable
-            self.liveWeight = liveWeight
             self.absentFromPool = absentFromPool
         }
     }
 
+    /// Decision 0047: set by the deck while ModelDeck's own proxy is not running
+    /// and won't be started (`ManagedProxyModel.Phase.notNeeded`). There is then
+    /// no pool to be outside of, so neither the badge nor VoiceOver says so.
+    public var proxyNotNeeded = false
+
+    public func with(proxyNotNeeded: Bool) -> DeckAccountRow {
+        var row = self
+        row.proxyNotNeeded = proxyNotNeeded
+        return row
+    }
+
     public var proxyWeightPresentation: ProxyWeightPresentation? {
-        if let live = account.proxyWeight {
-            // Issue #287: key on the binding window, so the badge and the
-            // number beside it can never tell different stories — including
-            // when the #254 toggle is ON but the row fell back to the Fable
-            // window. A row with no binding window at all is NOT displaying
-            // general weekly, so a benched account stays benched there too
-            // (understatement is recoverable via the tooltip; overstatement
-            // is the #287 bug).
-            let displaysGeneralWeekly = worstWindow
-                .map { DeckBuilder.windowRank(scope: $0.scope) == 1 } ?? false
-            let benched = provider == .claude
-                && !displaysGeneralWeekly
-                && account.proxyFableExcluded == true
-            return ProxyWeightPresentation(
-                weight: benched ? 0 : live,
-                benchedForFable: benched,
-                liveWeight: live
-            )
-        }
+        if let weight = account.proxyWeight { return ProxyWeightPresentation(weight: weight) }
         // Issue #279: a machine WITH a pool renders the absent state; a
         // machine without one (no proxyPool key at all) renders nothing —
         // the #149/#174 discipline, unchanged. Membership without a weight
         // yet (fresh join, rebalance pending) also renders nothing: the
         // number arrives within one rebalance tick.
-        if account.proxyPool?.lowercased() == "absent" {
-            return ProxyWeightPresentation(
-                weight: 0, benchedForFable: false, liveWeight: 0, absentFromPool: true
-            )
+        if account.proxyPool?.lowercased() == "absent", !proxyNotNeeded {
+            return ProxyWeightPresentation(weight: 0, absentFromPool: true)
         }
         return nil
     }
@@ -645,7 +605,8 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
             let age = DeckFreshness.ageText(observedAt: hubReading.observedAt, now: now)
             return (["Read \(age)", hubReading.source].compactMap { $0 }.joined(separator: " · "), false)
         }
-        return ("Uses the pool\(location)", false)
+        // Decision 0047: no pool holds Claude any more.
+        return (account.provider == "claude" ? "Not signed in on this Mac" : "Uses the pool\(location)", false)
     }
 
     /// Issue #114: non-nil when the daemon reported `signin-required` — the
@@ -838,17 +799,14 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
         }
         // Issue #272 (CodeRabbit, PR #273): this explicit parent label
         // suppresses the badge's own element (the #65/#113 pattern), so the
-        // weight must be folded in here or VoiceOver never hears it — and
-        // the benched wording must stay distinct from plain routing weight.
+        // weight must be folded in here or VoiceOver never hears it.
         if let weight = proxyWeightPresentation {
             // Issue #279: the absent state must be SPOKEN here too — same
             // suppression trap as the weight itself.
             if weight.absentFromPool {
                 label += ", not in the proxy pool"
             } else {
-                label += weight.benchedForFable
-                    ? ", benched for Fable routing, weight \(weight.liveWeight) for other models"
-                    : ", proxy routing weight \(weight.weight)"
+                label += ", proxy routing weight \(weight.weight)"
             }
         }
         return label
@@ -1729,6 +1687,7 @@ public final class DeckPopoverModel: ObservableObject {
     static let glassDefaultsKey = "modeldeck.popover.glass"
     static let hideZeroWeightDefaultsKey = "modeldeck.popover.hideZeroWeight"
     static let dismissedHeaderNoticesDefaultsKey = "modeldeck.popover.dismissedHeaderNotices"
+    static let dismissedClaudeMovesDefaultsKey = "modeldeck.popover.dismissedClaudeMoves"
 
     @Published public var layout: DeckLayout {
         didSet {
@@ -2716,17 +2675,10 @@ public final class DeckPopoverModel: ObservableObject {
     /// Issue #315, repredicated by #317: which rows the filter hides —
     /// exactly the accounts whose row DISPLAYS ⑂ 0, read from the same
     /// `proxyWeightPresentation` derivation the badge renders. The glyph and
-    /// the toggle must never disagree (#317's field failure: six
-    /// Fable-benched rows showed ⑂ 0 — effective weight, live weight > 0 —
-    /// and the old live-weight-only predicate hid none of them, so the
-    /// toggle looked dead). Hides:
-    /// - live `proxyWeight == 0` (the proxy parked the account), and
-    /// - a Fable-benched row while it displays its effective 0 (#272/#287);
-    ///   the same row displaying its general weekly window shows its live
-    ///   weight and stays visible.
-    /// Still visible, matching what they display:
-    /// - nil presentation (no proxy on this machine / unrouted account) —
-    ///   the row shows no ⑂ at all;
+    /// the toggle must never disagree (#317). Still visible, matching what
+    /// they display:
+    /// - nil presentation (every Claude account, no proxy on this machine, an
+    ///   unrouted account) — the row shows no ⑂ at all;
     /// - absent-from-pool rows — glyph-only badge, no number (#279), so
     ///   there is no displayed 0 for the filter to agree with.
     nonisolated public static func isHiddenByZeroWeightFilter(_ row: DeckAccountRow) -> Bool {
@@ -2831,7 +2783,7 @@ public final class DeckPopoverModel: ObservableObject {
                 return "No filters are active."
             }
         case .byZeroWeightings:
-            return "No subscriptions are at zero weight right now."
+            return "No subscriptions are at zero weight right now. Claude has no weights, so it never hides this way."
         }
     }
 
@@ -2953,6 +2905,8 @@ public final class DeckPopoverModel: ObservableObject {
     public enum DeckHeaderNotice: String, CaseIterable, Sendable {
         /// The #249 "Menu bar 36% — Studio · 5-hour limit" source caption.
         case menuBarSource
+        /// Decision 0047: the built-in proxy goes away in the next version.
+        case builtInProxyEnding
     }
 
     /// The dismissed kinds. App-local (UserDefaults, the #73 pattern),
@@ -2973,6 +2927,24 @@ public final class DeckPopoverModel: ObservableObject {
             dismissedHeaderNotices.map(\.rawValue).sorted(),
             forKey: Self.dismissedHeaderNoticesDefaultsKey
         )
+    }
+
+    /// The Claude subscriptions whose move off the proxy was already read.
+    /// Saved like the kinds above, but per subscription, so a later move is
+    /// news again.
+    @Published private var dismissedClaudeMoves: Set<String>
+
+    public func claudeMovedNotice(for state: DeckState?) -> ClaudeMovedNotice? {
+        ClaudeMovedNotice(state: state, dismissedIDs: dismissedClaudeMoves)
+    }
+
+    public func dismiss(_ notice: ClaudeMovedNotice) {
+        dismissClaudeMoves(notice.movedIDs)
+    }
+
+    public func dismissClaudeMoves(_ accountIDs: Set<String>) {
+        dismissedClaudeMoves.formUnion(accountIDs)
+        defaults.set(dismissedClaudeMoves.sorted(), forKey: Self.dismissedClaudeMovesDefaultsKey)
     }
 
     // MARK: GitHub star prompt (Tim, 2026-11-01)
@@ -3257,6 +3229,7 @@ public final class DeckPopoverModel: ObservableObject {
             (defaults.stringArray(forKey: Self.dismissedHeaderNoticesDefaultsKey) ?? [])
                 .compactMap(DeckHeaderNotice.init(rawValue:))
         )
+        self.dismissedClaudeMoves = Set(defaults.stringArray(forKey: Self.dismissedClaudeMovesDefaultsKey) ?? [])
         // App launch counts as a usage day for the star prompt, so a user
         // who keeps the deck closed still accrues days while it runs.
         let starPrompt = GitHubStarPrompt(defaults: defaults)

@@ -26,59 +26,40 @@ struct ProxyCoexistNoticeTests {
     func coexistShowsGlyphWithTheWholeStory() throws {
         let display = ProxyCoexistNotice.display(
             phase: .externalInstanceDetected,
-            choice: .coexist,
-            onboardingCardPresented: false
+            choice: .coexist
         )
         guard case .headerGlyph(let tooltip) = display else {
             Issue.record("coexist must stay visible somewhere: got \(display)")
             return
         }
-        // The retired row's sentence survives verbatim inside the tooltip.
+        // The retired row's sentence survives inside the tooltip.
         #expect(tooltip.contains(ProxyCoexistNotice.headline))
-        // Under a recorded coexist choice the hover says WHY managed-only
-        // features are off — the #422 rule, never a bare "unavailable".
-        #expect(tooltip.contains(ManagedProxyOnboardingCopy.coexistUnavailableReason))
+        #expect(tooltip.contains(ManagedProxyOnboardingCopy.coexistReason))
         // And it names where the full story lives now.
         #expect(tooltip.contains(ProxyCoexistNotice.settingsPointer))
     }
 
-    @Test("an unchosen external instance is the #400 refusal, in the same one glyph")
-    func externalWithoutAChoiceUsesTheRefusalMessage() throws {
-        let display = ProxyCoexistNotice.display(
-            phase: .externalInstanceDetected,
-            choice: nil,
-            onboardingCardPresented: false
-        )
-        guard case .headerGlyph(let tooltip) = display else {
-            Issue.record("the #400 refusal must not go silent: got \(display)")
-            return
+    /// Under a managed choice the proxy on the port is a leftover copy of
+    /// ModelDeck's own, which Settings explains; with no choice ModelDeck
+    /// says nothing about a proxy (decision 0047).
+    @Test("no other choice shows the glyph")
+    func onlyCoexistShowsIt() {
+        for choice: ManagedProxyOnboardingChoice? in [nil, .adopted, .managedEnabled, .managedDeclined] {
+            #expect(ProxyCoexistNotice.display(phase: .externalInstanceDetected, choice: choice) == .silent)
         }
-        #expect(tooltip.contains(ManagedProxyModel.externalInstanceMessage))
-    }
-
-    @Test("the first-launch card owns the surface while it is up")
-    func onboardingCardSuppressesTheGlyph() {
-        #expect(
-            ProxyCoexistNotice.display(
-                phase: .externalInstanceDetected,
-                choice: nil,
-                onboardingCardPresented: true
-            ) == .silent
-        )
     }
 
     @Test("every other proxy phase is none of this notice's business")
     func otherPhasesAreSilent() {
         let others: [ManagedProxyModel.Phase] = [
             .idle, .unavailable, .starting, .running, .stopped,
-            .restarting(attempt: 2), .failed("placeholder failure"),
+            .restarting(attempt: 2), .failed("placeholder failure"), .notNeeded,
         ]
         for phase in others {
             #expect(
                 ProxyCoexistNotice.display(
                     phase: phase,
-                    choice: .coexist,
-                    onboardingCardPresented: false
+                    choice: .coexist
                 ) == .silent,
                 "\(phase) must not be re-routed through the coexistence glyph"
             )
@@ -141,10 +122,9 @@ struct ProxyCoexistNoticeTests {
 
     @Test("Settings → General → Managed proxy keeps the full sentence")
     func settingsKeepsTheFullStory() {
-        #expect(
-            ManagedProxyOnboardingCopy.settingsSummary(for: .coexist)
-                == ManagedProxyOnboardingCopy.coexistUnavailableReason
-        )
+        #expect(ManagedProxyOnboardingCopy.settingsLines(
+            choice: .coexist, role: .host, phase: .externalInstanceDetected, facts: nil
+        ) == [ManagedProxyOnboardingCopy.coexistReason])
         #expect(ManagedProxyOnboardingCopy.settingsSectionTitle == "Managed proxy")
         #expect(!ProxyCoexistNotice.glyphAccessibilityLabel.isEmpty)
     }

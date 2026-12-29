@@ -320,31 +320,3 @@ private final class LiveDelayLog: @unchecked Sendable {
     private(set) var recorded: [TimeInterval] = []
     func record(_ seconds: TimeInterval) { lock.withLock { recorded.append(seconds) } }
 }
-
-// TRIPWIRE runtool-pipe-drain (CodeRabbit, PR #433 full review): reading
-// stdout only after termination let any response larger than the pipe buffer
-// block the child into the deadline's synthetic 127 — and a full `ps -Ao`
-// listing is routinely larger. Real process, real pipe: 200 KB must arrive
-// intact, well inside the deadline.
-struct RunToolPipeDrainTests {
-    @Test("a tool whose output exceeds the pipe buffer completes instead of hitting the deadline")
-    func drainsLargeOutput() async {
-        let result = await runTool(
-            "/bin/sh", ["-c", "/usr/bin/yes x | /usr/bin/head -c 200000"],
-            deadline: 4
-        )
-        #expect(result.status == 0)
-        #expect(result.output.utf8.count == 200_000)
-    }
-
-    @Test("a hung tool still reports the synthetic 127 the callers treat as don't-know")
-    func deadlineStillFires() async {
-        let began = Date()
-        let result = await runTool("/bin/sleep", ["30"], deadline: 0.3)
-        // The answer must come from the 0.3s deadline, not the child's own
-        // 30s exit — a generous ceiling, but orders of magnitude apart.
-        #expect(Date().timeIntervalSince(began) < 2)
-        #expect(result.status == 127)
-        #expect(result.output.isEmpty)
-    }
-}

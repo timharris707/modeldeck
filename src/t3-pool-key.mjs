@@ -28,9 +28,11 @@ export function parseT3PoolInstances(text) {
   return instances;
 }
 
-// Runs on the client, with the client's HOME. No settings or secret directory is
-// ever created. Every operation rechecks routing and walks without symlinks;
-// read sends the current key only through the caller's private fd 3 pipe.
+// Lists the T3 Claude instances that still point at the local proxy, and reads
+// one's key for restore-local-keys.mjs until the built-in proxy goes (decision
+// 0047). It changes nothing: ModelDeck no longer installs T3 keys. Every operation
+// rechecks routing and walks without symlinks; read sends the current key only
+// through the caller's private fd 3 pipe.
 export const T3_POOL_KEY_SCRIPT = String.raw`
 import base64, errno, json, os, re, stat, sys, unicodedata
 
@@ -132,9 +134,6 @@ def display_name(instance, instance_id):
         name = name[:-1]
     return name.strip()
 
-def identity(info):
-    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_mode, info.st_uid, info.st_gid)
-
 def unique_secret(directory, instance_id, original, instances):
     # Base64url is case-sensitive; a Mac's filesystem may not be. Include every
     # provider id, even direct or disabled entries, to protect their secrets too.
@@ -160,7 +159,7 @@ def plain_token(source):
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ''
-    if mode not in ('list', 'check', 'install', 'read') or len(sys.argv) != (2 if mode == 'list' else 3):
+    if mode not in ('list', 'read') or len(sys.argv) != (2 if mode == 'list' else 3):
         stop(21)
     instance_id = sys.argv[2] if mode != 'list' else None
     if instance_id is not None and not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', instance_id):
@@ -205,36 +204,15 @@ def main():
             directory, fd, original = open_secret(userdata, instance_id)
         except FileNotFoundError:
             stop(24)
-        temporary = None
         try:
             with os.fdopen(fd, 'rb') as source:
                 unique_secret(directory, instance_id, original, instances)
-                current_key = plain_token(source)
-                if mode == 'check':
-                    return
-                key = current_key if mode == 'read' else sys.stdin.buffer.read(129)
+                key = plain_token(source)
             if not re.fullmatch(rb'[A-Za-z0-9_-]{32,128}', key):
                 stop(21)
-            if mode == 'read':
-                with os.fdopen(3, 'wb') as output:
-                    output.write(key)
-                return
-            temporary = '.t3-pool-key-' + os.urandom(12).hex()
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-            with os.fdopen(fd, 'wb') as output:
+            with os.fdopen(3, 'wb') as output:
                 output.write(key)
-                output.flush()
-                os.fchmod(output.fileno(), 0o600)
-                os.fsync(output.fileno())
-            current = os.stat(secret_name(instance_id), dir_fd=directory, follow_symlinks=False)
-            if identity(current) != identity(original):
-                stop(23)
-            os.replace(temporary, secret_name(instance_id), src_dir_fd=directory, dst_dir_fd=directory)
-            temporary = None
-            os.fsync(directory)
         finally:
-            if temporary:
-                os.unlink(temporary, dir_fd=directory)
             os.close(directory)
     finally:
         if userdata is not None:

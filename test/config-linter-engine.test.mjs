@@ -99,22 +99,48 @@ test('managed-but-disabled profiles still bind activation and Codex pinning rule
   assert.equal(findings.filter((finding) => finding.ruleId === 'MD-L06').length, 1);
 });
 
-test('MD-L03 refuses to guess when the expected proxy origin is missing or invalid', () => {
-  const cases = [
-    { expected: undefined, observed: 'not-a-url' },
-    { expected: 'not-a-url', observed: 'https://proxy-placeholder.example.invalid' },
+// Decision 0047: ModelDeck moves the profiles it routed itself, so the advice
+// there is to sign in. Any other address is the person's own. The advice must
+// hold on every installed CLI version, also one newer than the rule was
+// checked against.
+test('MD-L01 and MD-L03 give the advice that fits who set the address', () => {
+  const routes = [
+    { value: { apiKeyHelper: true, routedByModelDeck: true, env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' } },
+      fires: ['MD-L01', 'MD-L03'], says: /old proxy|ModelDeck gave it/, fix: /^Sign in to this subscription/ },
+    { value: { apiKeyHelper: true, env: { ANTHROPIC_BASE_URL: 'https://gateway.example.invalid' } },
+      fires: ['MD-L01', 'MD-L03'], says: /another address \(https:\/\/gateway\.example\.invalid\)/, fix: /remove ANTHROPIC_BASE_URL and apiKeyHelper/ },
+    { value: { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' } },
+      fires: ['MD-L03'], says: /another address/, fix: /remove ANTHROPIC_BASE_URL and apiKeyHelper/ },
+    { value: { apiKeyHelper: true, env: {} },
+      fires: ['MD-L01'], says: /apiKeyHelper is present/, fix: /^Remove apiKeyHelper/ },
+    { value: { apiKeyHelper: true, env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } },
+      fires: ['MD-L01'], says: /apiKeyHelper is present/, fix: /^Remove apiKeyHelper/ },
   ];
-  for (const input of cases) {
-    const snapshot = readFixture('clean');
-    snapshot.claudeProfiles[0].settings.value.env.ANTHROPIC_BASE_URL = input.observed;
-    if (input.expected === undefined) delete snapshot.proxy.expectedOrigin;
-    else snapshot.proxy.expectedOrigin = input.expected;
-
-    const findings = evaluateConfigLint(snapshot).filter((finding) => finding.ruleId === 'MD-L03');
-    assert.equal(findings.length, 1);
-    assert.match(findings[0].message, /could not evaluate/i);
-    assert.ok(findings[0].evidence.some((item) => /expected proxy origin.*missing or invalid/i.test(item.reason || '')));
+  for (const { value, fires, says, fix } of routes) {
+    for (const version of ['2.1.223', '99.0.0']) {
+      const snapshot = readFixture('clean');
+      snapshot.installedCliVersions.claude.version = version;
+      snapshot.claudeProfiles[0].settings.value = value;
+      const findings = evaluateConfigLint(snapshot);
+      assert.deepEqual(findings.map((finding) => finding.ruleId), fires, JSON.stringify(value));
+      for (const finding of findings) {
+        assert.match(finding.suggestedFix, fix);
+        if (version === '2.1.223') assert.match(finding.message, says);
+      }
+    }
   }
+});
+
+test('MD-L05 takes a shell file that names only the folder, and still catches a second name that differs', () => {
+  const snapshot = readFixture('clean');
+  const found = () => evaluateConfigLint(snapshot).filter((finding) => finding.ruleId === 'MD-L05').length;
+  assert.equal(found(), 0, 'the pair 1.1.30 wrote');
+  snapshot.shell.claudeEnv.secureStorageConfigDir = null;
+  assert.equal(found(), 0, 'the folder alone');
+  snapshot.shell.claudeEnv.secureStorageConfigDir = '/fixture/claude-profiles/b';
+  assert.equal(found(), 1, 'split');
+  snapshot.shell.claudeEnv = { ...snapshot.shell.claudeEnv, configDir: '/fixture/claude-profiles/b', secureStorageConfigDir: null };
+  assert.equal(found(), 1, 'the folder of another profile');
 });
 
 test('a missing Claude activation link produces MD-L04 without a duplicate MD-L05 row', () => {

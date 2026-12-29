@@ -94,9 +94,6 @@ function fixture(t, options = {}) {
         const body = JSON.parse(request.body);
         if (body.add) {
           events.push('register');
-          if (options.releasedDaemon && body.add.some((entry) => !/^[a-z0-9-]+$/.test(entry.profileSlug))) {
-            return { ...response({ error: KEY }, false), status: 400 };
-          }
           if (options.fail === 'register') { options.fail = null; throw new Error(KEY); }
         } else if (body.revokeWhere) {
           events.push('revoke-selection');
@@ -111,17 +108,12 @@ function fixture(t, options = {}) {
       sshCalls.push({ argv, stdin, captureStdout });
       const command = argv.at(-1);
       if (command.includes('/api/state')) return JSON.stringify({ proxy: { role: options.role ?? 'remote' }, codexProfilesDir: options.codexProfilesDir, accounts: options.accounts ?? [
-        { id: 'profile-one', label: 'Work', provider: 'claude', cliproxyRouted: true },
+        { id: 'profile-one', label: 'Work', provider: 'codex', profileRef: '/fixture/.codex-profiles/profile-one' },
+        { id: 'claude-one', label: 'Claude', provider: 'claude', cliproxyRouted: true },
         { id: 'grok-one', label: 'Other', provider: 'grok' },
       ] });
-      if (command.includes('/usr/bin/id')) return 'tester\n';
       if (command === '/usr/bin/printenv HOME') return `${options.clientHome ?? '/fixture'}\n`;
-      if (command.endsWith(' list')) return JSON.stringify(options.t3Instances ?? []);
-      if (command.includes('/client-key-helper')) {
-        events.push('wire');
-        if (options.fail === 'wire') throw new Error(KEY);
-        return options.wireStatus ?? '200';
-      } else if (stdin) {
+      if (stdin) {
         events.push('install');
         if (options.fail === 'install') throw Object.assign(new Error(KEY), { stdout: KEY, stderr: KEY });
       }
@@ -143,8 +135,7 @@ function noPrint(data, error = null) {
     assert.equal(JSON.stringify(call.argv).includes(KEY), false, 'raw key leaked into ssh argv');
     assert.equal(JSON.stringify({ ...call, stdin: undefined }).includes(KEY), false);
     if (call.stdin.includes(KEY)) {
-      assert.ok(call.argv.at(-1).includes('/usr/bin/security -i') || call.argv.at(-1).includes('pool-client-key')
-        || call.argv.at(-1).startsWith('/usr/bin/python3 -I -c '));
+      assert.ok(call.argv.at(-1).startsWith('/usr/bin/python3 -I -c '));
       assert.equal(call.captureStdout, false, 'install output is discarded');
     }
   }
@@ -157,291 +148,6 @@ function noPrint(data, error = null) {
 function assertKeys(data, expected) {
   assert.deepEqual(data.proxyKeys.map(digest), expected.map(digest));
 }
-
-test('#795 T3 NO-PRINT TRIPWIRE: default selection registers and installs its own key only through PATCH and Python stdin', async (t) => {
-  const data = fixture(t, { accounts: [], t3Instances: [{ id: 'claude-pool', displayName: 'Claude pool' }] });
-  await runPoolClientKeys(add, data.effects);
-  assert.deepEqual(data.events.filter((event) => event !== 'proxy-list'), ['mint', 'register', 'proxy-add', 'install']);
-  const installs = data.sshCalls.filter((call) => call.stdin.includes(KEY));
-  assert.equal(installs.length, 1);
-  assert.equal(installs[0].stdin === KEY, true);
-  assert.match(installs[0].argv.at(-1), /^\/usr\/bin\/python3 -I -c /);
-  assert.match(installs[0].argv.at(-1), / install 'claude-pool'$/);
-  assert.equal(installs[0].captureStdout, false);
-  assert.equal(data.sshCalls.some((call) => call.argv.at(-1).includes('/usr/bin/security')), false);
-  assert.equal(data.store.poolClientKeys()[0].profileSlug, 't3-claude-pool');
-  assert.equal(data.store.poolClientKeys()[0].profileLabel, 'T3 Claude pool');
-  assert.ok(data.output.includes(`Added T3 Claude pool ${HASH.slice(0, 8)}`));
-  assert.equal(data.output.filter((line) => line.includes('Restart open Codex sessions and the T3 server')).length, 1);
-  noPrint(data);
-});
-
-const t3Profile = { id: 'claude-pool', displayName: 'Claude pool' };
-
-for (const [skipped, reason] of [
-  [20, 'T3 instance not routed to the local forwarder'], [21, 'invalid T3 settings or key'],
-  [22, 'unsafe T3 secret path or owner'], [23, 'T3 settings or secret read or write failed'],
-]) {
-  test(`#795 review: T3 discovery skip ${skipped} reports its id and reason and explicit selection aborts before minting with NO-PRINT`, async (t) => {
-    for (const explicit of [false, true]) {
-      const data = fixture(t, { accounts: [claudeProfile], t3Instances: [{ id: 'unkeyable', skipped }] });
-      let error;
-      if (explicit) {
-        await assert.rejects(runPoolClientKeys([...add, '--profiles', 'profile-one,t3-unkeyable'], data.effects), (caught) => {
-          error = caught; return caught.message === `T3 unkeyable: ${reason}`;
-        });
-        assert.equal(data.events.includes('mint'), false);
-      } else {
-        await runPoolClientKeys(add, data.effects);
-        assert.deepEqual(data.output.filter((line) => line.startsWith('Skipped')), [`Skipped T3 unkeyable: ${reason}`]);
-        assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
-      }
-      assert.equal(data.sshCalls.some((call) => call.argv.at(-1).endsWith(" check 'unkeyable'")), false);
-      noPrint(data, error);
-    }
-  });
-}
-
-test('#795 review: T3 discovery skips are printed even when another T3 id is selected', async (t) => {
-  const data = fixture(t, { accounts: [], t3Instances: [t3Profile, { id: 'unkeyable', skipped: 20 },
-    { id: 'invalid-id', skipped: 21 }, { id: 'invalid-id', skipped: 21 }] });
-  await runPoolClientKeys([...add, '--profiles', 't3-claude-pool'], data.effects);
-  assert.deepEqual(data.output.filter((line) => line.startsWith('Skipped')), [
-    'Skipped T3 unkeyable: T3 instance not routed to the local forwarder',
-    'Skipped T3 invalid-id: invalid T3 settings or key', 'Skipped T3 invalid-id: invalid T3 settings or key',
-  ]);
-  noPrint(data);
-});
-
-test('#795 review: a released daemon rejecting an uppercase T3 slug gives the host upgrade instruction with NO-PRINT', async (t) => {
-  const data = fixture(t, { accounts: [], releasedDaemon: true, t3Instances: [{ id: 'claudeAgent', displayName: 'Claude' }] });
-  let error;
-  await assert.rejects(runPoolClientKeys(add, data.effects), (caught) => {
-    error = caught;
-    return caught.message === `client-one t3-claudeAgent ${HASH.slice(0, 8)}: register failed; rollback complete; the pool host's ModelDeck may be older than this tool, update it and re-run`;
-  });
-  assert.deepEqual(data.events.filter((event) => event !== 'proxy-list'), ['mint', 'register', 'revoke']);
-  assertKeys(data, ['unrelated-key-placeholder']);
-  assert.deepEqual(data.store.poolClientKeys(), []);
-  noPrint(data, error);
-});
-
-test('#795 real client T3 discovery, check and install use one fixed Python script against a temporary home', async (t) => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 't3-pool-client-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const userdata = path.join(root, '.t3', 'userdata');
-  const secrets = path.join(userdata, 'secrets');
-  fs.mkdirSync(secrets, { recursive: true });
-  const id = 'Claude_Pool';
-  fs.writeFileSync(path.join(userdata, 'settings.json'), JSON.stringify({ providerInstances: { [id]: {
-    driver: 'claudeAgent', enabled: true, displayName: ' Claude pool ', environment: [
-      { name: 'ANTHROPIC_BASE_URL', value: 'http://127.0.0.1:8317/' },
-      { name: 'ANTHROPIC_AUTH_TOKEN', value: '', sensitive: true },
-    ],
-  } } }));
-  const file = path.join(secrets, `provider-env-${Buffer.from(id).toString('base64url')}-QU5USFJPUElDX0FVVEhfVE9LRU4.bin`);
-  fs.writeFileSync(file, 'old-placeholder-plain-token', { mode: 0o600 });
-  const data = fixture(t, { accounts: [] });
-  const ssh = data.effects.ssh;
-  data.effects.ssh = async (argv, options) => {
-    const stubbed = await ssh(argv, options);
-    if (!argv.at(-1).startsWith('/usr/bin/python3 -I -c ')) return stubbed;
-    const env = { PATH: '/usr/bin:/bin', HOME: root };
-    assert.equal(JSON.stringify({ argv, env }).includes(KEY), false);
-    const result = spawnSync('/bin/sh', ['-c', argv.at(-1)], {
-      input: options.stdin, encoding: 'utf8', timeout: 5000, env,
-    });
-    assert.equal((result.stdout + result.stderr).includes(KEY), false);
-    assert.equal(result.status, 0);
-    return result.stdout;
-  };
-  await runPoolClientKeys([...add, '--profiles', `t3-${id}`], data.effects);
-  assert.equal(fs.readFileSync(file, 'utf8') === KEY, true);
-  assert.equal(data.store.poolClientKeys()[0].profileSlug, `t3-${id}`);
-  const commands = data.sshCalls.filter((call) => call.argv.at(-1).startsWith('/usr/bin/python3')).map((call) => call.argv.at(-1));
-  assert.equal(commands.length, 3);
-  assert.equal(commands[0].slice(0, -5), commands[1].slice(0, -` check '${id}'`.length));
-  assert.equal(commands[0].slice(0, -5), commands[2].slice(0, -` install '${id}'`.length));
-  await runPoolClientKeys([...revoke, '--profile', `t3-${id}`], data.effects);
-  assert.ok(data.store.poolClientKeys()[0].revokedAt);
-  noPrint(data);
-});
-
-test('#795 selection includes T3 by default, accepts t3 ids, respects --no-t3, and prints one shared restart notice', async (t) => {
-  for (const args of [[], ['--profiles', 't3-claude-pool'], ['--no-t3'], ['--no-t3', '--no-codex']]) {
-    const data = fixture(t, { accounts: [claudeProfile, codexProfile], t3Instances: [t3Profile] });
-    let count = 0;
-    data.effects.randomBytes = () => Buffer.alloc(32, 0x42 + count++);
-    await runPoolClientKeys([...add, ...args], data.effects);
-    assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug).sort(), args.includes('--profiles')
-      ? ['t3-claude-pool'] : args.includes('--no-codex') ? ['profile-one'] : args.includes('--no-t3')
-        ? ['codex-one', 'profile-one'] : ['codex-one', 'profile-one', 't3-claude-pool']);
-    assert.equal(data.sshCalls.some((call) => call.argv.at(-1).endsWith(' list')), !args.includes('--no-t3'));
-    assert.equal(data.events.filter((event) => event === 'wire').length, args.includes('--profiles') ? 0 : 1);
-    assert.equal(data.output.filter((line) => line.includes('Restart open Codex sessions and the T3 server')).length, args.includes('--no-codex') ? 0 : 1);
-    noPrint(data);
-  }
-});
-
-for (const [exitCode, reason] of [
-  [20, 'T3 instance not routed to the local forwarder'], [21, 'invalid T3 settings or key'],
-  [22, 'unsafe T3 secret path or owner'], [23, 'T3 settings or secret read or write failed'], [127, 'T3 instance command failed'],
-]) {
-  test(`#795 T3 check ${exitCode} skips by id by default but explicit names abort before minting with NO-PRINT`, async (t) => {
-    for (const explicit of [false, true]) {
-      const data = fixture(t, { accounts: [claudeProfile], t3Instances: [t3Profile] });
-      const ssh = data.effects.ssh;
-      data.effects.ssh = (argv, options) => {
-        if (argv.at(-1).endsWith(" check 'claude-pool'")) throw Object.assign(new Error(KEY), { exitCode, stdout: KEY, stderr: KEY });
-        return ssh(argv, options);
-      };
-      let error;
-      if (explicit) {
-        await assert.rejects(runPoolClientKeys([...add, '--profiles', 'profile-one,t3-claude-pool'], data.effects), (caught) => {
-          error = caught; return caught.message === `T3 claude-pool: ${reason}`;
-        });
-        assert.equal(data.events.includes('mint'), false);
-      } else {
-        await runPoolClientKeys(add, data.effects);
-        assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
-        assert.deepEqual(data.output.filter((line) => line.startsWith('Skipped')), [`Skipped T3 claude-pool: ${reason}`]);
-      }
-      noPrint(data, error);
-    }
-  });
-}
-
-test('#795 T3 discovery/check SSH failures stop the whole run, including killed commands', async (t) => {
-  for (const mode of ['list', "check 'claude-pool'"]) for (const exitCode of [255, null, undefined]) {
-    const data = fixture(t, { accounts: [claudeProfile], t3Instances: [t3Profile] });
-    const ssh = data.effects.ssh;
-    data.effects.ssh = (argv, options) => {
-      if (argv.at(-1).endsWith(` ${mode}`)) throw Object.assign(new Error(KEY), { exitCode, stdout: KEY, stderr: KEY });
-      return ssh(argv, options);
-    };
-    let error;
-    await assert.rejects(runPoolClientKeys(add, data.effects), (caught) => {
-      error = caught; return /ssh to the client failed.*T3/.test(caught.message);
-    });
-    assert.equal(data.events.includes('mint'), false);
-    noPrint(data, error);
-  }
-});
-
-test('#795 malformed or failed T3 discovery is sanitized and skipped by default, explicit T3 aborts', async (t) => {
-  for (const reply of [KEY, JSON.stringify([{ id: '../bad', displayName: KEY }]), JSON.stringify([{ ...t3Profile, secret: KEY }]),
-    JSON.stringify([{ ...t3Profile, displayName: `bad\n${KEY}` }]), JSON.stringify([t3Profile, t3Profile]), null]) {
-    for (const explicit of [false, true]) {
-      const data = fixture(t, { accounts: [claudeProfile] });
-      const ssh = data.effects.ssh;
-      data.effects.ssh = (argv, options) => {
-        if (argv.at(-1).endsWith(' list')) {
-          if (reply === null) throw Object.assign(new Error(KEY), { exitCode: 21, stderr: KEY });
-          return reply;
-        }
-        return ssh(argv, options);
-      };
-      let error;
-      if (explicit) {
-        await assert.rejects(runPoolClientKeys([...add, '--profiles', 't3-claude-pool'], data.effects), (caught) => {
-          error = caught; return /T3 discovery: (invalid T3 discovery|invalid T3 settings or key)/.test(caught.message);
-        });
-        assert.equal(data.events.includes('mint'), false);
-      } else {
-        await runPoolClientKeys(add, data.effects);
-        assert.deepEqual(data.output.filter((line) => line.startsWith('Skipped')), [reply === null
-          ? 'Skipped T3 discovery: invalid T3 settings or key' : 'Skipped T3 discovery: invalid T3 discovery']);
-      }
-      noPrint(data, error);
-    }
-  }
-});
-
-test('#795 absent T3 settings are silent; unknown explicit ids, empty selections and T3/account id collisions abort', async (t) => {
-  const data = fixture(t, { accounts: [claudeProfile], t3Instances: [] });
-  await runPoolClientKeys(add, data.effects);
-  assert.equal(data.output.some((line) => line.includes('T3')), false);
-  for (const options of [{ accounts: [], t3Instances: [] }, { accounts: [{ ...claudeProfile, id: 't3-claude-pool' }], t3Instances: [t3Profile] }]) {
-    const invalid = fixture(t, options);
-    await assert.rejects(runPoolClientKeys(add, invalid.effects), /nothing to key|profile id conflicts/);
-    assert.equal(invalid.events.includes('mint'), false);
-  }
-  const missing = fixture(t, { accounts: [claudeProfile], t3Instances: [] });
-  await assert.rejects(runPoolClientKeys([...add, '--profiles', 't3-missing'], missing.effects), /profile not found/);
-  assert.equal(missing.events.includes('mint'), false);
-  const skipped = fixture(t, { accounts: [], t3Instances: [t3Profile] });
-  const ssh = skipped.effects.ssh;
-  skipped.effects.ssh = (argv, options) => {
-    if (argv.at(-1).endsWith(" check 'claude-pool'")) throw Object.assign(new Error(KEY), { exitCode: 20 });
-    return ssh(argv, options);
-  };
-  await assert.rejects(runPoolClientKeys(add, skipped.effects), /nothing to key/);
-  assert.equal(skipped.events.includes('mint'), false);
-});
-
-test('#795 excluded Codex ids still prevent T3 collisions and rotation of an excluded account', async (t) => {
-  const data = fixture(t, { accounts: [{ ...codexProfile, id: 't3-claude-pool' }], t3Instances: [t3Profile] });
-  seedOldKeys(data, 't3-claude-pool');
-  const before = data.proxyKeys.map(digest);
-  await assert.rejects(runPoolClientKeys([...add, '--no-codex'], data.effects), /profile id conflicts/);
-  assert.equal(data.events.includes('mint'), false);
-  assert.deepEqual(data.proxyKeys.map(digest), before);
-  assert.equal(data.store.poolClientKeys().some((row) => row.revokedAt), false);
-  noPrint(data);
-});
-
-test('#795 T3 id grammar does not relax ModelDeck account validation before minting', async (t) => {
-  for (const provider of ['claude', 'codex']) {
-    const data = fixture(t, { accounts: [{ ...claudeProfile, id: 't3-Bad_ID', provider }] });
-    await assert.rejects(runPoolClientKeys(add, data.effects));
-    assert.equal(data.events.includes('mint'), false);
-    assert.equal(data.requests.some((call) => call.method === 'PATCH'), false);
-    assert.deepEqual(data.store.poolClientKeys(), []);
-    noPrint(data);
-  }
-});
-
-test('#795 the 32-profile cap counts routed T3, Claude and Codex together and excludes skipped T3', async (t) => {
-  for (const skipped of [false, true]) {
-    const data = fixture(t, { accounts: [...Array.from({ length: 31 }, (_, i) => ({ ...claudeProfile, id: `claude-${i}` })), codexProfile], t3Instances: [t3Profile] });
-    const ssh = data.effects.ssh;
-    data.effects.ssh = (argv, options) => {
-      if (skipped && argv.at(-1).endsWith(" check 'claude-pool'")) throw Object.assign(new Error(KEY), { exitCode: 20 });
-      return ssh(argv, options);
-    };
-    let count = 0;
-    data.effects.randomBytes = () => Buffer.alloc(32, ++count);
-    if (skipped) { await runPoolClientKeys(add, data.effects); assert.equal(count, 32); }
-    else { await assert.rejects(runPoolClientKeys(add, data.effects), /at most 32 profiles/); assert.equal(count, 0); }
-  }
-});
-
-test('#795 T3 rotates only its machine/instance after installation, with no wire step', async (t) => {
-  const data = fixture(t, { accounts: [], t3Instances: [t3Profile] });
-  seedOldKeys(data, 't3-claude-pool');
-  await runPoolClientKeys(add, data.effects);
-  assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', KEY]);
-  assert.equal(data.events.includes('wire'), false);
-  assert.ok(data.events.indexOf('proxy-delete') > data.events.indexOf('install'));
-  assert.equal(data.store.poolClientKeys().filter((row) => row.revokedAt).length, 2);
-  noPrint(data);
-});
-
-test('#795 T3 NO-PRINT TRIPWIRE: failures before install roll back; install failures retain old and new keys', async (t) => {
-  for (const fail of ['register', 'proxy-add', 'verify', 'install']) {
-    const data = fixture(t, { accounts: [], t3Instances: [t3Profile], fail });
-    seedOldKeys(data, 't3-claude-pool');
-    let error;
-    await assert.rejects(runPoolClientKeys(add, data.effects), (caught) => {
-      error = caught; return fail === 'install' ? /install unconfirmed: re-run add; T3 instance command failed/.test(caught.message) : /rollback complete/.test(caught.message);
-    });
-    assert.equal(data.proxyKeys.includes(KEY), fail === 'install');
-    assert.equal(data.store.poolClientKeys().filter((row) => row.revokedAt && row.keySha256 !== HASH).length, 0);
-    assert.equal(data.events.includes('install'), fail === 'install');
-    if (fail === 'install') assert.equal(data.events.includes('proxy-delete'), false);
-    noPrint(data, error);
-  }
-});
 
 test('#791 Codex NO-PRINT TRIPWIRE: key travels only in proxy PATCH and python install stdin', async (t) => {
   const data = fixture(t, { accounts: [{ id: 'codex-one', label: 'Code', provider: 'codex', profileRef: '/fixture/.codex-profiles/codex-one' }] });
@@ -493,42 +199,39 @@ test('#791 Codex rewrite is byte-identical except the token, including comments,
 });
 
 const codexProfile = { id: 'codex-one', label: 'Code', provider: 'codex', profileRef: '/fixture/.codex-profiles/codex-one' };
-const claudeProfile = { id: 'profile-one', label: 'Work', provider: 'claude', cliproxyRouted: true };
+const otherCodex = { ...codexProfile, id: 'code-two', label: 'Other', profileRef: '/fixture/.codex-profiles/code-two' };
+const claudeProfile = { id: 'claude-one', label: 'Work', provider: 'claude', cliproxyRouted: true };
 
-test('#791 review: default discovery skips an unmanaged Codex account and installs Claude and valid Codex keys', async (t) => {
+test('#791 review: default discovery skips an unmanaged Codex account and Claude, and installs valid Codex keys', async (t) => {
   const data = fixture(t, { accounts: [
     { ...codexProfile, id: 'unmanaged', profileRef: '/fixture/.codex' }, claudeProfile, codexProfile,
   ] });
   let count = 0;
   data.effects.randomBytes = () => Buffer.alloc(32, 0x42 + count++);
   await runPoolClientKeys(add, data.effects);
-  assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug).sort(), ['codex-one', 'profile-one']);
+  assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['codex-one']);
   assert.deepEqual(data.output.filter((line) => line.startsWith('Skipped')), ['Skipped Codex unmanaged: invalid Codex profile path']);
-  assert.equal(data.events.filter((event) => event === 'wire').length, 1);
-  assert.equal(count, 2);
+  assert.equal(count, 1);
   noPrint(data);
 });
 
-test('#791 selection includes Codex by default, accepts its id, and --no-codex skips it', async (t) => {
-  for (const args of [[], ['--profiles', 'codex-one'], ['--no-codex']]) {
-    const data = fixture(t, { accounts: [claudeProfile, codexProfile] });
+test('#791 selection includes every Codex profile by default and accepts one by id', async (t) => {
+  for (const args of [[], ['--profiles', 'codex-one']]) {
+    const data = fixture(t, { accounts: [claudeProfile, codexProfile, otherCodex] });
     let count = 0;
     data.effects.randomBytes = () => Buffer.alloc(32, 0x42 + count++);
     await runPoolClientKeys([...add, ...args], data.effects);
-    assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug).sort(),
-      args.includes('--no-codex') ? ['profile-one'] : args.includes('--profiles') ? ['codex-one'] : ['codex-one', 'profile-one']);
-    assert.equal(data.events.filter((event) => event === 'wire').length, args.includes('--profiles') ? 0 : 1);
-    assert.equal(data.sshCalls.some((call) => call.argv.at(-1).startsWith('/usr/bin/python3') && !call.argv.at(-1).endsWith(' list')), !args.includes('--no-codex'));
+    assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug).sort(), args.length ? ['codex-one'] : ['code-two', 'codex-one']);
     noPrint(data);
   }
 });
 
 test('#791 Codex preflight skips non-routed defaults and rejects explicitly named non-routed profiles before minting', async (t) => {
   for (const explicit of [false, true]) {
-    const data = fixture(t, { accounts: [claudeProfile, codexProfile] });
+    const data = fixture(t, { accounts: [otherCodex, codexProfile] });
     const ssh = data.effects.ssh;
     data.effects.ssh = (argv, options) => {
-      if (argv.at(-1).endsWith(' check')) throw Object.assign(new Error(KEY), { exitCode: 20, stderr: KEY });
+      if (argv.at(-1).endsWith("codex-one/config.toml' check")) throw Object.assign(new Error(KEY), { exitCode: 20, stderr: KEY });
       return ssh(argv, options);
     };
     if (explicit) {
@@ -536,7 +239,7 @@ test('#791 Codex preflight skips non-routed defaults and rejects explicitly name
       assert.equal(data.events.includes('mint'), false);
     } else {
       await runPoolClientKeys(add, data.effects);
-      assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
+      assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['code-two']);
       assert.ok(data.output.includes('Skipped Codex codex-one: Codex profile not routed to the local forwarder'));
     }
     noPrint(data);
@@ -563,22 +266,22 @@ for (const [exitCode, reason] of [
 ]) {
   test(`#791 review: Codex remote check ${exitCode} skips defaults by id but explicit selection aborts with NO-PRINT`, async (t) => {
     for (const explicit of [false, true]) {
-      const data = fixture(t, { accounts: [codexProfile, claudeProfile] });
+      const data = fixture(t, { accounts: [codexProfile, otherCodex] });
       const ssh = data.effects.ssh;
       data.effects.ssh = (argv, options) => {
-        if (argv.at(-1).endsWith(' check')) throw Object.assign(new Error(KEY), { exitCode, stdout: KEY, stderr: KEY });
+        if (argv.at(-1).endsWith("codex-one/config.toml' check")) throw Object.assign(new Error(KEY), { exitCode, stdout: KEY, stderr: KEY });
         return ssh(argv, options);
       };
       let error;
       if (explicit) {
-        await assert.rejects(runPoolClientKeys([...add, '--profiles', 'codex-one,profile-one'], data.effects), (caught) => {
+        await assert.rejects(runPoolClientKeys([...add, '--profiles', 'codex-one,code-two'], data.effects), (caught) => {
           error = caught;
           return caught.message === `account codex-one: ${reason}`;
         });
         assert.equal(data.events.includes('mint'), false);
       } else {
         await runPoolClientKeys(add, data.effects);
-        assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
+        assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['code-two']);
         assert.deepEqual(data.output.filter((line) => line.startsWith('Skipped')), [`Skipped Codex codex-one: ${reason}`]);
       }
       noPrint(data, error);
@@ -589,10 +292,10 @@ for (const [exitCode, reason] of [
 test('#791 review: invalid Codex labels skip defaults, abort explicit selection, and are ignored for unrouted accounts', async (t) => {
   for (const label of ['bad\nlabel', 'bad\u202elabel', 'x'.repeat(129)]) {
     for (const selection of ['default', 'explicit', 'unrouted', 'unselected']) {
-      const data = fixture(t, { accounts: [{ ...codexProfile, label }, claudeProfile] });
+      const data = fixture(t, { accounts: [{ ...codexProfile, label }, otherCodex] });
       const ssh = data.effects.ssh;
       data.effects.ssh = (argv, options) => {
-        if (selection === 'unrouted' && argv.at(-1).endsWith(' check')) throw Object.assign(new Error(KEY), { exitCode: 20 });
+        if (selection === 'unrouted' && argv.at(-1).endsWith("codex-one/config.toml' check")) throw Object.assign(new Error(KEY), { exitCode: 20 });
         return ssh(argv, options);
       };
       let error;
@@ -603,8 +306,8 @@ test('#791 review: invalid Codex labels skip defaults, abort explicit selection,
         });
         assert.equal(data.events.includes('mint'), false);
       } else {
-        await runPoolClientKeys(selection === 'unselected' ? [...add, '--profiles', 'profile-one'] : add, data.effects);
-        assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
+        await runPoolClientKeys(selection === 'unselected' ? [...add, '--profiles', 'code-two'] : add, data.effects);
+        assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['code-two']);
         const skips = data.output.filter((line) => line.startsWith('Skipped'));
         assert.deepEqual(skips, selection === 'unselected' ? [] : [selection === 'unrouted'
           ? 'Skipped Codex codex-one: Codex profile not routed to the local forwarder'
@@ -615,24 +318,27 @@ test('#791 review: invalid Codex labels skip defaults, abort explicit selection,
   }
 });
 
-test('#791 review: missing Codex profileRef and unavailable client home do not block Claude', async (t) => {
-  for (const missingHome of [false, true]) {
-    const data = fixture(t, { accounts: [{ ...codexProfile, ...(!missingHome ? { profileRef: undefined } : {}) }, claudeProfile] });
-    const ssh = data.effects.ssh;
-    data.effects.ssh = (argv, options) => {
-      if (missingHome && argv.at(-1) === '/usr/bin/printenv HOME') throw Object.assign(new Error(KEY), { exitCode: 1 }); // printenv failed; the link itself is fine
-      return ssh(argv, options);
-    };
-    await runPoolClientKeys(add, data.effects);
-    assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
-    assert.equal(data.output.filter((line) => line.startsWith('Skipped Codex codex-one: ')).length, 1);
-    noPrint(data);
-  }
+test('#791 review: a missing Codex profileRef does not block the others, and an unknown client home keys nothing', async (t) => {
+  const missingRef = fixture(t, { accounts: [{ ...codexProfile, profileRef: undefined }, otherCodex] });
+  await runPoolClientKeys(add, missingRef.effects);
+  assert.deepEqual(missingRef.store.poolClientKeys().map((row) => row.profileSlug), ['code-two']);
+  assert.deepEqual(missingRef.output.filter((line) => line.startsWith('Skipped')), ['Skipped Codex codex-one: invalid Codex profile path']);
+  noPrint(missingRef);
+  const missingHome = fixture(t, { accounts: [codexProfile] });
+  const ssh = missingHome.effects.ssh;
+  missingHome.effects.ssh = (argv, options) => {
+    if (argv.at(-1) === '/usr/bin/printenv HOME') throw Object.assign(new Error(KEY), { exitCode: 1 }); // printenv failed; the link itself is fine
+    return ssh(argv, options);
+  };
+  let error;
+  await assert.rejects(runPoolClientKeys(add, missingHome.effects), (caught) => { error = caught; return /nothing to key/.test(caught.message); });
+  assert.equal(missingHome.events.includes('mint'), false);
+  noPrint(missingHome, error);
 });
 
 test('#791 review: a default selection containing only skipped Codex accounts fails without minting', async (t) => {
   const data = fixture(t, { accounts: [{ ...codexProfile, profileRef: undefined }] });
-  await assert.rejects(runPoolClientKeys(add, data.effects), /nothing to key: every selected profile was skipped/);
+  await assert.rejects(runPoolClientKeys(add, data.effects), /nothing to key: no Codex profile on the client can take a key/);
   assert.equal(data.events.includes('mint'), false);
   assert.equal(data.requests.some((call) => call.url.startsWith(PROXY)), false);
   noPrint(data);
@@ -640,7 +346,7 @@ test('#791 review: a default selection containing only skipped Codex accounts fa
 
 test('#791 review: add prints exactly one Codex and T3 restart notice only after a Codex install', async (t) => {
   const notice = 'Restart open Codex sessions and the T3 server on client-one so they read the new key.';
-  for (const accounts of [[claudeProfile], [codexProfile], [codexProfile, { ...codexProfile, id: 'code-two', profileRef: '/fixture/.codex-profiles/code-two' }]]) {
+  for (const accounts of [[codexProfile], [codexProfile, otherCodex]]) {
     const data = fixture(t, { accounts });
     let count = 0;
     data.effects.randomBytes = () => Buffer.alloc(32, 0x42 + count++);
@@ -650,44 +356,31 @@ test('#791 review: add prints exactly one Codex and T3 restart notice only after
       output(line);
     };
     await runPoolClientKeys(add, data.effects);
-    assert.equal(data.output.filter((line) => line === notice).length, accounts[0].provider === 'codex' ? 1 : 0);
+    assert.equal(data.output.filter((line) => line === notice).length, 1);
     noPrint(data);
   }
 });
 
-test('#791 the 32-profile cap counts Claude and Codex together', async (t) => {
-  const accounts = [...Array.from({ length: 32 }, (_, i) => ({ ...claudeProfile, id: `claude-${i}` })), codexProfile];
-  const data = fixture(t, { accounts });
-  await assert.rejects(runPoolClientKeys(add, data.effects), /at most 32 profiles/);
-  assert.equal(data.events.includes('mint'), false);
-  let count = 0;
-  data.effects.randomBytes = () => Buffer.alloc(32, ++count);
-  await runPoolClientKeys([...add, '--profiles', accounts.slice(1).map((account) => account.id).join(',')], data.effects);
-  assert.equal(count, 32);
-  assert.equal(data.store.poolClientKeys().filter((row) => row.profileSlug === 'codex-one').length, 1);
-});
-
 test('#791 the 32-profile cap excludes Codex profiles that are not routed', async (t) => {
-  const accounts = [claudeProfile, ...Array.from({ length: 32 }, (_, i) => ({ ...codexProfile, id: `code-${i}`, profileRef: `/fixture/.codex-profiles/code-${i}` }))];
+  const accounts = [otherCodex, ...Array.from({ length: 32 }, (_, i) => ({ ...codexProfile, id: `code-${i}`, profileRef: `/fixture/.codex-profiles/code-${i}` }))];
   const data = fixture(t, { accounts });
   const ssh = data.effects.ssh;
   let checks = 0;
   data.effects.ssh = (argv, options) => {
-    if (argv.at(-1).endsWith(' check')) { checks += 1; throw Object.assign(new Error(KEY), { exitCode: 20 }); }
+    if (argv.at(-1).endsWith(' check') && !argv.at(-1).includes('/code-two/')) { checks += 1; throw Object.assign(new Error(KEY), { exitCode: 20 }); }
     return ssh(argv, options);
   };
   await runPoolClientKeys(add, data.effects);
   assert.equal(checks, 32);
-  assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
+  assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['code-two']);
   noPrint(data);
 });
 
-test('#791 successful Codex install rotates only older keys for the same machine/profile without wiring', async (t) => {
+test('#791 successful Codex install rotates only older keys for the same machine/profile ', async (t) => {
   const data = fixture(t, { accounts: [codexProfile] });
   seedOldKeys(data, 'codex-one');
   await runPoolClientKeys(add, data.effects);
   assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', KEY]);
-  assert.equal(data.events.includes('wire'), false);
   assert.ok(data.events.indexOf('proxy-delete') > data.events.indexOf('install'));
   assert.equal(data.store.poolClientKeys().filter((row) => row.revokedAt).length, 2);
   noPrint(data);
@@ -730,18 +423,11 @@ for (const fail of ['register', 'proxy-add', 'verify']) {
 test('#786 NO-PRINT TRIPWIRE: add and revoke carry the raw key only in proxy PATCH and install stdin', async (t) => {
   const data = fixture(t);
   await runPoolClientKeys(add, data.effects);
-  assert.deepEqual(data.events.filter((event) => event !== 'proxy-list'), ['mint', 'register', 'proxy-add', 'install', 'wire']);
+  assert.deepEqual(data.events.filter((event) => event !== 'proxy-list'), ['mint', 'register', 'proxy-add', 'install']);
   assert.ok(data.proxyKeys.includes(KEY));
   assert.equal(data.store.poolClientKeys()[0].keySha256, HASH);
   const install = data.sshCalls.find((call) => call.stdin.includes(KEY));
-  assert.match(install.stdin, /delete-generic-password -s "cli-proxy-api-client.profile-one"/);
-  assert.match(install.stdin, /add-generic-password -s "cli-proxy-api-client.profile-one" -a "tester"/);
-  assert.ok(install.stdin.includes('-T /usr/bin/security'));
-  const wire = data.sshCalls.find((call) => call.argv.at(-1).includes('/client-key-helper'));
-  assert.ok(wire.argv.at(-1).includes('poolHostVerified'));
-  assert.ok(wire.argv.at(-1).includes('--header @-'));
-  assert.ok(wire.argv.at(-1).includes('mutation-token'));
-  assert.ok(wire.argv.at(-1).includes('set +x'));
+  assert.equal(install.stdin, KEY);
   await runPoolClientKeys(['list', ...common], data.effects);
   assert.ok(data.output.some((line) => line.includes(HASH.slice(0, 8))));
   const beforeRevoke = data.sshCalls.length;
@@ -791,73 +477,52 @@ function seedOldKeys(data, profileSlug = 'profile-one') {
   }
 }
 
-for (const perMachine of [false, true]) {
-  test(`#786 rotation removes all previous active keys only for the same machine/profile (${perMachine ? 'machine' : 'profile'})`, async (t) => {
-    const data = fixture(t);
-    seedOldKeys(data, perMachine ? null : 'profile-one');
-    const ssh = data.effects.ssh;
-    data.effects.ssh = (...args) => {
-      assert.ok(data.proxyKeys.includes('old-one-placeholder'), 'old admission survives through install and wiring');
-      return ssh(...args);
-    };
-    await runPoolClientKeys(perMachine ? [...add, '--per-machine'] : add, data.effects);
-    assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', KEY]);
-    assert.equal(data.store.poolClientKeys().filter((row) => row.revokedAt).length, 2);
-    assert.equal(data.store.poolClientKeys().find((row) => row.keySha256 === HASH).revokedAt, null);
-    noPrint(data);
-  });
-}
+test('#786 rotation removes all previous active keys only for the same machine/profile', async (t) => {
+  const data = fixture(t);
+  seedOldKeys(data);
+  const ssh = data.effects.ssh;
+  data.effects.ssh = (...args) => {
+    assert.ok(data.proxyKeys.includes('old-one-placeholder'), 'old admission survives through install');
+    return ssh(...args);
+  };
+  await runPoolClientKeys(add, data.effects);
+  assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', KEY]);
+  assert.equal(data.store.poolClientKeys().filter((row) => row.revokedAt).length, 2);
+  assert.equal(data.store.poolClientKeys().find((row) => row.keySha256 === HASH).revokedAt, null);
+  noPrint(data);
+});
 
-for (const platform of ['darwin', 'linux']) {
-  test(`#786 install failure keeps both generations live and rerun completes rotation (${platform})`, async (t) => {
-    const options = { fail: 'install' };
-    const data = fixture(t, options);
-    const args = platform === 'linux' ? [...add, '--per-machine', '--platform', platform] : add;
-    seedOldKeys(data, platform === 'linux' ? null : 'profile-one');
-    const oldKeys = [...data.proxyKeys];
-    const oldRows = data.store.poolClientKeys();
-    const ssh = data.effects.ssh;
-    let installedKey;
-    data.effects.ssh = (argv, input) => {
-      // The remote write may finish before SSH loses its response.
-      if (input.stdin.includes(KEY)) installedKey = KEY;
-      return ssh(argv, input);
-    };
-    let error;
-    await assert.rejects(runPoolClientKeys(args, data.effects), (caught) => {
-      error = caught;
-      return /install unconfirmed: re-run add/.test(caught.message);
-    });
-    assert.equal(installedKey === KEY, true);
-    assertKeys(data, [...oldKeys, KEY]);
-    assert.deepEqual(data.store.poolClientKeys().filter((row) => row.keySha256 !== HASH), oldRows);
-    assert.equal(data.store.poolClientKeys().find((row) => row.keySha256 === HASH).revokedAt, null);
-    assert.equal(data.events.includes('proxy-delete'), false);
-    assert.equal(data.events.includes('revoke'), false);
-    noPrint(data, error);
-    options.fail = null;
-    const nextKey = Buffer.alloc(32, 0x43).toString('base64url');
-    data.effects.randomBytes = () => Buffer.alloc(32, 0x43);
-    await runPoolClientKeys(args, data.effects);
-    assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', nextKey]);
-    assert.ok(data.store.poolClientKeys().find((row) => row.keySha256 === HASH).revokedAt);
-    noPrint(data);
-  });
-}
-
-test('#786 installed-but-not-wired preserves both generations and rerun completes rotation', async (t) => {
-  const options = { fail: 'wire' };
+test('#786 install failure keeps both generations live and rerun completes rotation', async (t) => {
+  const options = { fail: 'install' };
   const data = fixture(t, options);
   seedOldKeys(data);
-  await assert.rejects(runPoolClientKeys(add, data.effects), /installed but not wired: wire request failed/);
-  assert.ok(data.proxyKeys.includes(KEY));
-  assert.ok(data.proxyKeys.includes('old-one-placeholder'));
-  assert.ok(data.store.poolClientKeys().every((row) => !row.revokedAt));
+  const oldKeys = [...data.proxyKeys];
+  const oldRows = data.store.poolClientKeys();
+  const ssh = data.effects.ssh;
+  let installedKey;
+  data.effects.ssh = (argv, input) => {
+    // The remote write may finish before SSH loses its response.
+    if (input.stdin.includes(KEY)) installedKey = KEY;
+    return ssh(argv, input);
+  };
+  let error;
+  await assert.rejects(runPoolClientKeys(add, data.effects), (caught) => {
+    error = caught;
+    return /install unconfirmed: re-run add/.test(caught.message);
+  });
+  assert.equal(installedKey === KEY, true);
+  assertKeys(data, [...oldKeys, KEY]);
+  assert.deepEqual(data.store.poolClientKeys().filter((row) => row.keySha256 !== HASH), oldRows);
+  assert.equal(data.store.poolClientKeys().find((row) => row.keySha256 === HASH).revokedAt, null);
+  assert.equal(data.events.includes('proxy-delete'), false);
+  assert.equal(data.events.includes('revoke'), false);
+  noPrint(data, error);
   options.fail = null;
+  const nextKey = Buffer.alloc(32, 0x43).toString('base64url');
   data.effects.randomBytes = () => Buffer.alloc(32, 0x43);
   await runPoolClientKeys(add, data.effects);
-  assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', Buffer.alloc(32, 0x43).toString('base64url')]);
-  assert.equal(data.store.poolClientKeys().filter((row) => row.machine === 'client-one' && row.profileSlug === 'profile-one' && !row.revokedAt).length, 1);
+  assertKeys(data, ['unrelated-key-placeholder', 'other-profile-placeholder', 'other-machine-placeholder', nextKey]);
+  assert.ok(data.store.poolClientKeys().find((row) => row.keySha256 === HASH).revokedAt);
   noPrint(data);
 });
 
@@ -1028,64 +693,8 @@ test('#786 per-profile preflight reads state once and refuses every non-remote r
   }
 });
 
-for (const platform of ['linux', 'darwin']) {
-  test(`#786 per-machine ${platform} succeeds without a client daemon`, async (t) => {
-    const data = fixture(t);
-    const ssh = data.effects.ssh;
-    let stateReads = 0;
-    data.effects.ssh = (argv, options) => {
-      if (argv.at(-1).includes('/api/state')) { stateReads += 1; throw new Error('unreachable'); }
-      return ssh(argv, options);
-    };
-    await runPoolClientKeys([...add, '--per-machine', '--platform', platform], data.effects);
-    assert.equal(stateReads, 0);
-    assert.equal(data.events.includes('wire'), false);
-    assert.equal(data.store.poolClientKeys()[0].profileSlug, null);
-    assert.ok(data.proxyKeys.includes(KEY));
-    noPrint(data);
-  });
-}
-
-test('#786 selection skips direct and foreign-gateway Claude accounts and refuses explicit unrouted profiles', async (t) => {
-  const data = fixture(t, { accounts: [
-    { id: 'profile-one', label: 'Local', provider: 'claude', proxyRouted: true, cliproxyRouted: true },
-    { id: 'direct', label: 'Direct', provider: 'claude', proxyRouted: false, cliproxyRouted: false },
-    { id: 'foreign', label: 'Gateway', provider: 'claude', proxyRouted: true, cliproxyRouted: false },
-  ] });
-  await runPoolClientKeys(add, data.effects);
-  assert.equal(data.store.poolClientKeys().length, 1);
-  assert.ok(data.output.some((line) => /Skipped direct: profile not routed/.test(line)));
-  assert.ok(data.output.some((line) => /Skipped foreign: profile not routed/.test(line)));
-  assert.equal(data.sshCalls.filter((call) => call.argv.at(-1).includes('/api/state')).length, 1);
-  data.events.length = 0;
-  await assert.rejects(runPoolClientKeys([...add, '--profiles', 'direct'], data.effects), /wire refused: profile not routed/);
-  assert.equal(data.events.includes('mint'), false);
-});
-
-test('#786 selected invalid labels name the account id and fail before minting', async (t) => {
-  const account = { id: 'profile-one', label: 'Work', provider: 'claude', cliproxyRouted: true };
-  for (const label of ['bad\u202elabel', 'bad\u200blabel', 'bad\nlabel', 'x'.repeat(129), '\u{1f469}\u200d\u{1f4bb}']) {
-    const data = fixture(t, { accounts: [account, { ...account, id: 'profile-two', label }] });
-    await assert.rejects(runPoolClientKeys(add, data.effects), /account profile-two: profileLabel/);
-    assert.equal(data.events.includes('mint'), false);
-    noPrint(data);
-  }
-});
-
-for (const routed of [false, true]) {
-  test(`#786 label validation ignores ${routed ? 'explicitly unselected' : 'unrouted'} accounts with emoji ZWJ labels`, async (t) => {
-    const data = fixture(t, { accounts: [
-      { id: 'profile-one', label: 'Work', provider: 'claude', cliproxyRouted: true },
-      { id: 'profile-two', label: '\u{1f469}\u200d\u{1f4bb}', provider: 'claude', cliproxyRouted: routed },
-    ] });
-    await runPoolClientKeys(routed ? [...add, '--profiles', 'profile-one'] : add, data.effects);
-    assert.deepEqual(data.store.poolClientKeys().map((row) => row.profileSlug), ['profile-one']);
-    noPrint(data);
-  });
-}
-
 test('#786 preflight caps default and explicit selection at 32 profiles', async (t) => {
-  const accounts = Array.from({ length: 33 }, (_, i) => ({ id: `profile-${i}`, label: 'Work', provider: 'claude', cliproxyRouted: true }));
+  const accounts = Array.from({ length: 33 }, (_, i) => ({ ...codexProfile, id: `profile-${i}`, profileRef: `/fixture/.codex-profiles/profile-${i}` }));
   const data = fixture(t, { accounts });
   await assert.rejects(runPoolClientKeys(add, data.effects), /at most 32 profiles/);
   await assert.rejects(runPoolClientKeys([...add, '--profiles', accounts.map((account) => account.id).join(',')], data.effects), /at most 32 profiles/);
@@ -1095,55 +704,6 @@ test('#786 preflight caps default and explicit selection at 32 profiles', async 
   await runPoolClientKeys([...add, '--profiles', accounts.slice(0, 32).map((account) => account.id).join(',')], data.effects);
   assert.equal(count, 32);
   assert.equal(data.store.poolClientKeys().length, 32);
-});
-
-test('#786 wire refusal reports a fixed reason class and preserves installed admission', async (t) => {
-  const data = fixture(t, { wireStatus: '409' });
-  await assert.rejects(runPoolClientKeys(add, data.effects), /installed but not wired: wire refused: conflict/);
-  assert.ok(data.proxyKeys.includes(KEY));
-  assert.equal(data.store.poolClientKeys()[0].revokedAt, null);
-  const hostile = fixture(t, { wireStatus: KEY });
-  let error;
-  await assert.rejects(runPoolClientKeys(add, hostile.effects), (caught) => { error = caught; return /invalid wire response/.test(caught.message); });
-  noPrint(hostile, error);
-});
-
-test('#786 a named keychain is refused for per-profile installs, whose helper reads the default list', async (t) => {
-  const data = fixture(t);
-  await assert.rejects(runPoolClientKeys([...add, '--keychain', '/tmp/scratch.keychain-db'], data.effects), /option does not apply/);
-  assert.equal(data.sshCalls.length, 0);
-  assert.equal(data.requests.length, 0);
-});
-
-test('#786 missing keychain path fails its remote file preflight before mint or security', async (t) => {
-  const data = fixture(t);
-  const ssh = data.effects.ssh;
-  data.effects.ssh = (argv, options) => {
-    if (argv.at(-1).includes('test -f')) throw new Error(KEY);
-    return ssh(argv, options);
-  };
-  await assert.rejects(runPoolClientKeys([...add, '--per-machine', '--keychain', '/fixture/missing.keychain-db'], data.effects), /keychain path must name an existing file/);
-  assert.equal(data.events.includes('mint'), false);
-  assert.equal(data.events.includes('install'), false);
-  noPrint(data);
-});
-
-test('#786 remote install rechecks keychain existence before invoking security (fake binary only)', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-install-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const marker = path.join(root, 'called');
-  const fakeSecurity = path.join(root, 'security');
-  fs.writeFileSync(fakeSecurity, `#!/bin/sh\nprintf 'called\\n' >> '${marker}'\n[ "$1" = delete-generic-password ] && exit 44\nexit 0\n`, { mode: 0o700 });
-  const data = fixture(t);
-  await runPoolClientKeys([...add, '--per-machine', '--keychain', path.join(root, 'missing.keychain-db')], data.effects);
-  const install = data.sshCalls.find((call) => call.stdin.includes(KEY));
-  // Replace every executable reference before the generated shell runs.
-  // Even the unfixed version can only invoke this inert fake.
-  const command = install.argv.at(-1).replaceAll('/usr/bin/security', fakeSecurity);
-  const result = spawnSync('/bin/sh', ['-c', command], { input: install.stdin, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, timeout: 2000 });
-  assert.equal(result.status, 66);
-  assert.equal(fs.existsSync(marker), false);
-  assert.equal(result.stdout + result.stderr, '');
 });
 
 test('#786 repeat revoke describes an already-revoked row accurately', async (t) => {
@@ -1233,7 +793,7 @@ test('#786 invalid explicit profile slugs are refused before any SSH call', asyn
 });
 
 test('#786 invalid discovered ids are refused before mint or install; selection excludes other providers', async (t) => {
-  const bad = fixture(t, { accounts: [{ provider: 'claude', id: 'work;false', label: 'Work', cliproxyRouted: true }] });
+  const bad = fixture(t, { accounts: [{ ...codexProfile, id: 'work;false' }] });
   await assert.rejects(runPoolClientKeys(add, bad.effects));
   assert.equal(bad.sshCalls.length, 1);
   assert.equal(bad.events.includes('mint'), false);
@@ -1245,42 +805,15 @@ test('#786 invalid discovered ids are refused before mint or install; selection 
   assert.equal(absent.events.includes('mint'), false);
 });
 
-test('#786 per-machine Linux uses only stdin and fixes permissions before writing', async (t) => {
-  const data = fixture(t);
-  await runPoolClientKeys([...add, '--per-machine', '--platform', 'linux'], data.effects);
-  assert.equal(data.sshCalls.length, 1, 'install only');
-  const install = data.sshCalls[0];
-  assert.equal(install.stdin, KEY);
-  const command = install.argv.at(-1);
-  assert.ok(command.includes('umask 077'));
-  assert.ok(command.indexOf('chmod 600') < command.indexOf('cat >'));
-  assert.equal(data.store.poolClientKeys()[0].profileSlug, null);
-  assert.ok(data.output.includes('Client key file: ~/.config/modeldeck/pool-client-key'));
-  await runPoolClientKeys(revoke, data.effects);
-  noPrint(data);
-});
-
-test('#786 per-machine Mac supports a quoted scratch keychain and skips helper wiring', async (t) => {
-  const data = fixture(t);
-  await runPoolClientKeys([...add, '--per-machine', '--keychain', "/tmp/Operator's scratch.keychain-db"], data.effects);
-  const install = data.sshCalls.find((call) => call.stdin.includes(KEY));
-  assert.ok(install.stdin.includes('cli-proxy-api-client.machine-client-one'));
-  assert.ok(data.output.includes('Client helper: security find-generic-password -s cli-proxy-api-client.machine-client-one -w'));
-  assert.equal(install.stdin.split("/tmp/Operator's scratch.keychain-db").length - 1, 2);
-  assert.equal(data.events.includes('wire'), false);
-  noPrint(data);
-});
-
 test('#786 unsafe options fail before external effects and HTTP redirects cannot carry secrets away', async (t) => {
   const data = fixture(t);
   for (const args of [
     ['add', '--machine', 'client-one', '--ssh', '-oProxyCommand=bad'],
-    [...add, '--platform', 'linux'], [...add, '--per-machine', '--profiles', 'work'],
+    [...add, '--platform', 'linux'], ['list', '--profiles', 'work'], ['revoke', '--machine', 'client-one', '--enable-key-checking'],
     ['list', '--daemon-base', 'https://foreign.invalid'],
     ['list', '--daemon-base', 'http://127.0.0.1:43290/path'],
     ['list', '--daemon-base', 'http://user:pass@127.0.0.1:43290'],
     [...add, '--client-daemon-port', '3867;false'],
-    [...add, '--keychain', '/tmp/bad\ncommand'],
   ]) await assert.rejects(runPoolClientKeys(args, data.effects));
   assert.equal(data.sshCalls.length, 0);
   assert.equal(data.requests.length, 0);
@@ -1351,15 +884,15 @@ test('#786 help and list never read credentials or contact SSH/proxy', async (t)
 
 test('#786 a partial multi-profile add keeps completed and install-unconfirmed keys active', async (t) => {
   const data = fixture(t, { accounts: [
-    { id: 'profile-one', label: 'One', provider: 'claude', cliproxyRouted: true },
-    { id: 'profile-two', label: 'Two', provider: 'claude', cliproxyRouted: true },
+    { ...codexProfile, id: 'profile-one', label: 'One', profileRef: '/fixture/.codex-profiles/profile-one' },
+    { ...codexProfile, id: 'profile-two', label: 'Two', profileRef: '/fixture/.codex-profiles/profile-two' },
     { id: 'grok-one', label: 'Other', provider: 'grok' },
   ] });
   let count = 0;
   data.effects.randomBytes = () => Buffer.alloc(32, 0x42 + count++);
   const ssh = data.effects.ssh;
   data.effects.ssh = (argv, options) => {
-    if (options.stdin && argv.at(-1).includes('cli-proxy-api-client.profile-two')) throw new Error(KEY);
+    if (options.stdin && argv.at(-1).includes('/profile-two/')) throw new Error(KEY);
     return ssh(argv, options);
   };
   await assert.rejects(runPoolClientKeys(add, data.effects), /profile-two.*install unconfirmed: re-run add/);
@@ -1390,3 +923,66 @@ for (const exitCode of [255, null]) {
     noPrint(data);
   });
 }
+
+const directOnly = { message: 'ModelDeck no longer adds Claude to a proxy. Claude connects directly.', statusCode: 409, code: 'claude-direct-only' };
+
+test('TRIPWIRE claude-no-pool-key: add refuses Claude, T3 names and --per-machine before anything is registered', async (t) => {
+  const accounts = [claudeProfile, codexProfile];
+  for (const [args, sshCalls] of [
+    [['--per-machine'], 0], [['--per-machine', '--platform', 'linux'], 0], [['--per-machine', '--keychain', '/fixture/any.keychain-db'], 0],
+    [['--profiles', 't3-claude-pool'], 0], [['--profiles', 'codex-one,t3-claudeAgent'], 0],
+    // Only the client can say that an id is Claude.
+    [['--profiles', 'claude-one'], 1], [['--profiles', 'codex-one,claude-one'], 1],
+  ]) {
+    const data = fixture(t, { accounts });
+    await assert.rejects(runPoolClientKeys([...add, ...args], data.effects), directOnly, args.join(' '));
+    assert.equal(data.sshCalls.length, sshCalls);
+    assert.deepEqual(data.events, []);
+    assert.deepEqual(data.store.poolClientKeys(), []);
+  }
+  // Without a name, a client that has only Claude gets no key either.
+  const data = fixture(t, { accounts: [claudeProfile] });
+  await assert.rejects(runPoolClientKeys(add, data.effects), /nothing to key/);
+  assert.deepEqual(data.events, []);
+});
+
+test('list says what to check before a Claude, T3 or per-machine key is revoked, and revoke still removes them', async (t) => {
+  const data = fixture(t);
+  const claude = data.store.saveAccount({ provider: 'claude', label: 'Work', profileRef: '/fixture/claude/work' });
+  const codex = data.store.saveAccount({ provider: 'codex', label: 'Code', profileRef: '/fixture/codex/code' });
+  const rows = [[claude.id, 'revoke once it connects directly'], ['t3-claudeAgent', 'revoke once it connects directly'],
+    [null, 'check that nothing on that machine reads it, Codex included, then revoke the whole machine'],
+    [codex.id, '-'], ['made-elsewhere', 'if this is a Claude profile: revoke once it connects directly']];
+  rows.forEach(([profileSlug], index) => {
+    data.proxyKeys.push(`old-${index}-placeholder`);
+    data.store.addPoolClientKey({ keySha256: digest(`old-${index}-placeholder`), machine: 'client-one', profileSlug });
+  });
+  const notes = async () => {
+    data.output.length = 0;
+    await runPoolClientKeys(['list', ...common], data.effects);
+    assert.equal(data.output[0], 'Machine\tProfile\tProfile id\tCreated\tRevoked\tHash\tNote');
+    return Object.fromEntries(data.output.slice(1).map((line) => line.split('\t')).map((cells) => [cells[5], cells[6]]));
+  };
+  assert.deepEqual(await notes(), Object.fromEntries(rows.map(([, note], index) => [digest(`old-${index}-placeholder`).slice(0, 8), note])));
+  await runPoolClientKeys([...revoke, '--profile', 't3-claudeAgent'], data.effects);
+  await runPoolClientKeys([...revoke, '--profile', claude.id], data.effects);
+  assert.equal((await notes())[digest('old-1-placeholder').slice(0, 8)], '-', 'a revoked key needs nothing more');
+  assertKeys(data, ['unrelated-key-placeholder', 'old-2-placeholder', 'old-3-placeholder', 'old-4-placeholder']);
+  await runPoolClientKeys(revoke, data.effects);
+  assertKeys(data, ['unrelated-key-placeholder']);
+});
+
+test('list shows the profile id, so one of two keys with the same name can be revoked on its own', async (t) => {
+  const data = fixture(t);
+  for (const profileSlug of ['made-elsewhere-1', 'made-elsewhere-2']) {
+    data.proxyKeys.push(`${profileSlug}-placeholder`);
+    data.store.addPoolClientKey({ keySha256: digest(`${profileSlug}-placeholder`), machine: 'client-one', profileSlug, profileLabel: 'Business' });
+  }
+  await runPoolClientKeys(['list', ...common], data.effects);
+  const rows = data.output.slice(1).map((line) => line.split('\t'));
+  assert.deepEqual(rows.map((cells) => cells[1]), ['Business', 'Business']);
+  assert.deepEqual(rows.map((cells) => cells[2]).sort(), ['made-elsewhere-1', 'made-elsewhere-2']);
+  const [, , id] = rows.find((cells) => cells[5] === digest('made-elsewhere-1-placeholder').slice(0, 8));
+  await runPoolClientKeys([...revoke, '--profile', id], data.effects);
+  assertKeys(data, ['unrelated-key-placeholder', 'made-elsewhere-2-placeholder']);
+});

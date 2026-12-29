@@ -11,7 +11,7 @@ final class ProxyWeightTests: XCTestCase {
     private func account(_ extra: String) throws -> DeckAccount {
         let json = """
         {
-          "id": "a1", "provider": "claude", "label": "Studio",
+          "id": "a1", "provider": "codex", "label": "Studio",
           "enabled": true, "isDefault": false\(extra)
         }
         """
@@ -35,7 +35,7 @@ final class ProxyWeightTests: XCTestCase {
         let json = """
         {
           "accounts": [
-            { "id": "a1", "provider": "claude", "label": "Studio",
+            { "id": "a1", "provider": "codex", "label": "Studio",
               "enabled": true, "isDefault": true, "proxyWeight": 10 },
             { "id": "a2", "provider": "codex", "label": "Workshop",
               "enabled": true, "isDefault": false }

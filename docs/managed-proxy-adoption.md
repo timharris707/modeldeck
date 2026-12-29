@@ -1,130 +1,73 @@
-# Managed proxy: first launch, adoption, coexistence, rollback
+# Managed proxy: what is left of it
 
-Issue #422 (1.0 build D), implementing the #401 verdict and the onboarding
-addendum in `docs/full-app-1.0-decision-map.md` (Verdicts, 2026-08-14).
+ModelDeck used to offer its own CLIProxyAPI at first launch, or to take over one
+that was already running (issue #422, decisions 0008 and 0011). Decision
+[0047](decisions/0047-claude-connects-directly.md) ended that. Claude connects
+directly to Anthropic, no new proxy is set up, and the next version removes the
+built-in one. The full adoption flow is in this file's git history.
 
-Two rules outrank everything below: **never silent coexistence** and **never
-silent replacement**. ModelDeck does not start a proxy the user never agreed
-to, and it does not stop one without saying which job it stopped and how.
+Two rules still stand above everything below. ModelDeck never starts a proxy the
+person did not agree to, and it never stops one without saying so.
 
-## First launch asks once
+## Who still has it
 
-At launch — after slice C (#421) has evaluated the port — ModelDeck asks at
-most one question, and only if no answer is recorded yet:
+Nobody is asked at first launch any more. What a person answered in an earlier
+version still counts:
 
-| What's on `:8317` | Surface |
+| Earlier answer | Now |
 | --- | --- |
-| Something answers | **Adoption offer** — "ModelDeck can manage your proxy" |
-| Nothing answers | **Consent screen** — "Enable measured usage truth?", Enable pre-selected |
+| Enabled, or adopted | ModelDeck keeps running its proxy while something needs it |
+| Kept their own proxy ("coexist") | ModelDeck reads usage from it and leaves it alone |
+| Declined, or never asked | No proxy |
 
-Dev builds with no bundled proxy binary ask nothing at all.
+## When ModelDeck's proxy still starts
 
-The answer is stored in `UserDefaults`
-(`managedProxyOnboardingChoice`). Later launches never re-prompt; the choice is
-revisitable in **Settings → General → Managed proxy**.
+It starts when any of these is true, or when ModelDeck cannot tell:
 
-Until a choice that wants management is recorded, the launch sequence holds
-slice C's lifecycle stopped (`managedProxyMayRunAtLaunch`). A user who declines
-stays declined across relaunches.
+- the proxy's folder holds a sign-in other than Claude's;
+- a Claude subscription ModelDeck lists, or the profile `~/.claude` leads to,
+  still uses an address on this Mac;
+- the proxy's config lists an API key for a provider;
+- a key that opens the proxy is still registered.
 
-## Detection is ONE named check
+Otherwise it stays off. The check sits in the one function that starts the
+process, so app launch, a restart after a crash and a changed setting all follow
+it. It never stops a proxy that is running.
 
-1. `GET http://127.0.0.1:8317/healthz` — is the port occupied at all.
-2. If it is: **one** authenticated `GET /v0/management/config`, using the
-   existing key at `~/.config/cliproxyapi/.mgmt-key`
-   (`src/paths.mjs` `CLIPROXY_MANAGEMENT_KEY_PATH`).
+## Old Claude sign-ins in the proxy's folder
 
-That endpoint is the project's already-named handshake
-(`scripts/build-cliproxyapi.sh`, `test/cliproxyapi-pin-compat.test.mjs`) and is
-non-destructive. `/v0/management/usage-queue` is never used for identification:
-its read **consumes** the queue (#400).
+They are in `~/.config/cliproxyapi/auth/`. No Claude profile here uses them once
+every one connects directly. Another app or script you pointed at the proxy
+still can: take the address out there first. If another computer still sends
+Claude through this Mac, update it and let its subscriptions move first.
 
-ModelDeck never walks a list of management endpoints looking for one that
-answers, and it never stores, logs, or displays the key — it is read inside the
-call and dropped.
+For a proxy ModelDeck set up itself, **Settings → General → Managed proxy** lists
+them and can delete one named file per click. ModelDeck keeps no other copy, and
+it does not know whether deleting the file also ends the sign-in at Anthropic. It
+refuses while one of the Claude profiles named above still uses an address on
+this Mac, when the sign-in folder is a link, and when the proxy on the port is
+not ModelDeck's own copy. For an adopted proxy or the person's own, it only shows
+the names.
 
-If the handshake doesn't confirm, the offer still appears, but the copy says
-plainly that ModelDeck could not confirm what is on the port.
+Apart from that one click, the sign-in files belong to CLIProxyAPI alone
+(decision 0006, tripwire `managed-proxy-never-writes-auth`).
 
-## Adoption stops your proxy visibly
+## Keep sending Codex through a proxy
 
-Adopting is one click, and it reports what it did — every time, including when
-it fails.
+The next version has no built-in proxy, so Codex needs your own by then. The
+order matters, because two proxies cannot share the port:
 
-ModelDeck first discovers **how** your proxy is supervised, identifying it by
-**executable**, never by name:
+1. **Settings → General → Managed proxy → Stop Managing.** ModelDeck stops its
+   proxy and shows what your own setup needs. If it took over a proxy of yours,
+   that is the exact command to start it again.
+2. Restart the Mac if something still answers on port 8317.
+3. Start your own CLIProxyAPI with the same folder, `~/.config/cliproxyapi`. The
+   settings and sign-ins never moved.
 
-1. the serving process — the `ps` row whose executable is named `cliproxyapi`;
-2. the LaunchAgent in `~/Library/LaunchAgents` that runs *that exact
-   executable* (ModelDeck's own agents are excluded).
+## Your own proxy
 
-Name matching would be wrong on a real install. The field machine for this
-slice runs both `com.cliproxyapi.server` and `com.cliproxyapi.rebalance-weights`
-— the latter a python job whose label *and* arguments contain "cliproxyapi".
-Matching on the word would have stopped the rebalance cron and left the server
-running.
-
-Then it stops exactly that:
-
-| Supervision | What adoption runs |
-| --- | --- |
-| LaunchAgent | `launchctl bootout gui/<uid>/<label>` |
-| Plain process | one `SIGTERM` to the pid (never `SIGKILL` — ModelDeck did not spawn it) |
-| Neither | **nothing**: adoption refuses and says so |
-
-After the stop, the port is re-probed. A stop that "succeeded" while something
-still answers is reported as a failure and ModelDeck starts **no** proxy of its
-own — two proxies would each drain half the usage queue (#400).
-
-Adoption needs no credential migration by construction (#398): the managed
-instance runs against the same `~/.config/cliproxyapi`, with the same config
-and the same sign-ins. Nothing is copied or moved.
-
-## Coexistence is a stated choice
-
-Declining adoption records **coexist**: ModelDeck keeps reading from the proxy
-you run, exactly as before, and says why the managed-only features are off —
-starting, restarting after a crash, and version pinning stay off while you
-manage it yourself.
-
-That reason lives in **Settings → General → Managed proxy**, in full. On the
-deck it is a single quiet glyph in the header's control row, whose tooltip
-carries the same sentence — never a row of its own. Tim's ruling (#445,
-2026-08-15) amends the surface, not the principle: coexistence is still never
-silent, it just does not tax the deck. `ProxyCoexistNotice` owns that decision
-and TRIPWIRE `coexist-costs-no-deck-row` holds it.
-
-## User-run ops are tolerated (#401a)
-
-Under adoption, ModelDeck manages the proxy's **process and config file** and
-nothing else. Jobs you run around it — notably the **rebalance cron**, which
-edits routing weights in the proxy's auth files that the proxy itself re-reads
-— keep working and are deliberately left alone at 1.0. Management does not own
-them, does not disable them, and does not need to.
-
-Auth files stay CLIProxyAPI's alone: ModelDeck never writes them (#398,
-enforced by the `managed-proxy-never-writes-auth` tripwire from slice C).
-
-## Rollback: Stop Managing
-
-**Settings → General → Managed proxy → Stop Managing** (confirmed) stops
-ModelDeck's proxy and prints the concrete commands your own setup needs:
-
-- adopted a LaunchAgent →
-  `launchctl bootstrap gui/<uid> <plist>` then
-  `launchctl kickstart -k gui/<uid>/<label>`
-- adopted a plain process → the command line that was running
-- nothing was ever adopted → it says there is nothing to restore
-
-The steps are selectable and copyable. Your configuration and sign-ins never
-moved, so nothing else is needed.
-
-## Tripwires
-
-- `adoption-never-silent` (`Issue422AdoptionNeverSilentTripwireTests`) —
-  behavioural: every adoption outcome ends on a visible record naming what was
-  stopped and how; static: `adopt()` has no exit that skips the record, sets no
-  terminal phase of its own, and the stopper is reachable from that one place.
-  Mutation-verified 2026-08-14.
-- `managed-proxy-never-writes-auth` (slice C) still binds this flow: adoption
-  writes nothing.
+ModelDeck keeps reading usage from a proxy you run, and never starts, stops or
+restarts it. It recognizes a proxy by its executable, never by a name that looks
+like one (decision 0010). Jobs you run around it are left alone. ModelDeck does
+not put Claude behind it. If you point Claude at it yourself, ModelDeck leaves
+that address alone, and Settings → Subscriptions says so.

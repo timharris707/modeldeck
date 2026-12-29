@@ -184,3 +184,45 @@ struct DeckWindowCaptureView: NSViewRepresentable {
     func makeNSView(context: Context) -> CaptureView { CaptureView() }
     func updateNSView(_ nsView: CaptureView, context: Context) {}
 }
+
+/// Issue #883: runs `onOpen` each time the deck's window comes on screen. On
+/// macOS 27 `.onAppear` ran for the first open only, because the deck stays
+/// alive while its window is closed. `.task` has the same limit.
+struct DeckOpenObserver: NSViewRepresentable {
+    let onOpen: @MainActor () -> Void
+
+    final class ObserverView: NSView {
+        var onOpen: (@MainActor () -> Void)?
+        private var visibility: NSKeyValueObservation?
+        private var wasVisible = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            wasVisible = false
+            visibility = window?.observe(\.isVisible, options: [.initial]) { [weak self] _, _ in
+                // Opening can flip this more than once, and can run inside
+                // SwiftUI's own update, so look again a turn later.
+                RunLoop.main.perform { MainActor.assumeIsolated { self?.checkVisibility() } }
+            }
+        }
+
+        private func checkVisibility() {
+            let isVisible = window?.isVisible ?? false
+            guard isVisible != wasVisible else { return }
+            wasVisible = isVisible
+            guard isVisible else { return }
+            IconDebugLog.log("deck opened")
+            onOpen?()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onOpen = onOpen
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) { nsView.onOpen = onOpen }
+}

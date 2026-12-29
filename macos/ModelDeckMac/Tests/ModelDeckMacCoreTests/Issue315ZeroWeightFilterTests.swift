@@ -10,10 +10,8 @@ import Testing
 // worst-remaining, Availability Health, row derivation, and change tracking
 // all include hidden accounts). Placeholder names/emails only.
 //
-// Issue #317 repredication: the filter reads the same
-// `proxyWeightPresentation` the badge renders, so a Fable-benched row
-// showing an effective ⑂ 0 now hides too — the toggle may never disagree
-// with the glyph. (#316's live-weight-only judgment failed in the field.)
+// Issue #317: the filter reads the same `proxyWeightPresentation` the badge
+// renders, so the toggle may never disagree with the glyph.
 
 private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
@@ -27,7 +25,6 @@ private func account(
     label: String,
     enabled: Bool = true,
     proxyWeight: Int? = nil,
-    proxyFableExcluded: Bool? = nil,
     proxyPool: String? = nil
 ) -> DeckAccount {
     DeckAccount(
@@ -38,7 +35,6 @@ private func account(
         enabled: enabled,
         isDefault: false,
         proxyWeight: proxyWeight,
-        proxyFableExcluded: proxyFableExcluded,
         proxyPool: proxyPool
     )
 }
@@ -63,10 +59,8 @@ private func snapshot(
 /// - c2: PARKED, live weight 0, and the deck's lowest % — the account the
 ///   filter hides and every functional path must still count
 /// - c3: unrouted (nil weight) — never hidden; nil is not zero
-/// - c4: Fable-benched, live weight 3, displaying its 5-hour window — the
-///   badge renders the EFFECTIVE 0, so since #317 the filter hides it too
-/// - c5: Fable-benched, live weight 2, displaying its GENERAL WEEKLY
-///   window — the badge shows the live 2 (#287), so it stays visible
+/// - c4: parked too, with quota left — hidden as well
+/// - c5: weight 2 — visible
 /// - x1: Codex, weight 0 — hidden in its own column
 private func fixtureState() -> DeckState {
     DeckState(
@@ -74,8 +68,8 @@ private func fixtureState() -> DeckState {
             account("c1", label: "Studio", proxyWeight: 5),
             account("c2", label: "Client", proxyWeight: 0),
             account("c3", label: "Personal"),
-            account("c4", label: "Workshop", proxyWeight: 3, proxyFableExcluded: true),
-            account("c5", label: "Atelier", proxyWeight: 2, proxyFableExcluded: true),
+            account("c4", label: "Workshop", proxyWeight: 0),
+            account("c5", label: "Atelier", proxyWeight: 2),
             account("x1", provider: "codex", label: "Studio", proxyWeight: 0),
         ],
         usage: [
@@ -109,25 +103,9 @@ struct Issue315ZeroWeightFilterTests {
         #expect(!DeckPopoverModel.isHiddenByZeroWeightFilter(
             row(account("c", label: "Unrouted"))),
             "nil weight is absence, not zero — an unrouted subscription stays visible")
-        let benched = account("d", label: "Benched", proxyWeight: 3, proxyFableExcluded: true)
-        let benchedRow = row(benched)
-        #expect(benchedRow.proxyWeightPresentation?.weight == 0,
-                "precondition: this row's badge renders the effective 0")
-        #expect(DeckPopoverModel.isHiddenByZeroWeightFilter(benchedRow),
-            "#317: the row shows ⑂ 0, so the filter must hide it — the toggle may never disagree with the glyph")
         #expect(!DeckPopoverModel.isHiddenByZeroWeightFilter(
             row(account("e", label: "Outside", proxyPool: "absent"))),
             "absent-from-pool renders a glyph-only badge (no number) and stays visible")
-    }
-
-    @Test func benchedRowDisplayingGeneralWeeklyShowsLiveWeightAndStaysVisible() {
-        // The #287 flip side: on its general-weekly window the badge shows
-        // the LIVE weight, so the filter leaves the row alone.
-        let state = fixtureState()
-        let rows = DeckBuilder.rows(state: state, now: now)
-        let c5 = rows.first { $0.id == "c5" }!
-        #expect(c5.proxyWeightPresentation?.weight == 2)
-        #expect(!DeckPopoverModel.isHiddenByZeroWeightFilter(c5))
     }
 
     // MARK: Default + persistence (reshaped by #319: the zero-weight filter

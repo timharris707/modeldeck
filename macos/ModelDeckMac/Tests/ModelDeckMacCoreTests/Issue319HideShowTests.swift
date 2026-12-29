@@ -26,7 +26,6 @@ private func account(
     label: String,
     enabled: Bool = true,
     proxyWeight: Int? = nil,
-    proxyFableExcluded: Bool? = nil
 ) -> DeckAccount {
     DeckAccount(
         id: id,
@@ -36,7 +35,6 @@ private func account(
         enabled: enabled,
         isDefault: false,
         proxyWeight: proxyWeight,
-        proxyFableExcluded: proxyFableExcluded
     )
 }
 
@@ -83,15 +81,15 @@ private func resetsFixture() -> DeckState {
     )
 }
 
-/// The #315 pool fixture shape, for the By-zero-weightings mode: z2 is
-/// parked (live 0), z4 is Fable-benched displaying its effective 0.
+/// The #315 pool fixture shape, for the By-zero-weightings mode: z2
+/// and z4 are parked (weight 0).
 private func poolFixture() -> DeckState {
     DeckState(
         accounts: [
             account("z1", label: "Studio", proxyWeight: 5),
             account("z2", label: "Client", proxyWeight: 0),
             account("z3", label: "Personal"),
-            account("z4", label: "Workshop", proxyWeight: 3, proxyFableExcluded: true),
+            account("z4", label: "Workshop", proxyWeight: 0),
         ],
         usage: [
             snapshot("z1", scope: "5h", remaining: 40, resetsAt: iso(3_600)),

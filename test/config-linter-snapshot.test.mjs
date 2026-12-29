@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
+import { claudePinnedEnvFileContent } from '../src/adapters/claude.mjs';
+import { LEGACY_CLIENT_KEY_HELPER, clientKeyHelperCommand, clientKeyService } from '../src/client-key-helper.mjs';
 import { evaluateConfigLint } from '../src/config-linter.mjs';
 import { classifyLaunchdPrint, collectConfigLintSnapshot } from '../src/config-linter-snapshot.mjs';
 
@@ -86,11 +88,7 @@ function estate(t) {
   const sharedMemory = path.join(paths.sharedScopeDir, 'memory');
   fs.mkdirSync(sharedMemory, { recursive: true, mode: 0o700 });
   for (const name of ['a', 'b']) fs.symlinkSync(sharedMemory, path.join(paths.claudeProfilesDir, name, 'memory'));
-  fs.writeFileSync(paths.claudeShellEnvFile, [
-    `export CLAUDE_CONFIG_DIR='${path.join(paths.claudeProfilesDir, 'a')}'`,
-    `export CLAUDE_SECURESTORAGE_CONFIG_DIR='${path.join(paths.claudeProfilesDir, 'a')}'`,
-    '',
-  ].join('\n'), { mode: 0o600 });
+  fs.writeFileSync(paths.claudeShellEnvFile, claudePinnedEnvFileContent(path.join(paths.claudeProfilesDir, 'a')), { mode: 0o600 });
 
   const store = new Store(':memory:');
   const claudeA = store.saveAccount({ provider: 'claude', label: 'Claude A', identity: 'claude-a@example.invalid', profileRef: path.join(paths.claudeProfilesDir, 'a') });
@@ -180,6 +178,67 @@ test('MD-L03 keeps URL credentials and query values out of snapshots and finding
   for (const forbidden of ['placeholder-user', 'placeholder-password', 'placeholder-query', '/path']) {
     assert.ok(!serialized.includes(forbidden), forbidden);
   }
+});
+
+test('TRIPWIRE claude-direct-no-findings: the settings ModelDeck writes to connect Claude directly raise nothing', async (t) => {
+  const data = estate(t);
+  const settings = path.join(data.paths.claudeProfilesDir, 'a', 'settings.json');
+  const direct = { ANTHROPIC_BASE_URL: 'https://api.anthropic.com', ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '' };
+  for (const version of ['2.1.223', '2.1.356', '99.0.0']) {
+    data.service.toolProbeCache.value.tools.claude.version = version;
+    fs.writeFileSync(settings, JSON.stringify({ model: 'opus', env: { ...direct, OWN_SETTING: '1' } }), { mode: 0o600 });
+    assert.deepEqual(evaluateConfigLint(await collectConfigLintSnapshot(data.collectOptions)), [], version);
+  }
+  // Only the exact address and the empty values are quiet.
+  for (const [change, ruleId] of [
+    [{ ANTHROPIC_API_KEY: 'placeholder' }, 'MD-L02'],
+    [{ ANTHROPIC_AUTH_TOKEN: 'placeholder' }, 'MD-L02'],
+    [{ ANTHROPIC_BASE_URL: 'http://api.anthropic.com' }, 'MD-L03'],
+    [{ ANTHROPIC_BASE_URL: 'https://api.anthropic.com.example.invalid' }, 'MD-L03'],
+    [{ ANTHROPIC_BASE_URL: 'https://api.anthropic.com/placeholder-path' }, 'MD-L03'],
+  ]) {
+    fs.writeFileSync(settings, JSON.stringify({ env: { ...direct, ...change } }), { mode: 0o600 });
+    const findings = evaluateConfigLint(await collectConfigLintSnapshot(data.collectOptions));
+    assert.deepEqual(findings.map((finding) => finding.ruleId), [ruleId], JSON.stringify(change));
+    assert.ok(!JSON.stringify(findings).includes('placeholder'));
+  }
+});
+
+test('a profile is called ModelDeck\'s own only when address and key setting are exactly what ModelDeck wrote', async (t) => {
+  const data = estate(t);
+  const settings = path.join(data.paths.claudeProfilesDir, 'a', 'settings.json');
+  const account = data.accounts.claudeA;
+  const recorded = 'placeholder-recorded-helper-must-not-surface';
+  const old = 'http://127.0.0.1:8317';
+  const lint = async (value, metadata = {}) => {
+    data.store.saveAccount({ ...account, metadata: { ...account.metadata, ...metadata } });
+    fs.writeFileSync(settings, JSON.stringify(value), { mode: 0o600 });
+    const snapshot = await collectConfigLintSnapshot(data.collectOptions);
+    assert.ok(!JSON.stringify(snapshot).includes('must-not-surface'));
+    return evaluateConfigLint(snapshot).filter((finding) => /MD-L0[13]/.test(finding.ruleId))
+      .map((finding) => /^Sign in to this subscription/.test(finding.suggestedFix));
+  };
+  const record = { clientKeyHelper: { helper: recorded, writtenAt: '2026-12-01T00:00:00.000Z' } };
+  const ours = [true, true];
+  const own = [false, false];
+  assert.deepEqual(await lint({ apiKeyHelper: LEGACY_CLIENT_KEY_HELPER, env: { ANTHROPIC_BASE_URL: old } }), ours);
+  assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: old } }, record), ours);
+  assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: old } }), own, 'no record, not ours');
+  assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: `${old}/` } }, record), own, 'not the exact address');
+  assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: 'https://gateway.example.invalid' } }, record), own);
+  assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: old, ANTHROPIC_AUTH_TOKEN: 'x' } }, record), own, 'a credential of the person\'s own');
+  if (process.platform === 'darwin') {
+    const ownId = clientKeyHelperCommand(clientKeyService(account.id));
+    const otherId = clientKeyHelperCommand(clientKeyService(data.accounts.claudeB.id));
+    assert.deepEqual(await lint({ apiKeyHelper: ownId, env: { ANTHROPIC_BASE_URL: old } }), ours);
+    assert.deepEqual(await lint({ apiKeyHelper: otherId, env: { ANTHROPIC_BASE_URL: old } }), ours, 'the subscription was added again');
+    assert.deepEqual(await lint({ apiKeyHelper: `${ownId}; printf x`, env: { ANTHROPIC_BASE_URL: old } }), own, 'whole strings only');
+  }
+  // After the move the same values are the person's own, unless an older
+  // ModelDeck wrote them again later.
+  const routed = { apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: old } };
+  assert.deepEqual(await lint(routed, { ...record, claudeDirect: { movedAt: '2026-12-02T00:00:00.000Z' } }), own);
+  assert.deepEqual(await lint(routed, { ...record, claudeDirect: { movedAt: '2026-11-30T00:00:00.000Z' } }), ours);
 });
 
 test('registered profile symlinks never permit child reads outside managed roots', async (t) => {

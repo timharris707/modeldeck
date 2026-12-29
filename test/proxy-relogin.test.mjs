@@ -29,7 +29,6 @@ import {
 } from '../src/proxy-relogin.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLAUDE_EMAIL = 'relogin-fixture@example.invalid';
 const CODEX_ACCOUNT_ID = 'acct-relogin-fixture';
 
 // ---------------------------------------------------------------------------
@@ -107,11 +106,11 @@ test('TRIPWIRE relogin-never-touches-auth-files — a whole flow, driven end to 
   const data = await fixture(t, { proxyReloginFetch: stubProxy() });
   const before = treeSnapshot(data.root);
 
-  const start = await data.service.startProxyRelogin(data.claude.id);
+  const start = await data.service.startProxyRelogin(data.codex.id);
   assert.equal(start.phase, 'awaiting-browser');
-  assert.equal((await data.service.proxyReloginState(data.claude.id)).phase, 'awaiting-browser');
+  assert.equal((await data.service.proxyReloginState(data.codex.id)).phase, 'awaiting-browser');
   data.proxy.status = 'ok';
-  assert.equal((await data.service.proxyReloginState(data.claude.id)).phase, 'succeeded');
+  assert.equal((await data.service.proxyReloginState(data.codex.id)).phase, 'succeeded');
   await data.service.accountsWithAuthState();
 
   // A credential ModelDeck did not write cannot be a credential ModelDeck
@@ -139,7 +138,7 @@ test('the loopback guard refuses any management URL that is not local HTTP', () 
 });
 
 test('availability says WHY it is unavailable, never just no', () => {
-  const base = { provider: 'claude', baseUrl: 'http://127.0.0.1:8317', managementKeyPresent: true };
+  const base = { provider: 'codex', baseUrl: 'http://127.0.0.1:8317', managementKeyPresent: true };
   assert.deepEqual(decideProxyReloginAvailability(base), { available: true, reason: null });
 
   const noKey = decideProxyReloginAvailability({ ...base, managementKeyPresent: false });
@@ -152,10 +151,10 @@ test('availability says WHY it is unavailable, never just no', () => {
   assert.equal(remote.available, false);
   assert.match(remote.reason, /not a local address/);
 
-  for (const provider of ['gemini', undefined, 'constructor']) {
+  for (const provider of ['claude', 'gemini', undefined, 'constructor']) {
     const other = decideProxyReloginAvailability({ ...base, provider });
     assert.equal(other.available, false);
-    assert.match(other.reason, /Claude and Codex/);
+    assert.match(other.reason, /Codex subscriptions only/);
   }
 });
 
@@ -285,23 +284,26 @@ test('credential health keeps disabled separate and lets a healthy sibling win',
   assert.equal(proxyCredentialHealthOf({ status: 'unknown', disabled: false, unavailable: false }), null);
 
   const health = proxyCredentialHealthFromAuthFiles([
-    { provider: 'claude', email: 'a@x.invalid', status: 'error', statusMessage: 'unauthorized', disabled: false, unavailable: true },
-    { provider: 'claude', email: 'a@x.invalid', status: 'active', statusMessage: '', disabled: false, unavailable: false },
-    { provider: 'claude', email: 'b@x.invalid', status: 'error', statusMessage: 'unauthorized', disabled: false, unavailable: true },
+    { provider: 'codex', codexAccountId: 'acct-1', status: 'error', statusMessage: 'unauthorized', disabled: false, unavailable: true },
     { provider: 'codex', codexAccountId: 'acct-1', status: 'active', statusMessage: '', disabled: false, unavailable: false },
+    { provider: 'codex', codexAccountId: 'acct-2', status: 'error', statusMessage: 'unauthorized', disabled: false, unavailable: true },
     { provider: 'codex', codexAccountId: null, status: 'error', statusMessage: 'x', disabled: false, unavailable: true },
+    { provider: 'claude', email: 'a@x.invalid', status: 'error', statusMessage: 'unauthorized', disabled: false, unavailable: true },
   ]);
   // A stale file left behind by an earlier login must not condemn an
-  // identity whose live file still serves traffic.
-  assert.deepEqual(health.byClaudeEmail.get('a@x.invalid'), { health: 'ok', detail: null });
-  assert.deepEqual(health.byClaudeEmail.get('b@x.invalid'), { health: 'error', detail: 'unauthorized' });
-  assert.deepEqual(health.byCodexAccountId.get('acct-1'), { health: 'ok', detail: null });
-  assert.equal(health.byCodexAccountId.size, 1);
+  // identity whose live file still serves traffic. A Claude file left in the
+  // folder says nothing about any subscription.
+  assert.deepEqual(health, {
+    byCodexAccountId: new Map([
+      ['acct-1', { health: 'ok', detail: null }],
+      ['acct-2', { health: 'error', detail: 'unauthorized' }],
+    ]),
+  });
 });
 
 const HEALTH_NOW = Date.parse('2030-01-02T05:00:00Z');
 const RATE_LIMITED_AUTH_FILE = {
-  provider: 'claude', email: CLAUDE_EMAIL,
+  provider: 'codex', id_token: { chatgpt_account_id: CODEX_ACCOUNT_ID },
   unavailable: true, status: 'error', status_message: '',
   next_retry_after: '2030-01-01T21:50:00-08:00',
 };
@@ -310,7 +312,7 @@ test('TRIPWIRE proxy-rate-limit-resting — a future retry is resting and carrie
   const entries = assertProxyAuthFilesShape({ files: [RATE_LIMITED_AUTH_FILE] });
   assert.equal(proxyCredentialHealthOf(entries[0], HEALTH_NOW), 'resting');
   const health = proxyCredentialHealthFromAuthFiles(entries, HEALTH_NOW);
-  assert.deepEqual(health.byClaudeEmail.get(CLAUDE_EMAIL), {
+  assert.deepEqual(health.byCodexAccountId.get(CODEX_ACCOUNT_ID), {
     health: 'resting', detail: '2030-01-02T05:50:00.000Z',
   });
   for (const overrides of [
@@ -345,7 +347,7 @@ test('TRIPWIRE proxy-rate-limit-bad-token — unauthorized or expired credential
   ]) {
     const entries = assertProxyAuthFilesShape({ files: [{ ...RATE_LIMITED_AUTH_FILE, status_message }] });
     assert.equal(proxyCredentialHealthOf(entries[0], HEALTH_NOW), 'error', status_message);
-    assert.deepEqual(proxyCredentialHealthFromAuthFiles(entries, HEALTH_NOW).byClaudeEmail.get(CLAUDE_EMAIL), {
+    assert.deepEqual(proxyCredentialHealthFromAuthFiles(entries, HEALTH_NOW).byCodexAccountId.get(CODEX_ACCOUNT_ID), {
       health: 'error', detail: status_message,
     });
   }
@@ -357,20 +359,11 @@ test('TRIPWIRE proxy-rate-limit-bad-token — unauthorized or expired credential
   }
 });
 
-test('resting preserves healthy-wins for both providers and never replaces a disabled or active verdict', () => {
-  for (const identity of [
-    { provider: 'claude', email: CLAUDE_EMAIL },
-    { provider: 'codex', id_token: { chatgpt_account_id: CODEX_ACCOUNT_ID } },
-  ]) {
-    const resting = { ...RATE_LIMITED_AUTH_FILE, ...identity };
-    const healthy = { ...resting, status: 'active', unavailable: false };
-    for (const files of [[resting, healthy], [healthy, resting]]) {
-      const entries = assertProxyAuthFilesShape({ files });
-      const health = proxyCredentialHealthFromAuthFiles(entries, HEALTH_NOW);
-      const record = identity.provider === 'claude'
-        ? health.byClaudeEmail.get(CLAUDE_EMAIL) : health.byCodexAccountId.get(CODEX_ACCOUNT_ID);
-      assert.deepEqual(record, { health: 'ok', detail: null });
-    }
+test('resting preserves healthy-wins and never replaces a disabled or active verdict', () => {
+  const healthy = { ...RATE_LIMITED_AUTH_FILE, status: 'active', unavailable: false };
+  for (const files of [[RATE_LIMITED_AUTH_FILE, healthy], [healthy, RATE_LIMITED_AUTH_FILE]]) {
+    const health = proxyCredentialHealthFromAuthFiles(assertProxyAuthFilesShape({ files }), HEALTH_NOW);
+    assert.deepEqual(health.byCodexAccountId.get(CODEX_ACCOUNT_ID), { health: 'ok', detail: null });
   }
   for (const overrides of [{ disabled: true }, { status: 'disabled' }]) {
     const [entry] = assertProxyAuthFilesShape({ files: [{ ...RATE_LIMITED_AUTH_FILE, ...overrides }] });
@@ -409,15 +402,15 @@ test('the driver asks the proxy to own the callback port, and reads the key fres
   fs.writeFileSync(keyPath, 'first-key\n', { mode: 0o600 });
 
   const { fetcher, calls } = recordingFetch([
-    jsonResponse({ status: 'ok', url: 'https://claude.ai/oauth/authorize', state: 'st-1' }),
+    jsonResponse({ status: 'ok', url: 'https://auth.openai.com/oauth/authorize', state: 'st-1' }),
     jsonResponse({ status: 'wait' }),
   ]);
   const driver = new ProxyReloginDriver({ baseUrl: 'http://127.0.0.1:8317', managementKeyPath: keyPath, fetcher });
 
-  assert.deepEqual(await driver.start('claude'), { url: 'https://claude.ai/oauth/authorize', state: 'st-1' });
+  assert.deepEqual(await driver.start('codex'), { url: 'https://auth.openai.com/oauth/authorize', state: 'st-1' });
   // is_webui=1 is the whole no-terminal guarantee: it makes the PROXY bind
   // the provider's fixed callback port and complete its own exchange.
-  assert.equal(calls[0].url, 'http://127.0.0.1:8317/v0/management/anthropic-auth-url?is_webui=1');
+  assert.equal(calls[0].url, 'http://127.0.0.1:8317/v0/management/codex-auth-url?is_webui=1');
   assert.equal(calls[0].init.headers.Authorization, 'Bearer first-key');
   assert.equal(calls[0].init.redirect, 'error');
 
@@ -464,7 +457,7 @@ test('the driver reports transport failures as reason codes and never reads an e
 
   const keyless = new ProxyReloginDriver({ managementKeyPath: null, fetcher: async () => jsonResponse({}) });
   assert.equal(await keyless.managementKeyPresent(), false);
-  await assert.rejects(() => keyless.start('claude'), (error) => error.reason === 'no-key');
+  await assert.rejects(() => keyless.start('codex'), (error) => error.reason === 'no-key');
 
   const empty = path.join(root, 'empty-key');
   fs.writeFileSync(empty, '   ', { mode: 0o600 });
@@ -484,11 +477,8 @@ test('the driver reports transport failures as reason codes and never reads an e
   await assert.rejects(() => wrongProvider.cancel(''), (error) => error.reason === 'bad-state');
 });
 
-test('both pooled providers map to their own upstream login route', () => {
-  assert.deepEqual(PROXY_RELOGIN_AUTH_URL_PATHS, {
-    claude: '/v0/management/anthropic-auth-url',
-    codex: '/v0/management/codex-auth-url',
-  });
+test('Codex is the only provider with an upstream login route', () => {
+  assert.deepEqual(PROXY_RELOGIN_AUTH_URL_PATHS, { codex: '/v0/management/codex-auth-url' });
 });
 
 // ---------------------------------------------------------------------------
@@ -525,19 +515,13 @@ async function fixture(t, serviceOptions = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-relogin-svc-'));
   const claudeProfilesDir = path.join(root, 'claude-profiles');
   const codexProfilesDir = path.join(root, 'codex-profiles');
-  const claudeHome = path.join(claudeProfilesDir, 'work');
   const codexHome = path.join(codexProfilesDir, 'work');
   const cliproxyAuthDir = path.join(root, 'cliproxy-auth');
-  for (const directory of [claudeProfilesDir, codexProfilesDir, claudeHome, codexHome, cliproxyAuthDir]) {
+  for (const directory of [claudeProfilesDir, codexProfilesDir, codexHome, cliproxyAuthDir]) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   }
   const managementKeyPath = path.join(root, '.mgmt-key');
   fs.writeFileSync(managementKeyPath, 'fixture-key', { mode: 0o600 });
-  fs.writeFileSync(
-    path.join(cliproxyAuthDir, 'claude-fixture.json'),
-    JSON.stringify({ type: 'claude', email: CLAUDE_EMAIL, weight: 5, access_token: 'placeholder-not-a-credential' }),
-    { mode: 0o600 },
-  );
   fs.writeFileSync(
     path.join(cliproxyAuthDir, 'codex-fixture.json'),
     JSON.stringify({ type: 'codex', account_id: CODEX_ACCOUNT_ID, weight: 3, access_token: 'placeholder-not-a-credential' }),
@@ -545,9 +529,6 @@ async function fixture(t, serviceOptions = {}) {
   );
 
   const store = new Store(':memory:');
-  const claude = store.saveAccount({
-    provider: 'claude', label: 'Pool Claude', identity: CLAUDE_EMAIL, profileRef: claudeHome, isDefault: true,
-  });
   const codex = store.saveAccount({
     provider: 'codex', label: 'Pool Codex', identity: '', profileRef: codexHome, isDefault: true,
   });
@@ -572,7 +553,7 @@ async function fixture(t, serviceOptions = {}) {
   service.codexAccountIdentifiers.set(codex.id, CODEX_ACCOUNT_ID);
   t.after(async () => { await service.stopAutoRefresh(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return {
-    root, store, service, claude, codex, managementKeyPath, cliproxyAuthDir,
+    root, store, service, codex, managementKeyPath, cliproxyAuthDir,
     proxy: fetcher.state,
     advance: (ms) => { now += ms; },
   };
@@ -581,7 +562,7 @@ async function fixture(t, serviceOptions = {}) {
 test('a re-login runs start → wait → success, and the success is visible as restored health', async (t) => {
   const proxy = stubProxy({
     authFiles: [{
-      name: 'claude-fixture.json', provider: 'claude', email: CLAUDE_EMAIL,
+      name: 'codex-fixture.json', provider: 'codex', id_token: { chatgpt_account_id: CODEX_ACCOUNT_ID },
       status: 'error', status_message: 'unauthorized', unavailable: true, disabled: false,
     }],
   });
@@ -589,53 +570,47 @@ test('a re-login runs start → wait → success, and the success is visible as 
 
   // Before: the proxy's own verdict marks this member broken, and the FIX is
   // offered because a management key exists.
-  const [before] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.claude.id);
+  const [before] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.codex.id);
   assert.equal(before.proxyPool, 'member');
   assert.equal(before.proxyCredential, 'error');
   assert.equal(before.proxyCredentialDetail, 'unauthorized');
   assert.deepEqual(before.proxyRelogin, { available: true });
 
-  const start = await data.service.startProxyRelogin(data.claude.id);
+  const start = await data.service.startProxyRelogin(data.codex.id);
   assert.equal(start.phase, 'awaiting-browser');
-  assert.equal(start.provider, 'claude');
+  assert.equal(start.provider, 'codex');
   // The authorize URL is handed to the app ONCE so it can open a browser.
   assert.equal(start.url, 'https://provider.invalid/authorize');
-  assert.ok(proxy.state.calls.some((call) => call.startsWith('/v0/management/anthropic-auth-url?is_webui=1')));
+  assert.ok(proxy.state.calls.some((call) => call.startsWith('/v0/management/codex-auth-url?is_webui=1')));
 
-  const waiting = await data.service.proxyReloginState(data.claude.id);
+  const waiting = await data.service.proxyReloginState(data.codex.id);
   assert.equal(waiting.phase, 'awaiting-browser');
   assert.equal(waiting.url, undefined, 'the poll never repeats the authorize URL');
 
   // The proxy completes its own exchange and writes its own auth file.
   proxy.state.status = 'ok';
   proxy.state.authFiles = [{
-    name: 'claude-fixture.json', provider: 'claude', email: CLAUDE_EMAIL,
+    name: 'codex-fixture.json', provider: 'codex', id_token: { chatgpt_account_id: CODEX_ACCOUNT_ID },
     status: 'active', status_message: '', unavailable: false, disabled: false,
   }];
-  const done = await data.service.proxyReloginState(data.claude.id);
+  const done = await data.service.proxyReloginState(data.codex.id);
   assert.equal(done.phase, 'succeeded');
   assert.equal(done.detail, undefined);
 
   // THE RECOVERY SIGNAL (#395's detector clears on this): health flips back
   // on the very next state read, without waiting for the cache to age out.
-  const [after] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.claude.id);
+  const [after] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.codex.id);
   assert.equal(after.proxyCredential, 'ok');
   assert.equal(after.proxyCredentialDetail, undefined);
 });
 
-test('TRIPWIRE proxy-rate-limit-account-payload — both providers carry resting and the reset time unchanged', async (t) => {
-  const proxy = stubProxy({ authFiles: [
-    RATE_LIMITED_AUTH_FILE,
-    { ...RATE_LIMITED_AUTH_FILE, provider: 'codex', id_token: { chatgpt_account_id: CODEX_ACCOUNT_ID } },
-  ] });
+test('TRIPWIRE proxy-rate-limit-account-payload — the account carries resting and the reset time unchanged', async (t) => {
+  const proxy = stubProxy({ authFiles: [RATE_LIMITED_AUTH_FILE] });
   const data = await fixture(t, { proxyReloginFetch: proxy, proxyReloginNow: () => HEALTH_NOW });
-  const accounts = await data.service.accountsWithAuthState();
-  for (const id of [data.claude.id, data.codex.id]) {
-    const account = accounts.find((entry) => entry.id === id);
-    assert.equal(account.proxyPool, 'member');
-    assert.equal(account.proxyCredential, 'resting');
-    assert.equal(account.proxyCredentialDetail, '2030-01-02T05:50:00.000Z');
-  }
+  const account = (await data.service.accountsWithAuthState()).find((entry) => entry.id === data.codex.id);
+  assert.equal(account.proxyPool, 'member');
+  assert.equal(account.proxyCredential, 'resting');
+  assert.equal(account.proxyCredentialDetail, '2030-01-02T05:50:00.000Z');
 });
 
 test('TRIPWIRE proxy-rate-limit-reset-is-not-sign-in — automatic recovery never records a credential repair', async (t) => {
@@ -653,58 +628,44 @@ test('TRIPWIRE proxy-rate-limit-reset-is-not-sign-in — automatic recovery neve
     now += 1_000;
     proxy.state.authFiles = [{ ...RATE_LIMITED_AUTH_FILE, status: 'active', unavailable: false }];
     await data.service.proxyCredentialHealth({ force: true });
-    assert.equal(data.service.proxyCredentialRepairedAt(data.claude), null,
+    assert.equal(data.service.proxyCredentialRepairedAt(data.codex), null,
       'ending a rate-limit rest must not claim somebody signed in');
   }
 });
 
-test('a Codex member is repaired through the codex login route', async (t) => {
-  const proxy = stubProxy({
-    authFiles: [{
-      name: 'codex-fixture.json', provider: 'codex', status: 'error', status_message: 'unauthorized',
-      unavailable: true, disabled: false, id_token: { chatgpt_account_id: CODEX_ACCOUNT_ID },
-    }],
-  });
-  const data = await fixture(t, { proxyReloginFetch: proxy });
-  const [before] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.codex.id);
-  assert.equal(before.proxyCredential, 'error');
-  await data.service.startProxyRelogin(data.codex.id);
-  assert.ok(proxy.state.calls.some((call) => call.startsWith('/v0/management/codex-auth-url?is_webui=1')));
-});
-
 test('the proxy’s own failure reason is relayed, not replaced with a guess', async (t) => {
   const data = await fixture(t);
-  await data.service.startProxyRelogin(data.claude.id);
+  await data.service.startProxyRelogin(data.codex.id);
   data.proxy.status = 'error';
   data.proxy.error = 'Failed to exchange authorization code for tokens';
-  const failed = await data.service.proxyReloginState(data.claude.id);
+  const failed = await data.service.proxyReloginState(data.codex.id);
   assert.equal(failed.phase, 'failed');
   assert.match(failed.detail, /Failed to exchange authorization code for tokens/);
   // Settled stays settled, even if the proxy's answer changes underneath.
   data.proxy.status = 'ok';
-  assert.equal((await data.service.proxyReloginState(data.claude.id)).phase, 'failed');
+  assert.equal((await data.service.proxyReloginState(data.codex.id)).phase, 'failed');
 });
 
 test('a sign-in nobody finishes expires instead of waiting forever', async (t) => {
   const data = await fixture(t);
-  await data.service.startProxyRelogin(data.claude.id);
+  await data.service.startProxyRelogin(data.codex.id);
   // The proxy's own callback waiter gives up at five minutes.
   data.advance(5 * 60_000);
-  const expired = await data.service.proxyReloginState(data.claude.id);
+  const expired = await data.service.proxyReloginState(data.codex.id);
   assert.equal(expired.phase, 'failed');
   assert.match(expired.detail, /not finished in time/);
   // And a new attempt is allowed immediately afterwards.
-  assert.equal((await data.service.startProxyRelogin(data.claude.id)).phase, 'awaiting-browser');
+  assert.equal((await data.service.startProxyRelogin(data.codex.id)).phase, 'awaiting-browser');
 });
 
 test('cancelling asks the proxy to drop its own session, and refuses when there is none', async (t) => {
   const data = await fixture(t);
   await assert.rejects(
-    () => data.service.cancelProxyRelogin(data.claude.id),
+    () => data.service.cancelProxyRelogin(data.codex.id),
     (error) => error.statusCode === 409 && /no sign-in in progress/.test(error.message),
   );
-  await data.service.startProxyRelogin(data.claude.id);
-  const cancelled = await data.service.cancelProxyRelogin(data.claude.id);
+  await data.service.startProxyRelogin(data.codex.id);
+  const cancelled = await data.service.cancelProxyRelogin(data.codex.id);
   assert.equal(cancelled.phase, 'cancelled');
   assert.equal(cancelled.cancelledUpstream, true);
   assert.ok(data.proxy.calls.some((call) => call.startsWith('/v0/management/oauth-session?state=')));
@@ -712,9 +673,9 @@ test('cancelling asks the proxy to drop its own session, and refuses when there 
 
 test('two sign-ins for one account cannot run at once', async (t) => {
   const data = await fixture(t);
-  await data.service.startProxyRelogin(data.claude.id);
+  await data.service.startProxyRelogin(data.codex.id);
   await assert.rejects(
-    () => data.service.startProxyRelogin(data.claude.id),
+    () => data.service.startProxyRelogin(data.codex.id),
     (error) => error.statusCode === 409 && /already in progress/.test(error.message),
   );
 });
@@ -744,13 +705,13 @@ test('TRIPWIRE proxy-relogin-start-round-trip-overlap — concurrent starts reac
   fetcher.state = inner.state;
   const data = await fixture(t, { proxyReloginFetch: fetcher });
 
-  const first = data.service.startProxyRelogin(data.claude.id);
+  const first = data.service.startProxyRelogin(data.codex.id);
   // Do not infer overlap from invocation order: each caller first awaits an
   // independent management-key read. Wait until the first proxy request is
   // verifiably held open, then issue the competing start inside that window.
   await entered;
   await assert.rejects(
-    () => data.service.startProxyRelogin(data.claude.id),
+    () => data.service.startProxyRelogin(data.codex.id),
     (error) => error.statusCode === 409 && /already in progress/.test(error.message),
   );
   assert.equal(authUrlCalls, 1);
@@ -763,33 +724,33 @@ test('a start the proxy refuses fails honestly instead of pretending to wait', a
   const proxy = stubProxy({ startFailure: 404 });
   const data = await fixture(t, { proxyReloginFetch: proxy });
   await assert.rejects(
-    () => data.service.startProxyRelogin(data.claude.id),
+    () => data.service.startProxyRelogin(data.codex.id),
     (error) => error.statusCode === 502 && /remote management turned off/.test(error.message),
   );
   // No phantom session is left behind.
-  assert.equal((await data.service.proxyReloginState(data.claude.id)).phase, 'idle');
+  assert.equal((await data.service.proxyReloginState(data.codex.id)).phase, 'idle');
 });
 
 test('without a management key the repair is unavailable WITH the reason, never a silent no', async (t) => {
   const data = await fixture(t, { cliproxyManagementKeyPath: null });
-  const [account] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.claude.id);
+  const [account] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.codex.id);
   assert.equal(account.proxyPool, 'member');
   // Health is unknown without a key, so nothing is claimed about it.
   assert.equal(account.proxyCredential, undefined);
   assert.equal(account.proxyRelogin.available, false);
   assert.match(account.proxyRelogin.reason, /no management key/);
   await assert.rejects(
-    () => data.service.startProxyRelogin(data.claude.id),
+    () => data.service.startProxyRelogin(data.codex.id),
     (error) => error.statusCode === 409 && /no management key/.test(error.message),
   );
-  const idle = await data.service.proxyReloginState(data.claude.id);
+  const idle = await data.service.proxyReloginState(data.codex.id);
   assert.equal(idle.phase, 'idle');
   assert.equal(idle.available, false);
 });
 
 test('a machine with no CLIProxyAPI pool renders nothing at all', async (t) => {
   const data = await fixture(t, { cliproxyAuthDir: null });
-  const [account] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.claude.id);
+  const [account] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.codex.id);
   assert.equal(account.proxyPool, undefined);
   assert.equal(account.proxyRelogin, undefined);
   assert.equal(account.proxyCredential, undefined);
@@ -797,7 +758,7 @@ test('a machine with no CLIProxyAPI pool renders nothing at all', async (t) => {
 
 test('an unreachable proxy leaves health unknown rather than declaring every member broken', async (t) => {
   const data = await fixture(t, { proxyReloginFetch: async () => { throw new Error('ECONNREFUSED'); } });
-  const [account] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.claude.id);
+  const [account] = (await data.service.accountsWithAuthState()).filter((a) => a.id === data.codex.id);
   assert.equal(account.proxyPool, 'member');
   assert.equal(account.proxyCredential, undefined);
   // The repair itself is still offered — it is exactly what a user whose

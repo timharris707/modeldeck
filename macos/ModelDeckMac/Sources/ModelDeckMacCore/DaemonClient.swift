@@ -242,6 +242,33 @@ public struct DaemonClient: Sendable {
         let _: Ack = try await send(request)
     }
 
+    /// `GET /api/proxy-claude-signins`: the Claude sign-ins left in the
+    /// proxy's folder, by file name and email.
+    public func proxyClaudeSignins() async throws -> [ProxyClaudeSignin] {
+        let envelope: ProxyClaudeSigninsEnvelope = try await get("/api/proxy-claude-signins")
+        return envelope.signins
+    }
+
+    /// `POST /api/proxy-claude-signins/delete`: deletes that one file for
+    /// good and returns what is left. The daemon re-reads the file first and
+    /// refuses unless it is still this sign-in.
+    public func deleteProxyClaudeSignin(
+        _ signin: ProxyClaudeSignin,
+        choice: ManagedProxyOnboardingChoice
+    ) async throws -> [ProxyClaudeSignin] {
+        var request = try await authorizedRequest(
+            method: "POST",
+            pathComponents: ["api", "proxy-claude-signins", "delete"]
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // The email goes as an explicit null when the file names none.
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "file": signin.file, "email": signin.email ?? NSNull(), "choice": choice.rawValue,
+        ] as [String: Any])
+        let envelope: ProxyClaudeSigninsEnvelope = try await send(request)
+        return envelope.signins
+    }
+
     /// `POST /api/client-keys/report` — the hash→profile mapping for every
     /// key-enabled Claude profile (#520, design §2.1). Full-state and
     /// idempotent: the daemon applies it in one transaction as a complete
@@ -273,43 +300,6 @@ public struct DaemonClient: Sendable {
             applied: envelope.clientKeys?.applied ?? true,
             generation: envelope.clientKeys?.generation ?? report.generation
         )
-    }
-
-    /// `POST /api/accounts/:id/client-key-helper` — the daemon half of the
-    /// legacy→per-profile migration (#522): it repoints `settings.json` and
-    /// the pinned shell env at this profile's own Keychain item. The daemon
-    /// refuses unless `configWriteVerified` says the consented `api-keys`
-    /// append (#521) already landed, because a helper pointing at a key the
-    /// proxy's list does not carry would 401 every request. No key material
-    /// crosses this call — only the fact that the config write succeeded.
-    @discardableResult
-    public func wireClientKeyHelper(
-        accountID: String,
-        configWriteVerified: Bool
-    ) async throws -> ClientKeyHelperWiring {
-        struct Envelope: Decodable { var clientKeyHelper: ClientKeyHelperWiring }
-        struct Body: Encodable { var configWriteVerified: Bool }
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "accounts", accountID, "client-key-helper"]
-        )
-        // The write queues on the daemon's GLOBAL Claude activation lock,
-        // which another account's renewal can hold for up to 60s, then adds a
-        // Keychain presence probe (its own 5s budget) and two file writes.
-        // Same budget as setProxyRouting: with the 5s default the client
-        // abandons a migration the daemon still completes, and the app's
-        // wiring state disagrees with the daemon's record.
-        //
-        // A client-side timeout is not a verdict either way. The migration is
-        // resumable and its state is authoritative daemon-side, so callers
-        // reconcile with `clientKeyHelperWiring(accountID:)` rather than
-        // treating the throw as "it failed" — a re-run of a genuinely
-        // finished migration reports state without rewriting anything.
-        request.timeoutInterval = 120
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(Body(configWriteVerified: configWriteVerified))
-        let envelope: Envelope = try await send(request)
-        return envelope.clientKeyHelper
     }
 
     /// `POST /api/codex-profiles/migrate` — run the deferred Codex profile
@@ -344,18 +334,6 @@ public struct DaemonClient: Sendable {
                 status: 200
             )
         }
-    }
-
-    /// `GET /api/accounts/:id/client-key-helper` — read-only wiring state,
-    /// including a migration that stopped between its two files.
-    public func clientKeyHelperWiring(accountID: String) async throws -> ClientKeyHelperWiring {
-        struct Envelope: Decodable { var clientKeyHelper: ClientKeyHelperWiring }
-        let request = try await authorizedRequest(
-            method: "GET",
-            pathComponents: ["api", "accounts", accountID, "client-key-helper"]
-        )
-        let envelope: Envelope = try await send(request)
-        return envelope.clientKeyHelper
     }
 
     /// `POST /api/accounts/:id/activate` — switch the account's provider to
@@ -521,7 +499,7 @@ public struct DaemonClient: Sendable {
         return envelope.renew
     }
 
-    // MARK: - Proxy pool + session routing (issue #279)
+    // MARK: - Proxy pool (issue #279)
 
     /// `POST /api/accounts/:id/proxy-pool/join` — asks the daemon to spawn
     /// the proxy's own login for this account's provider. The browser OAuth
@@ -542,21 +520,20 @@ public struct DaemonClient: Sendable {
         return try await send(request)
     }
 
-    /// `POST /api/accounts/:id/proxy-routing/{wire|unwire}` — adds or
-    /// removes the proxy base URL + Keychain-pointer apiKeyHelper in the
-    /// profile's own settings.json (atomic daemon-side, reversible, #263
-    /// renewal-safe). Returns the daemon's re-read routing truth.
-    public func setProxyRouting(accountID: String, enabled: Bool) async throws -> ProxyRoutingState {
+    /// `POST /api/accounts/:id/proxy-routing/unwire` — take a Claude
+    /// subscription off a proxy address so its new sessions connect directly.
+    public func connectDirectly(accountID: String) async throws {
+        struct Reply: Decodable {}
         var request = try await authorizedRequest(
             method: "POST",
-            pathComponents: ["api", "accounts", accountID, "proxy-routing", enabled ? "wire" : "unwire"]
+            pathComponents: ["api", "accounts", accountID, "proxy-routing", "unwire"]
         )
         // Adversarial review M5: the write queues on the daemon's GLOBAL
         // Claude activation lock, which a renewal of another account can
         // hold for up to 60s — 30 timed the client out while the daemon was
         // still legitimately queued. 60s lock hold + the write + margin.
         request.timeoutInterval = 120
-        return try await send(request)
+        let _: Reply = try await send(request)
     }
 
     // MARK: - In-app credential repair (issue #396)
@@ -868,6 +845,10 @@ private struct DaemonErrorBody: Decodable {
 extension DaemonClient: AccountActivating {}
 
 extension DaemonClient: ManagedProxyReporting {}
+
+private struct ProxyClaudeSigninsEnvelope: Decodable { var signins: [ProxyClaudeSignin] }
+
+extension DaemonClient: ProxyClaudeSigninServing {}
 
 extension DaemonClient: CodexProfilesMigrating {}
 

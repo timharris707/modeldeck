@@ -77,8 +77,10 @@ try {
     const key = readSecretFile(file);
     if (key) restore(key);
     // Said out loud, not skipped quietly (Codex review of #814): without it
-    // this machine's Claude profiles send no key the local proxy accepts.
-    else console.error(`No ${file}: this machine's Claude profiles have no key for the local proxy. Install one with pool-client-keys.mjs, or add their key to api-keys by hand.`);
+    // a Claude profile that still uses the proxy sends no key it accepts.
+    else if (state.accounts.some((account) => account.provider === 'claude' && account.cliproxyRouted && account.helperRouted)) {
+      console.error(`No ${file}: a Claude profile here still goes through the local proxy and has no key for it. Sign in to it so ModelDeck can connect it directly, or add its key to api-keys by hand.`);
+    }
   }
   for (const account of state.accounts.filter((account) => account.provider === 'codex')) {
     const id = typeof account.id === 'string' && /^[a-z0-9-]{1,128}$/.test(account.id) ? account.id : 'unknown';

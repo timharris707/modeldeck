@@ -1,30 +1,26 @@
 import Foundation
 import Observation
 
-// Issue #279 — the UI half of proxy pool management. Two independent
-// per-account dimensions (Tim's model, never conflated): POOL MEMBERSHIP
-// (the credential serves pooled traffic) and SESSION ROUTING (the profile's
-// own sessions go through the proxy). The daemon owns every mutation; this
-// model asks, renders progress, and relays decided outcomes calmly — the
-// AccountRenewModel / AccountSignInModel presentation pattern, one shared
-// instance so Settings and any future surface can never diverge.
+// Issue #279 — the UI half of proxy pool management: whether a subscription's
+// credential serves pooled traffic, and the button that adds it. Claude is
+// never in the pool; its row speaks only when ModelDeck could not take it off
+// a proxy address by itself, and then offers "Connect directly". The daemon
+// owns every mutation; this model asks, renders progress, and relays decided
+// outcomes calmly — the AccountRenewModel / AccountSignInModel presentation
+// pattern, one shared instance so Settings and any future surface can never
+// diverge.
 //
 // The #149/#174 discipline end to end: on a machine without the proxy the
 // daemon omits `proxyPool` entirely and `presentation(for:)` returns nil —
-// the UI renders NOTHING anywhere.
-//
-// Issue #784 review: on a Mac that uses the pool on another machine the
-// daemon omits `proxyPool` too, because membership is the host's business.
-// Session routing is still this Mac's — its sessions reach the pool through
-// the forwarder on 127.0.0.1:8317 — so in remote role the row is built from
-// the routing fields alone, and says nothing about membership.
+// the UI renders NOTHING anywhere. A Mac that uses the pool on another
+// machine (#784) says nothing about membership: that is the host's business.
 
 /// Daemon seam for the proxy-pool ops; `DaemonClient` conforms, tests stub.
 public protocol ProxyPoolManaging: Sendable {
     /// `POST /api/accounts/:id/proxy-pool/join`.
     func joinProxyPool(accountID: String) async throws -> ProxyPoolJoin
-    /// `POST /api/accounts/:id/proxy-routing/{wire|unwire}`.
-    func setProxyRouting(accountID: String, enabled: Bool) async throws -> ProxyRoutingState
+    /// `POST /api/accounts/:id/proxy-routing/unwire`.
+    func connectDirectly(accountID: String) async throws
 }
 
 extension DaemonClient: ProxyPoolManaging {}
@@ -33,79 +29,52 @@ extension DaemonClient: ProxyPoolManaging {}
 /// Every sentence a confirmation dialog speaks lives here, tested — Tim's
 /// "ask each time" rule means these are product copy, not view scratch.
 public enum ProxyPool {
-    /// The row's quiet status text, or nil when the daemon reported no pool
-    /// on this machine (render nothing — the #149/#174 discipline).
-    /// Membership leads; the routing dimension follows for Claude accounts
-    /// (the daemon reports routing for Claude only).
-    public static func statusText(for account: DeckAccount, role: ProxyRole = .host) -> String? {
-        guard role == .host else {
-            // Remote role: routing alone (Claude only — the daemon reports
-            // routing for Claude only). Never "In pool".
-            guard let routed = account.proxyRouted else { return nil }
-            return routed ? "Routed" : "Not routed"
+    /// The row's quiet status text, or nil when there is nothing to say
+    /// (render nothing — the #149/#174 discipline). `proxyNotNeeded` is
+    /// `ManagedProxyModel.Phase.notNeeded`: ModelDeck's own proxy is not running
+    /// and won't be started, so there is no pool to be outside of and a join
+    /// could only fail.
+    public static func statusText(
+        for account: DeckAccount, role: ProxyRole = .host, proxyNotNeeded: Bool = false
+    ) -> String? {
+        switch account.proxyMove {
+        case .ownAddress: return ownAddressText(inTheWay: account.proxyMoveInTheWay)
+        case .unreadable: return unreadableText
+        default: break
         }
-        guard let pool = account.proxyPool?.lowercased(),
-              pool == "member" || pool == "absent" else { return nil }
-        guard pool == "member" else {
-            // "Not in pool" plain, per the issue's enumerated strings: for an
-            // account the proxy doesn't have, "not routed" is the expected
-            // half of the same fact and adding it is noise. Routed-but-absent
-            // is NOT expected, though — that combination is exactly the kind
-            // of setup-order accident #279 exists to surface, so it is said.
-            return account.proxyRouted == true ? "Not in pool · routed" : "Not in pool"
+        guard role == .host else { return nil }
+        switch account.proxyPool?.lowercased() {
+        case "member": return "In pool"
+        case "absent": return proxyNotNeeded ? nil : "Not in pool"
+        default: return nil
         }
-        guard let routed = account.proxyRouted else { return "In pool" }
-        return "In pool · \(routed ? "routed" : "not routed")"
     }
 
-    /// The row's single quiet action, if any: join when absent from the
-    /// pool; route when a member Claude account's own sessions don't go
-    /// through the proxy yet. Never both at once — join is the prerequisite
-    /// story, and a row with two buttons stops being quiet.
+    /// The row's single quiet action, if any.
     public enum Action: Equatable, Sendable {
         case join
-        case route
+        case connectDirectly
     }
 
-    public static func action(for account: DeckAccount, role: ProxyRole = .host) -> Action? {
-        guard role == .host else {
-            // Remote role: never a join (that happens on the host), and
-            // routing needs no membership here.
-            return account.provider == "claude" && account.proxyRouted == false ? .route : nil
-        }
-        guard let pool = account.proxyPool?.lowercased() else { return nil }
-        if pool == "absent" { return .join }
-        guard pool == "member" else { return nil }
-        if account.provider == "claude", account.proxyRouted == false { return .route }
-        return nil
+    public static func action(
+        for account: DeckAccount, role: ProxyRole = .host, proxyNotNeeded: Bool = false
+    ) -> Action? {
+        if account.proxyMove == .ownAddress { return account.proxyMoveInTheWay.isEmpty ? .connectDirectly : nil }
+        return role == .host && !proxyNotNeeded && account.proxyPool?.lowercased() == "absent" ? .join : nil
     }
 
-    /// Whether the row's ⋯ menu offers the quiet unroute item — routed
-    /// Claude accounts only (routing is the reversible dimension the user
-    /// may want back off; leaving the pool is not ModelDeck's operation).
-    public static func offersUnroute(for account: DeckAccount, role: ProxyRole = .host) -> Bool {
-        // CodeRabbit (PR #285): the SAME recognized-pool gate `statusText`
-        // and `action` use. A non-nil check alone let an unknown future
-        // value ("quarantined") offer the item while the line itself
-        // rendered nothing.
-        // Lowercased like statusText/action (CodeRabbit, PR #285): a
-        // "Member" from a future daemon must gate identically everywhere.
-        // Issue #784 review: off the pool host there is no membership to
-        // gate on, and Stop routing is the remote Mac's rollback.
-        if role == .host {
-            guard let pool = account.proxyPool?.lowercased(), pool == "member" || pool == "absent" else { return false }
-        }
-        guard account.provider == "claude" else { return false }
-        // Adversarial review M4: `proxyRouted` is presence-only daemon-side
-        // (ANY `ANTHROPIC_BASE_URL`), so keying the offer off it invited a
-        // corporate-gateway profile to "Stop routing sessions…" — and taking
-        // that offer deletes the user's own config. When the daemon reports
-        // the loopback-verified `cliproxyRouted`, that fact decides; the
-        // presence-only fallback applies ONLY when the field is absent (an
-        // older daemon that cannot tell the two apart).
-        if let cliproxyRouted = account.cliproxyRouted { return cliproxyRouted }
-        return account.proxyRouted == true
+    /// Claude rows ModelDeck left as they were, and why.
+    public static let ownAddressText = "Uses an address on this Mac that ModelDeck didn't set"
+    /// The daemon refuses while the person's own key is in the settings, so
+    /// the row names it instead of offering a button that cannot work.
+    private static func ownAddressText(inTheWay settings: [String]) -> String {
+        guard !settings.isEmpty else { return ownAddressText }
+        let names = settings.map { $0.hasPrefix("env.") ? String($0.dropFirst(4)) : $0 }
+        return ownAddressText + ". To connect it directly, take \(names.joined(separator: " and ")) "
+            + "out of its settings.json first."
     }
+    /// Also for a file it can read and not safely change, such as a link.
+    public static let unreadableText = "ModelDeck couldn't change this subscription's settings.json, so it left it as it was"
 
     // MARK: - Confirmation sentences (Tim: "ask each time")
 
@@ -116,20 +85,16 @@ public enum ProxyPool {
             + "subscription to its pool. Nothing changes until that sign-in completes."
     }
 
-    public static func routeConfirmation(label: String) -> String {
-        "New \(label) sessions will go through the local proxy. "
-            + "Running sessions are never touched, and this is reversible here."
-    }
-
-    public static func unrouteConfirmation(label: String) -> String {
-        "New \(label) sessions will stop going through the local proxy and use "
-            + "the subscription directly again. Running sessions are never touched."
+    public static func connectDirectlyConfirmation(label: String) -> String {
+        "New \(label) sessions will stop using that address and connect straight "
+            + "to Claude. Sessions you have open switch over too, so this subscription "
+            + "needs its own Claude sign-in."
     }
 
     // MARK: - Progress + outcome copy
 
     public static let joinWaitingText = "Waiting for browser sign-in…"
-    public static let routingProgressText = "Updating session routing…"
+    public static let connectingDirectlyText = "Updating settings…"
     /// Honest cancel-wait outcome: the daemon keeps watching server-side, so
     /// a finished sign-in still lands on its own — say exactly that.
     /// The cancel control's forward-looking tooltip. Distinct from
@@ -175,8 +140,8 @@ public struct ProxyPoolRowPresentation: Equatable, Sendable {
     public enum Display: Equatable, Sendable {
         /// The join is in flight; the browser holds the next step.
         case joinWaiting
-        /// A routing write is in flight.
-        case routing
+        /// The settings write is in flight.
+        case connectingDirectly
         /// A finished outcome (join success, cancelled wait) until dismissed.
         case note(String)
         /// A daemon refusal/failure (its sanitized message verbatim).
@@ -187,17 +152,13 @@ public struct ProxyPoolRowPresentation: Equatable, Sendable {
         case quiet
     }
 
-    /// "In pool · routed" / "In pool · not routed" / "Not in pool" (+ the
-    /// membership-only form for Codex).
+    /// "In pool" / "Not in pool", or why a Claude row was left alone.
     public var statusText: String
     public var display: Display
-    /// Whether the ⋯ menu offers "Stop routing sessions…".
-    public var offersUnroute: Bool
 
-    public init(statusText: String, display: Display, offersUnroute: Bool) {
+    public init(statusText: String, display: Display) {
         self.statusText = statusText
         self.display = display
-        self.offersUnroute = offersUnroute
     }
 }
 
@@ -210,7 +171,7 @@ public struct ProxyPoolRowPresentation: Equatable, Sendable {
 public final class ProxyPoolModel: ObservableObject {
     public enum Phase: Equatable, Sendable {
         case joining
-        case routing
+        case connectingDirectly
     }
 
     @Published public private(set) var phases: [String: Phase] = [:]
@@ -222,6 +183,9 @@ public final class ProxyPoolModel: ObservableObject {
     /// Fresh daemon state after a settled attempt; the app pushes it into
     /// `MenuBarStatusModel.apply(deckState:)` like every other mutation.
     public var onStateChanged: ((DeckState) -> Void)?
+    /// The account a person just connected directly. The deck does not need to
+    /// tell them about their own click.
+    public var onConnectedDirectly: ((String) -> Void)?
 
     private let manager: any ProxyPoolManaging
     private let stateProvider: any DeckStateProviding
@@ -243,8 +207,10 @@ public final class ProxyPoolModel: ObservableObject {
     /// reported no pool on this machine AND no attempt state is held (a
     /// late failure note must still answer even if the pool key flickers).
     /// `role` is the pool role of the state `account` came from (#784).
-    public func presentation(for account: DeckAccount, role: ProxyRole = .host) -> ProxyPoolRowPresentation? {
-        let status = ProxyPool.statusText(for: account, role: role)
+    public func presentation(
+        for account: DeckAccount, role: ProxyRole = .host, proxyNotNeeded: Bool = false
+    ) -> ProxyPoolRowPresentation? {
+        let status = ProxyPool.statusText(for: account, role: role, proxyNotNeeded: proxyNotNeeded)
         let phase = phases[account.id]
         let note = notes[account.id]
         let error = errors[account.id]
@@ -252,17 +218,16 @@ public final class ProxyPoolModel: ObservableObject {
         let display: ProxyPoolRowPresentation.Display
         switch phase {
         case .joining: display = .joinWaiting
-        case .routing: display = .routing
+        case .connectingDirectly: display = .connectingDirectly
         case nil:
             if let error { display = .error(error) }
             else if let note { display = .note(note) }
-            else if let action = ProxyPool.action(for: account, role: role) { display = .action(action) }
+            else if let action = ProxyPool.action(for: account, role: role, proxyNotNeeded: proxyNotNeeded) { display = .action(action) }
             else { display = .quiet }
         }
         return ProxyPoolRowPresentation(
             statusText: status ?? "",
-            display: display,
-            offersUnroute: phase == nil && ProxyPool.offersUnroute(for: account, role: role)
+            display: display
         )
     }
 
@@ -331,23 +296,24 @@ public final class ProxyPoolModel: ObservableObject {
         notes[accountID] = ProxyPool.joinWaitStoppedText
     }
 
-    /// Wire (or unwire) session routing for this account, after the view's
-    /// confirmation. The daemon refuses with 409 while a renewal/activation
-    /// is in flight; the message renders verbatim.
-    public func setRouting(account: DeckAccount, enabled: Bool) async {
+    /// Take this Claude subscription off the address its settings point at,
+    /// after the view's confirmation. The daemon refuses with 409 while a
+    /// renewal/activation is in flight; the message renders verbatim.
+    public func connectDirectly(account: DeckAccount) async {
         guard phases[account.id] == nil else { return }
-        phases[account.id] = .routing
+        phases[account.id] = .connectingDirectly
         notes[account.id] = nil
         errors[account.id] = nil
         do {
-            _ = try await manager.setProxyRouting(accountID: account.id, enabled: enabled)
+            try await manager.connectDirectly(accountID: account.id)
             phases[account.id] = nil
+            onConnectedDirectly?(account.id)
         } catch {
             phases[account.id] = nil
             errors[account.id] = SettingsSyncModel.message(for: error)
         }
         // Either way, re-read state: the status line renders the daemon's
-        // re-read truth (routed flags), never an optimistic echo.
+        // re-read truth, never an optimistic echo.
         await refreshState(accountID: account.id)
     }
 

@@ -22,7 +22,6 @@ private func account(
     provider: String = "claude",
     label: String,
     proxyWeight: Int? = nil,
-    proxyFableExcluded: Bool? = nil
 ) -> DeckAccount {
     DeckAccount(
         id: id,
@@ -32,7 +31,6 @@ private func account(
         enabled: true,
         isDefault: false,
         proxyWeight: proxyWeight,
-        proxyFableExcluded: proxyFableExcluded
     )
 }
 
@@ -116,7 +114,7 @@ struct Issue321NoOpCalloutTests {
         #expect(DeckPopoverModel.eyeNoOpCalloutCopy(for: .byRemaining)
             == "No subscriptions are hidden by your 5% remaining and 24-hour renewal filters.")
         #expect(DeckPopoverModel.eyeNoOpCalloutCopy(for: .byZeroWeightings)
-            == "No subscriptions are at zero weight right now.")
+            == "No subscriptions are at zero weight right now. Claude has no weights, so it never hides this way.")
     }
 
     // MARK: The no-op predicate, per mode
@@ -229,7 +227,7 @@ struct Issue321NoOpCalloutTests {
         let zeroModel = DeckPopoverModel(defaults: freshDefaults())
         zeroModel.hideMode = .byZeroWeightings
         zeroModel.toggleHideShowSystemFromEye(state: poolAllRouted(), now: now)
-        #expect(zeroModel.eyeCalloutText == "No subscriptions are at zero weight right now.")
+        #expect(zeroModel.eyeCalloutText == "No subscriptions are at zero weight right now. Claude has no weights, so it never hides this way.")
     }
 
     @Test func aClickThatChangesRowsNeverShowsTheCallout() {

@@ -4,8 +4,19 @@ ModelDeck switches two separate pieces of Claude state. The `~/.claude`
 symlink selects the profile home. On env-keyed Claude Code releases,
 `CLAUDE_SECURESTORAGE_CONFIG_DIR` tells Claude Code to select the Keychain
 entry scoped to that profile's real path. Claude Code itself creates and
-manages those entries; ModelDeck never reads, copies, or writes credential
-values.
+manages those entries. ModelDeck never writes one and never renews a token
+itself.
+
+It does read them, for one purpose: to show usage, the daemon opens a profile's
+saved sign-in (the Keychain entry, or `.credentials.json` in the profile), asks
+Anthropic for the percentages with it, and keeps no copy. Bringing an existing
+Claude folder into ModelDeck copies that folder on the same Mac, which can
+include a sign-in file.
+
+ModelDeck sets Claude up with the profile's own sign-in and nothing else: no
+proxy address and no proxy key (decision 0047). A profile an older version routed
+is moved once its own sign-in is shown to work. A different email in that sign-in
+stops the move, and the card says whose it is.
 
 ## The historical 2.1.216 credential transition (issues #99 and #300)
 
@@ -104,14 +115,49 @@ silently with only the post-flip half (silent amnesia; verified on CLI
 
 The fix pins new sessions at the shell layer. At every account activation
 the daemon atomically rewrites
-`~/Library/Application Support/ModelDeck/claude-env.sh` exporting **both**
-`CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR` to the **same
-string**: the active profile's resolved real path taken from ModelDeck's
-records at activation time (never a launch-time readlink, which would race a
-flip). It also runs `launchctl setenv` for the same pair so GUI-launched
-apps inherit the pin. The two variables must never diverge — a
-secure-storage scope pointing at a different profile would make a session
-store transcripts under one profile while authenticating as another.
+`~/Library/Application Support/ModelDeck/claude-env.sh` exporting
+`CLAUDE_CONFIG_DIR`: the active profile's resolved real path taken from
+ModelDeck's records at activation time (never a launch-time readlink, which
+would race a flip). It also runs `launchctl setenv` for it so GUI-launched
+apps inherit the pin.
+
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` is not set in either place since 1.1.31. A
+new pin clears an old value; a window pinned before the update keeps it until it
+is closed. Up to 1.1.30 it carried the same string. Claude Code
+takes the sign-in from that variable when it is set, else from
+`CLAUDE_CONFIG_DIR`, so the pair behaves like the folder alone until something
+names another folder: an app that gives each account its own
+`CLAUDE_CONFIG_DIR`, or `CLAUDE_CONFIG_DIR=<other> claude` in a terminal, then
+showed the other account and spent the active one. Measured 2026-12-29 on
+2.1.216, 2.1.240, 2.1.280, 2.1.330 and 2.1.356 with made-up sign-ins, no network
+and a stand-in for `security`; folders A and B:
+
+| variables | saved sign-in it asks for |
+|---|---|
+| `CLAUDE_CONFIG_DIR`=B | B's |
+| `CLAUDE_CONFIG_DIR`=B, `CLAUDE_SECURESTORAGE_CONFIG_DIR`=A | A's |
+| `CLAUDE_CONFIG_DIR`=A | A's |
+| both A | A's |
+| `CLAUDE_CONFIG_DIR`=`~/.claude`, a link to A | one for the path `~/.claude`, not A's |
+
+The last row is new for a window that used to have the pair. The Keychain item is
+named after the text of the path, and a link is not followed. So leave the
+variable out to run on the active subscription, or name the real folder.
+
+A process ModelDeck starts itself (sign-in, renewal, `modeldeck launch`) still
+gets both, always the same string.
+
+A terminal app hands every new window the environment it was opened with, so
+an inherited launchd pin would keep all of them on the profile that was active
+back then. A second launchd variable, `MODELDECK_LAUNCHD_CLAUDE_PIN`, repeats
+the path to mark such a pin as inherited: `claude-env.sh` replaces it in a new
+window, and leaves it alone in shells a running session starts. bash and fish
+windows do not read that file and keep the pin of the app they run in. An
+active profile that was moved off the proxy (decision 0047) gets both
+again at every daemon start, because launchd forgets them on a restart. If you
+set `CLAUDE_CONFIG_DIR` yourself for one app's or project's terminals, set
+`MODELDECK_LAUNCHD_CLAUDE_PIN` to an empty string next to it, or a new window
+can take your setting for an inherited one.
 
 What is protected:
 
@@ -168,11 +214,6 @@ What is NOT protected:
 - Pinned sessions read `<configDir>/.claude.json` instead of the shared
   `~/.claude.json`, so project trust, MCP approvals, and history no longer
   cross profiles — intended isolation, but expect one-time re-prompts.
-- GUI-launch pinning is best-effort: `launchctl setenv` cannot set the two
-  variables atomically, so a GUI app spawned in the instant between the two
-  adjacent calls could observe a mixed pair. Accepted deliberately — a real
-  fix needs a different launch mechanism; terminal sessions source the
-  atomically written (temp + rename) env file and are unaffected.
 - `claude service install` refuses a non-default config dir.
 
 Run `scripts/install-shell-env.sh` once. It idempotently adds a marked block

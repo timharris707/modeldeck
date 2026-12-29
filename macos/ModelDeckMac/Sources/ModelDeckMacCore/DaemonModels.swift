@@ -92,11 +92,6 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// an account the proxy doesn't route, or an old daemon omits it and
     /// nothing renders.
     public var proxyWeight: Int?
-    /// Issue #272: true when the proxy benches this account for the Fable
-    /// family (`excluded-models` on its auth file) — `proxyWeight` then
-    /// routes only OTHER models, and the deck's Fable view must not present
-    /// it as Fable routing. Absent everywhere the exclusion doesn't apply.
-    public var proxyFableExcluded: Bool?
     /// Issue #279: CLIProxyAPI pool membership — "member" / "absent".
     /// Emitted ONLY when a real pool exists on this machine (auth dir
     /// configured, readable, non-empty); a machine without the proxy omits
@@ -104,20 +99,6 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// #149/#174 discipline). Decoded shape-tolerantly — an unexpected type
     /// reads as absent-key, never a failed account decode.
     public var proxyPool: String?
-    /// Issue #279: whether this Claude profile's OWN sessions route through
-    /// the proxy (`env.ANTHROPIC_BASE_URL` present in its settings). A
-    /// separate dimension from pool membership — any combination is legal.
-    /// Claude only; Codex accounts and old daemons omit it.
-    public var proxyRouted: Bool?
-    /// Adversarial review M4: whether the profile's `ANTHROPIC_BASE_URL`
-    /// was verified to point at the LOCAL CLIProxyAPI (loopback), not just
-    /// any base URL — `proxyRouted` above is presence-only, so a corporate
-    /// gateway also reads as routed. Optional: an older daemon omits it and
-    /// the unroute offer falls back to the presence-only fact.
-    public var cliproxyRouted: Bool?
-    /// Issue #279: whether the profile authenticates via an `apiKeyHelper`
-    /// (the #263 Keychain-pointer route). Claude only, same skew contract.
-    public var helperRouted: Bool?
     /// Issue #396: CLIProxyAPI's OWN verdict on this pool member's
     /// credential — "ok" / "error" / "disabled" / "resting". Emitted only for members,
     /// and only when the proxy's management API could actually be asked; a
@@ -132,6 +113,24 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// non-local proxy address, or an unsupported provider). Emitted only
     /// where a pool exists at all.
     public var proxyRelogin: ProxyReloginCapability?
+    /// Where this Claude subscription stands in the move off the proxy.
+    /// Absent for one that never used it, for every other provider, and on an
+    /// older daemon.
+    public var proxyMove: ProxyMove?
+    /// With `.wrongLogin`, the email the subscription is signed in as.
+    public var proxyMoveSignedInAs: String?
+    /// With `.ownAddress`, the settings ModelDeck will not take out, such as
+    /// `env.ANTHROPIC_AUTH_TOKEN`. Empty when there are none, or on an older
+    /// daemon.
+    public var proxyMoveInTheWay: [String]
+
+    public enum ProxyMove: String, Codable, Sendable {
+        case moved
+        case signin
+        case wrongLogin = "wrong-login"
+        case ownAddress = "own-address"
+        case unreadable
+    }
 
     public init(
         id: String,
@@ -150,14 +149,13 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         claudeStatusline: ClaudeStatuslineOptIn? = nil,
         renew: AccountRenewCapability? = nil,
         proxyWeight: Int? = nil,
-        proxyFableExcluded: Bool? = nil,
         proxyPool: String? = nil,
-        proxyRouted: Bool? = nil,
-        cliproxyRouted: Bool? = nil,
-        helperRouted: Bool? = nil,
         proxyCredential: String? = nil,
         proxyCredentialDetail: String? = nil,
-        proxyRelogin: ProxyReloginCapability? = nil
+        proxyRelogin: ProxyReloginCapability? = nil,
+        proxyMove: ProxyMove? = nil,
+        proxyMoveSignedInAs: String? = nil,
+        proxyMoveInTheWay: [String] = []
     ) {
         self.id = id
         self.provider = provider
@@ -175,28 +173,26 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         self.claudeStatusline = claudeStatusline
         self.renew = renew
         self.proxyWeight = proxyWeight
-        self.proxyFableExcluded = proxyFableExcluded
         self.proxyPool = proxyPool
-        self.proxyRouted = proxyRouted
-        self.cliproxyRouted = cliproxyRouted
-        self.helperRouted = helperRouted
         self.proxyCredential = proxyCredential
         self.proxyCredentialDetail = proxyCredentialDetail
         self.proxyRelogin = proxyRelogin
+        self.proxyMove = proxyMove
+        self.proxyMoveSignedInAs = proxyMoveSignedInAs
+        self.proxyMoveInTheWay = proxyMoveInTheWay
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, provider, label, identity, purpose, color, profileRef
         case enabled, isDefault, metadata, authState, lastRefreshError
         case signinReason, claudeStatusline, renew
-        case proxyWeight, proxyFableExcluded
-        case proxyPool, proxyRouted, cliproxyRouted, helperRouted
+        case proxyWeight, proxyPool
         case proxyCredential, proxyCredentialDetail, proxyRelogin
+        case proxyMove, proxyMoveSignedInAs, proxyMoveInTheWay
     }
 
     /// Custom decode, byte-compatible with the synthesized one for every
-    /// pre-#279 field; only the #279 additions (and M4's `cliproxyRouted`,
-    /// same skew contract) use the shape-tolerant
+    /// pre-#279 field; the later proxy fields use the shape-tolerant
     /// `try?` pattern (`AccountRenewAttempt` policy) so an unexpected type
     /// there can never fail the whole account decode on an old daemon.
     public init(from decoder: Decoder) throws {
@@ -216,12 +212,13 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         self.signinReason = try container.decodeIfPresent(String.self, forKey: .signinReason)
         self.claudeStatusline = try container.decodeIfPresent(ClaudeStatuslineOptIn.self, forKey: .claudeStatusline)
         self.renew = try container.decodeIfPresent(AccountRenewCapability.self, forKey: .renew)
+        self.proxyMove = (try? container.decodeIfPresent(ProxyMove.self, forKey: .proxyMove)) ?? nil
+        self.proxyMoveSignedInAs = (try? container.decodeIfPresent(String.self, forKey: .proxyMoveSignedInAs)) ?? nil
+        self.proxyMoveInTheWay = (try? container.decodeIfPresent([String].self, forKey: .proxyMoveInTheWay)) ?? []
+        // Claude is never in a proxy pool, whatever an older daemon says.
+        guard provider != "claude" else { return }
         self.proxyWeight = try container.decodeIfPresent(Int.self, forKey: .proxyWeight)
-        self.proxyFableExcluded = try container.decodeIfPresent(Bool.self, forKey: .proxyFableExcluded)
         self.proxyPool = (try? container.decodeIfPresent(String.self, forKey: .proxyPool)) ?? nil
-        self.proxyRouted = (try? container.decodeIfPresent(Bool.self, forKey: .proxyRouted)) ?? nil
-        self.cliproxyRouted = (try? container.decodeIfPresent(Bool.self, forKey: .cliproxyRouted)) ?? nil
-        self.helperRouted = (try? container.decodeIfPresent(Bool.self, forKey: .helperRouted)) ?? nil
         // Issue #396, same shape-tolerant contract: an older daemon omits
         // these entirely and no repair affordance renders anywhere.
         self.proxyCredential = (try? container.decodeIfPresent(String.self, forKey: .proxyCredential)) ?? nil
@@ -247,8 +244,10 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// (#724). Any other reason, or none at all (old daemon), keeps the
     /// alarming "Sign in again" verbatim as the conservative default.
     /// Reason-based, never activation-based: an ACTIVE account with an expired
-    /// token is idle too.
+    /// token is idle too. One that cannot leave the proxy without a person
+    /// signing in says so here too, so Settings agrees with the card.
     public var healthChip: ToolProbe.HealthChip {
+        if needsSignInToLeaveProxy { return .signInAgain }
         switch authState {
         case "ok": return .healthy
         case "signin-required":
@@ -259,6 +258,12 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
             return .idleSignIn
         default: return .unknown
         }
+    }
+
+    /// This subscription still goes through the old proxy, and only a person
+    /// signing in can change that.
+    public var needsSignInToLeaveProxy: Bool {
+        (proxyMove == .signin || proxyMove == .wrongLogin) && !keychainAccessDenied
     }
 
     /// Issue #98: macOS refused the daemon's read of this account's
@@ -1145,6 +1150,52 @@ public struct DeckProxyHub: Codable, Equatable, Sendable {
     }
 }
 
+/// `/api/state.managedProxy` (decision 0047): whether anything still needs
+/// ModelDeck's own proxy, and the facts Settings words. A missing field, from
+/// an older daemon or one it cannot read, reads as unknown.
+public struct DeckManagedProxy: Codable, Equatable, Sendable {
+    public var needed: Bool?
+    /// Whether the proxy holds sign-ins or API keys other than Claude
+    /// sign-ins; nil when the daemon could not tell.
+    public var otherThanClaude: Bool?
+    /// Claude folders on this Mac that still go through a local proxy.
+    public var claudeStillUsing: [String]
+    /// Claude folders whose settings could not be read, so they may.
+    public var claudeUnreadable: [String]
+    /// How many Claude sign-in files the proxy's folder holds.
+    public var claudeSignins: Int
+    /// Keys handed to other computers or tools that still work.
+    public var clientKeys: Int
+
+    public init(
+        needed: Bool? = nil,
+        otherThanClaude: Bool? = nil,
+        claudeStillUsing: [String] = [],
+        claudeUnreadable: [String] = [],
+        claudeSignins: Int = 0,
+        clientKeys: Int = 0
+    ) {
+        self.needed = needed
+        self.otherThanClaude = otherThanClaude
+        self.claudeStillUsing = claudeStillUsing
+        self.claudeUnreadable = claudeUnreadable
+        self.claudeSignins = claudeSignins
+        self.clientKeys = clientKeys
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            needed: try? container.decodeIfPresent(Bool.self, forKey: .needed),
+            otherThanClaude: try? container.decodeIfPresent(Bool.self, forKey: .otherThanClaude),
+            claudeStillUsing: (try? container.decodeIfPresent([String].self, forKey: .claudeStillUsing)) ?? [],
+            claudeUnreadable: (try? container.decodeIfPresent([String].self, forKey: .claudeUnreadable)) ?? [],
+            claudeSignins: (try? container.decodeIfPresent(Int.self, forKey: .claudeSignins)) ?? 0,
+            clientKeys: (try? container.decodeIfPresent(Int.self, forKey: .clientKeys)) ?? 0
+        )
+    }
+}
+
 /// `GET /api/state` — only the slices Phase 3 needs. The daemon also returns
 /// `projects` and `launches`; they are ignored here and picked up in Phase 4+.
 public struct DeckState: Codable, Equatable, Sendable {
@@ -1190,6 +1241,8 @@ public struct DeckState: Codable, Equatable, Sendable {
     public var proxy: DeckProxyStatus?
     /// Issue #868: page cards this Mac has no account for.
     public var pageCards: [DeckPageCard]
+    /// Decision 0047: read `needed` through `managedProxyNeeded`.
+    public var managedProxy: DeckManagedProxy?
 
     public init(
         accounts: [DeckAccount] = [],
@@ -1204,8 +1257,10 @@ public struct DeckState: Codable, Equatable, Sendable {
         managed: [String: Bool]? = nil,
         managementBlocked: [String: String]? = nil,
         proxy: DeckProxyStatus? = nil,
-        pageCards: [DeckPageCard] = []
+        pageCards: [DeckPageCard] = [],
+        managedProxy: DeckManagedProxy? = nil
     ) {
+        self.managedProxy = managedProxy
         self.pageCards = pageCards
         self.managed = managed
         self.managementBlocked = managementBlocked
@@ -1223,7 +1278,7 @@ public struct DeckState: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case managed, managementBlocked, accounts, usage, activation, scheduler, daemon, memberBlackout, modelDrop, sharedScope
-        case codexProfilesMigration, proxy, pageCards
+        case codexProfilesMigration, proxy, pageCards, managedProxy
     }
 
     public init(from decoder: Decoder) throws {
@@ -1236,6 +1291,8 @@ public struct DeckState: Codable, Equatable, Sendable {
         self.scheduler = try? container.decodeIfPresent(DeckScheduler.self, forKey: .scheduler)
         self.daemon = try? container.decodeIfPresent(DeckDaemonRuntime.self, forKey: .daemon)
         self.memberBlackout = try? container.decodeIfPresent(MemberBlackoutStatus.self, forKey: .memberBlackout)
+        // An older daemon still raises these for Claude, which has no pool sign-in to repair.
+        self.memberBlackout?.alerts.removeAll { $0.provider == "claude" }
         self.modelDrop = try? container.decodeIfPresent(ModelDropStatus.self, forKey: .modelDrop)
         self.sharedScope = try? container.decodeIfPresent(SharedScopeStatus.self, forKey: .sharedScope)
         self.codexProfilesMigration = try? container.decodeIfPresent(
@@ -1244,11 +1301,15 @@ public struct DeckState: Codable, Equatable, Sendable {
         )
         self.proxy = try? container.decodeIfPresent(DeckProxyStatus.self, forKey: .proxy)
         self.pageCards = (try? container.decodeIfPresent([DeckPageCard].self, forKey: .pageCards)) ?? []
+        self.managedProxy = try? container.decodeIfPresent(DeckManagedProxy.self, forKey: .managedProxy)
     }
 
     /// Issue #784: a daemon that omits `proxy` (pre-#784), or sends a block
     /// without a readable role, reads as `.host`, today's behaviour.
     public var proxyRole: ProxyRole { proxy?.role ?? .host }
+
+    /// Decision 0047: a daemon that does not say is taken as "needed".
+    public var managedProxyNeeded: Bool { managedProxy?.needed ?? true }
 
     public func isManaged(_ provider: DeckProvider) -> Bool {
         // An older daemon predates this choice and manages both providers.
@@ -1515,38 +1576,6 @@ public struct ProxyReloginState: Codable, Equatable, Sendable {
             reason: (try? container.decodeIfPresent(String.self, forKey: .reason)) ?? nil,
             cancelledUpstream: (try? container.decodeIfPresent(Bool.self, forKey: .cancelledUpstream)) ?? nil,
             code: (try? container.decodeIfPresent(String.self, forKey: .code)) ?? nil
-        )
-    }
-}
-
-/// `POST /api/accounts/:id/proxy-routing/{wire|unwire}` — the daemon's
-/// post-write routing truth, re-read from the profile's settings (never an
-/// echo of intent). 409 while a renewal/activation is in flight and 400 for
-/// non-Claude accounts arrive as the standard daemon error.
-public struct ProxyRoutingState: Codable, Equatable, Sendable {
-    public var accountId: String?
-    public var proxyRouted: Bool?
-    public var helperRouted: Bool?
-
-    public init(accountId: String? = nil, proxyRouted: Bool? = nil, helperRouted: Bool? = nil) {
-        self.accountId = accountId
-        self.proxyRouted = proxyRouted
-        self.helperRouted = helperRouted
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case accountId, proxyRouted, helperRouted
-    }
-
-    public init(from decoder: Decoder) throws {
-        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
-            self.init()
-            return
-        }
-        self.init(
-            accountId: (try? container.decodeIfPresent(String.self, forKey: .accountId)) ?? nil,
-            proxyRouted: (try? container.decodeIfPresent(Bool.self, forKey: .proxyRouted)) ?? nil,
-            helperRouted: (try? container.decodeIfPresent(Bool.self, forKey: .helperRouted)) ?? nil
         )
     }
 }

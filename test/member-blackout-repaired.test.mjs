@@ -24,7 +24,7 @@ import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
 
-const MEMBER_EMAIL = 'blackout-member@example.invalid';
+const MEMBER_ACCOUNT_ID = 'acct-blackout-placeholder';
 const FAILURE_AT = ['2026-08-14T12:00:00.000Z', '2026-08-14T12:01:00.000Z', '2026-08-14T12:02:00.000Z'];
 
 /// A CLIProxyAPI management API that answers only what this suite needs, with
@@ -39,10 +39,10 @@ function stubDriver(authFiles) {
 
 function healthyFile() {
   return {
-    name: 'claude-fixture.json',
-    provider: 'claude',
-    email: MEMBER_EMAIL,
-    codexAccountId: null,
+    name: 'codex-fixture.json',
+    provider: 'codex',
+    email: null,
+    codexAccountId: MEMBER_ACCOUNT_ID,
     status: 'active',
     statusMessage: '',
     disabled: false,
@@ -68,23 +68,22 @@ function pendingFile() {
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-blackout-repaired-'));
-  const profileRef = path.join(root, 'claude-placeholder-profile');
+  const profileRef = path.join(root, 'codex-placeholder-profile');
   const authDir = path.join(root, 'cliproxy-auth');
   fs.mkdirSync(profileRef, { recursive: true, mode: 0o700 });
   fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
   // Membership evidence, the same shape readProxyWeights() consumes live.
-  fs.writeFileSync(path.join(authDir, 'claude-fixture.json'), JSON.stringify({
-    type: 'claude',
-    email: MEMBER_EMAIL,
+  fs.writeFileSync(path.join(authDir, 'codex-fixture.json'), JSON.stringify({
+    type: 'codex',
+    account_id: MEMBER_ACCOUNT_ID,
     access_token: 'placeholder-not-a-credential',
     weight: 1,
   }), { mode: 0o600 });
 
   const store = new Store(path.join(root, 'modeldeck.sqlite'));
   const account = store.saveAccount({
-    provider: 'claude',
+    provider: 'codex',
     label: 'Blackout Placeholder',
-    identity: MEMBER_EMAIL,
     profileRef,
   });
   const driver = stubDriver([brokenFile()]);
@@ -102,6 +101,7 @@ function fixture(t) {
     listProviderProcesses: async () => [],
     platform: 'linux',
   });
+  service.codexAccountIdentifiers.set(account.id, MEMBER_ACCOUNT_ID);
   t.after(async () => { await service.stopAutoRefresh(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
 
   /// Write failures straight into the request archive the streak reads. The
@@ -111,10 +111,10 @@ function fixture(t) {
     requestId: `blackout-placeholder-${at}-${failed ? 'fail' : 'ok'}`,
     machine: 'fixture',
     observedAt: at,
-    source: MEMBER_EMAIL,
-    provider: 'claude',
-    model: 'claude-placeholder-model',
-    endpoint: '/v1/messages',
+    source: MEMBER_ACCOUNT_ID,
+    provider: 'codex',
+    model: 'gpt-placeholder-model',
+    endpoint: '/v1/responses',
     failed,
     statusCode,
   }]);

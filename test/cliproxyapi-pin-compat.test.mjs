@@ -109,18 +109,13 @@ async function assertFixtureAuthFormat(authDir) {
   // Exercise ModelDeck's real auth-directory reader instead of duplicating
   // its field list in the compatibility harness.
   const weights = await ModelDeckService.prototype.readProxyWeights.call({ cliproxyAuthDir: authDir });
-  assert.deepEqual(
-    weights.byClaudeEmail.get('pin-bump-claude@example.invalid'),
-    { weight: 7, fableExcluded: true },
-  );
-  assert.deepEqual(
-    weights.byClaudeEmail.get('pin-bump-hashed@example.invalid'),
-    { weight: 5, fableExcluded: false },
-  );
-  assert.deepEqual(
-    weights.byCodexAccountId.get('acct-pin-bump-placeholder'),
-    { weight: 3, fableExcluded: false },
-  );
+  const claudeFile = (email) => {
+    const { weight, excludedModels } = weights.files.find((file) => file.identity === email);
+    return { weight, excludedModels };
+  };
+  assert.deepEqual(claudeFile('pin-bump-claude@example.invalid'), { weight: 7, excludedModels: ['claude-fable-fixture'] });
+  assert.deepEqual(claudeFile('pin-bump-hashed@example.invalid'), { weight: 5, excludedModels: [] });
+  assert.deepEqual(weights.byCodexAccountId.get('acct-pin-bump-placeholder'), { weight: 3 });
   return ['claude', 'codex'];
 }
 

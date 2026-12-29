@@ -102,7 +102,7 @@ member, `provider`, `match`, `weight`, `fableExcluded`, `credential` and
 `credentialDetail`. `match` is a one-way tag of the account's identity
 (`src/pool-member-tag.mjs`), so a remote Mac can pair its own card with the
 member without the page sending a name, email or account id. Accounts outside
-the pool are left out. `credentialDetail` is never the proxy's own status
+the pool are left out, and so is Claude, which connects directly. `credentialDetail` is never the proxy's own status
 text: it is a retry time for a resting member, `provider overloaded` for an
 overload, or null. A remote Mac refuses any other value, and shows the record
 only while it is under 10 minutes old, counted from the page's `readAt` or its
@@ -221,8 +221,8 @@ Google entry; with no such entry there is no card.
 - **All modes:** this folder's page, manifest and icons, and the repo's provider images.
 
 The browser receives display labels, plans, usage percentages, reset times,
-reading ages, sign-in status, forecasts/history, and the M5 pool's routing
-weights. It omits account email fields (except the Google card's, #873), account UUID fields, tokens, profile paths, and
+reading ages, sign-in status, forecasts/history, and the pool's routing
+weights for Codex. It omits account email fields (except the Google card's, #873), account UUID fields, tokens, profile paths, and
 credentials from the projection. Use non-identifying display labels. A whole
 display string becomes `[redacted]` if it contains any of these patterns:
 

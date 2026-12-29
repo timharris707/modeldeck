@@ -45,9 +45,7 @@
     "claudeEnv": { "status": "unknown", "path": "/fixture/data/claude-env.sh", "reason": "permission denied" }
   },
   "proxy": {
-    "expectedOrigin": "http://127.0.0.1:8317",
     "managed": true,
-    "roster": { "status": "unknown", "reason": "daemon roster unavailable" },
     "authFiles": { "status": "unknown", "path": "/fixture/proxy/auth", "reason": "permission denied" },
     "managementKey": { "status": "unknown", "path": "/fixture/proxy/.mgmt-key", "reason": "permission denied" },
     "usageQueue": { "status": "unknown", "path": "/fixture/proxy/config.yaml", "reason": "permission denied" }

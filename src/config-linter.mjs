@@ -103,6 +103,18 @@ function settingsValue(profile, rule) {
   };
 }
 
+// Decision 0047: Claude connects directly. ModelDeck moves the profiles it
+// routed itself; any other address is the person's own and only reported.
+const ANTHROPIC_ORIGIN = 'https://api.anthropic.com';
+const SIGN_IN_FIX = 'Sign in to this subscription. ModelDeck then connects it directly by itself, at its next refresh.';
+const UNDO_FIX = 'Close this profile’s Claude sessions, remove ANTHROPIC_BASE_URL and apiKeyHelper from its settings.json, then sign in again. If your company gave you this address, leave them.';
+
+/// The address a profile sends Claude to when it is not Anthropic's own.
+function otherAddress(settings) {
+  const address = settings.env?.ANTHROPIC_BASE_URL;
+  return address === ANTHROPIC_ORIGIN ? undefined : address;
+}
+
 function mdL01(snapshot, rule) {
   const findings = [];
   for (const profile of snapshot.claudeProfiles || []) {
@@ -110,9 +122,16 @@ function mdL01(snapshot, rule) {
     if (settings.finding) findings.push(settings.finding);
     else if (Object.hasOwn(settings.value, 'apiKeyHelper')) {
       const evidence = [{ path: profile.settings.path, property: 'apiKeyHelper', observed: 'present' }];
-      findings.push(versionCheck(rule, snapshot, 'claude', profileScope(profile), evidence) || finding(rule, {
+      const ours = settings.value.routedByModelDeck;
+      const elsewhere = otherAddress(settings.value);
+      const caseRule = { ...rule, suggestedFix: ours ? SIGN_IN_FIX : elsewhere ? UNDO_FIX : rule.suggestedFix };
+      findings.push(versionCheck(caseRule, snapshot, 'claude', profileScope(profile), evidence) || finding(caseRule, {
         scope: profileScope(profile),
-        message: 'apiKeyHelper is present and prevents ModelDeck from reading this profile identity during renewal.',
+        message: ours
+          ? 'This profile still uses the proxy key ModelDeck gave it (apiKeyHelper).'
+          : elsewhere
+            ? `This profile sends Claude to another address (${elsewhere}) with a key of its own (apiKeyHelper).`
+            : 'apiKeyHelper is present and prevents ModelDeck from reading this profile identity during renewal.',
         evidence,
       }));
     }
@@ -143,11 +162,6 @@ function mdL02(snapshot, rule) {
   return findings;
 }
 
-function normalizedOrigin(value) {
-  try { return new URL(value).origin; }
-  catch { return null; }
-}
-
 function mdL03(snapshot, rule) {
   const findings = [];
   for (const profile of snapshot.claudeProfiles || []) {
@@ -156,43 +170,16 @@ function mdL03(snapshot, rule) {
       findings.push(settings.finding);
       continue;
     }
-    const env = settings.value.env && typeof settings.value.env === 'object' && !Array.isArray(settings.value.env)
-      ? settings.value.env
-      : {};
-    if (!Object.hasOwn(env, 'ANTHROPIC_BASE_URL')) continue;
-    const observed = env.ANTHROPIC_BASE_URL;
-    const expected = snapshot.proxy?.expectedOrigin;
-    const expectedOrigin = normalizedOrigin(expected);
-    if (!expectedOrigin) {
-      findings.push(couldNotEvaluate(rule, profileScope(profile), [
-        { path: profile.settings.path, property: 'ANTHROPIC_BASE_URL', observed },
-        { expectedProxyOrigin: 'unavailable', reason: 'expected proxy origin is missing or invalid' },
-      ]));
-      continue;
-    }
-    const wrongOrigin = normalizedOrigin(observed) !== expectedOrigin;
-    // A remote-role client routes through its forwarder; pool membership is
-    // the host's to check.
-    if (!wrongOrigin && snapshot.proxy?.roster?.status === 'remote') continue;
-    if (!wrongOrigin && snapshot.proxy?.roster?.status !== 'ok') {
-      findings.push(couldNotEvaluate(rule, profileScope(profile), [
-        { path: profile.settings.path, property: 'ANTHROPIC_BASE_URL', observed },
-        ...unavailableEvidence(snapshot.proxy?.roster),
-      ]));
-      continue;
-    }
-    const outsideRoster = !wrongOrigin && !snapshot.proxy.roster.accountIds.includes(profile.accountId);
-    if (!wrongOrigin && !outsideRoster) continue;
-    const evidence = [
-      { path: profile.settings.path, property: 'ANTHROPIC_BASE_URL', observed },
-      { expectedProxyOrigin: expected },
-      ...(outsideRoster ? [{ proxyRoster: 'profile-not-registered' }] : []),
-    ];
-    findings.push(versionCheck(rule, snapshot, 'claude', profileScope(profile), evidence) || finding(rule, {
+    const observed = otherAddress(settings.value);
+    if (!observed) continue;
+    const ours = settings.value.routedByModelDeck;
+    const caseRule = { ...rule, suggestedFix: ours ? SIGN_IN_FIX : UNDO_FIX };
+    const evidence = [{ path: profile.settings.path, property: 'ANTHROPIC_BASE_URL', observed }];
+    findings.push(versionCheck(caseRule, snapshot, 'claude', profileScope(profile), evidence) || finding(caseRule, {
       scope: profileScope(profile),
-      message: wrongOrigin
-        ? 'ANTHROPIC_BASE_URL points somewhere other than ModelDeck’s expected proxy.'
-        : 'This profile points at the proxy, but the proxy roster does not know the profile.',
+      message: ours
+        ? `This profile still sends Claude through the old proxy at ${observed}.`
+        : `This profile sends Claude to another address (${observed}) instead of Anthropic.`,
       evidence,
     }));
   }
@@ -238,12 +225,14 @@ function mdL05(snapshot, rule) {
   }
   const defects = [];
   if (!zshenv.hasClaudeBlock) defects.push({ path: zshenv.path, observed: 'generated-Claude-block-missing' });
-  if (env.configDir !== env.secureStorageConfigDir) {
+  // ModelDeck up to 1.1.30 wrote both; later ones only the folder.
+  const signInFolder = env.secureStorageConfigDir ?? env.configDir;
+  if (env.configDir !== signInFolder) {
     defects.push({ path: env.path, configDir: env.configDir, secureStorageConfigDir: env.secureStorageConfigDir });
   }
   if (activation.state !== 'ok') {
     defects.push({ path: activation.path, observed: activation.state });
-  } else if (env.configDir !== activation.target || env.secureStorageConfigDir !== activation.target) {
+  } else if (env.configDir !== activation.target || signInFolder !== activation.target) {
     defects.push({ path: env.path, activeProfile: activation.target, pinnedConfigDir: env.configDir, pinnedSecureStorageConfigDir: env.secureStorageConfigDir });
   }
   if (!defects.length) return [];
@@ -547,7 +536,7 @@ export const CONFIG_LINT_RULES = Object.freeze([
   rule({
     id: 'MD-L01', predicate: mdL01, severity: 'error', incidentSource: '#263',
     verifiedAgainstCliVersions: { claude: Object.freeze(['2.1.223']) },
-    suggestedFix: 'Remove apiKeyHelper from this managed profile, then run the profile verification again.',
+    suggestedFix: 'Remove apiKeyHelper from this managed profile, together with ANTHROPIC_BASE_URL if it is set, then run the profile verification again.',
   }),
   rule({
     id: 'MD-L02', predicate: mdL02, severity: 'error', incidentSource: '#224',
@@ -555,9 +544,9 @@ export const CONFIG_LINT_RULES = Object.freeze([
     suggestedFix: 'Remove ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN from the managed profile settings.',
   }),
   rule({
-    id: 'MD-L03', predicate: mdL03, severity: 'warn', incidentSource: '#224 (classification)',
-    verifiedAgainstCliVersions: { claude: Object.freeze(['2.1.216', '2.1.223']) },
-    suggestedFix: 'Point ANTHROPIC_BASE_URL at ModelDeck’s expected proxy, or remove proxy routing from this profile.',
+    id: 'MD-L03', predicate: mdL03, severity: 'warn', incidentSource: '#224 (classification), decision 0047',
+    verifiedAgainstCliVersions: { claude: Object.freeze(['2.1.216', '2.1.223', '2.1.356']) },
+    suggestedFix: UNDO_FIX,
   }),
   rule({
     id: 'MD-L04', predicate: mdL04, severity: 'error', incidentSource: '#62, #66, onboarding runbook',
@@ -567,7 +556,7 @@ export const CONFIG_LINT_RULES = Object.freeze([
   rule({
     id: 'MD-L05', predicate: mdL05, severity: 'error', incidentSource: '#66, docs/CLAUDE_IDENTITY.md',
     verifiedAgainstCliVersions: { claude: Object.freeze(['2.1.216', '2.1.223']) },
-    suggestedFix: 'Reinstall the ModelDeck shell block, then activate the intended Claude profile to rewrite both pins together.',
+    suggestedFix: 'Reinstall the ModelDeck shell block, then activate the intended Claude profile to rewrite the shell file.',
     provenanceNote: 'Skipped when MD-L04 already reports a known activation-link defect to avoid duplicate error rows.',
   }),
   rule({

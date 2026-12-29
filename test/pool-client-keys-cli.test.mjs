@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createPoolClientKeyEffects } from '../scripts/pool-client-keys.mjs';
 import { POOL_CLIENT_KEYS_USAGE } from '../src/pool-client-keys.mjs';
-import { T3_POOL_KEY_SCRIPT } from '../src/t3-pool-key.mjs';
 
 const KEY = Buffer.alloc(32, 0x42).toString('base64url');
 const TOKEN = 'placeholder-host-mutation-token';
@@ -107,33 +106,15 @@ test('#786 CLI wrapper sanitizes synchronous spawn failures too', async () => {
 });
 
 test('#791 CLI NO-PRINT TRIPWIRE: Python install failures carry only a numeric exit code, never child output', async (t) => {
-  const data = fixture(t, { exitCode: 20 });
-  await assert.rejects(data.effects.ssh(['-T', '--', 'tester@client.invalid', '/usr/bin/python3 -I -c fixed-script /fixture/config.toml'], { stdin: KEY }), (error) => {
-    assert.equal(error.exitCode, 20);
-    assert.equal(error.message, 'external command failed');
-    assert.equal(JSON.stringify({ ...error, stack: error.stack }).includes(KEY), false);
-    return true;
-  });
-  assert.deepEqual(data.calls[0].options.stdio, ['pipe', 'ignore', 'ignore']);
-  assert.equal(JSON.stringify({ ...data.calls[0], stdin: undefined }).includes(KEY), false);
-  assert.deepEqual(data.printed, []);
-});
-
-test('#795 CLI T3 NO-PRINT TRIPWIRE: install stdin is private, and noisy children expose only fixed exit status', async (t) => {
-  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
-  for (const exitCode of [0, 20, 21, 22, 23, 255, null]) {
+  for (const exitCode of [20, 23, 255, null]) {
     const data = fixture(t, { exitCode });
-    const install = () => data.effects.ssh(['-T', '--', 'tester@client.invalid',
-      `/usr/bin/python3 -I -c ${quote(T3_POOL_KEY_SCRIPT)} install 'claude-pool'`], { stdin: KEY });
-    if (exitCode === 0) await install();
-    else await assert.rejects(install(), (error) => {
-      assert.equal(error.message, 'external command failed');
+    await assert.rejects(data.effects.ssh(['-T', '--', 'tester@client.invalid', '/usr/bin/python3 -I -c fixed-script /fixture/config.toml'], { stdin: KEY }), (error) => {
       assert.equal(error.exitCode, exitCode ?? undefined);
+      assert.equal(error.message, 'external command failed');
       assert.equal(JSON.stringify({ ...error, stack: error.stack }).includes(KEY), false);
       return true;
     });
     assert.deepEqual(data.calls[0].options.stdio, ['pipe', 'ignore', 'ignore']);
-    assert.equal(data.calls[0].stdin === KEY, true);
     assert.equal(JSON.stringify({ ...data.calls[0], stdin: undefined }).includes(KEY), false);
     assert.deepEqual(data.printed, []);
   }

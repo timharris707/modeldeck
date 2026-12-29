@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+# Points this machine's proxy port at the pool Mac, or back at its own proxy.
+# The pool is for Codex; Claude connects directly (decision 0047).
 # Never enable shell tracing: the Keychain response belongs only in curl stdin.
 set +x
 set +a
@@ -60,6 +62,7 @@ if [[ "$mode" == status ]]; then
   exit 0
 fi
 printf 'Plan (%s):\n' "$mode"
+printf 'Note: the pool is for Codex. Claude connects directly; a Claude profile still waiting for its sign-in uses the pool until then.\n'
 if [[ "$mode" == remote ]]; then
   action "$LAUNCHCTL" disable "$DOMAIN/$REBALANCE"
   action "$LAUNCHCTL" bootout "$DOMAIN/$REBALANCE" '(if loaded)'
@@ -76,7 +79,7 @@ else
   action "$LAUNCHCTL" enable "$DOMAIN/$REBALANCE"
   action "$LAUNCHCTL" bootstrap "$DOMAIN" "$LAUNCH_AGENTS_DIR/$REBALANCE.plist" '(if present)'
   printf 'Action: wait up to 10 seconds for %s to return {"status":"ok"}\n' "$HEALTH"
-  printf 'Action: read routed Claude profile keys from Keychain and Codex bearers from config.toml; append missing keys to local management api-keys after health succeeds.\n'
+  printf 'Action: read Codex bearers from config.toml, and the Keychain keys of Claude profiles still waiting to move; append missing keys to local management api-keys after health succeeds.\n'
 fi
 printf 'Action: validate inputs and snapshot previous settings/forwarder for undo before applying changes.\n'
 if [[ "$yes" != true ]]; then printf 'Dry-run: nothing changed. Add --yes to apply.\n'; exit 0; fi

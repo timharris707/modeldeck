@@ -54,9 +54,7 @@
     "claudeEnv": { "status": "ok", "path": "/fixture/data/claude-env.sh", "configDir": "/fixture/claude-profiles/a", "secureStorageConfigDir": "/fixture/claude-profiles/a" }
   },
   "proxy": {
-    "expectedOrigin": "http://127.0.0.1:8317",
     "managed": true,
-    "roster": { "status": "ok", "accountIds": ["claude-placeholder-a", "claude-placeholder-b", "codex-placeholder-a", "codex-placeholder-b"] },
     "authFiles": {
       "status": "ok",
       "files": [

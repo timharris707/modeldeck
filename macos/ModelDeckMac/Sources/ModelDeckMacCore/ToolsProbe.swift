@@ -69,6 +69,13 @@ public struct ToolProbe: Codable, Equatable, Sendable {
         }
     }
 
+    /// The same, for the row that names the active subscription. The daemon's
+    /// tool check calls any working sign-in "ok"; the subscription's own chip
+    /// also knows when it is the wrong one (decision 0047).
+    public func healthChip(active: DeckAccount?) -> HealthChip {
+        active?.needsSignInToLeaveProxy == true ? .signInAgain : healthChip
+    }
+
     /// "1.2.3 (latest 1.3.0)" style summary; "Not installed" when missing.
     public var versionSummary: String {
         guard installed, let version else { return "Not installed" }

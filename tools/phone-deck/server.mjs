@@ -171,13 +171,16 @@ export function planLabel(meta) {
 // itself, whatever ModelDeck's own profile folder says.
 export function signInOf(a) {
   if (a.directFolder) return { state: 'ok', text: null };
+  // Both hold up the move off the proxy (decision 0047). The email stays home.
+  if (a.proxyMove === 'wrong-login') return { state: 'needed', text: 'Signed in as someone else' };
+  const waitsForSignIn = a.proxyMove === 'signin';
   const auth = a.authState;
-  if (!auth || auth === 'ok') return { state: 'ok', text: null };
+  if (!auth || auth === 'ok') return waitsForSignIn ? { state: 'needed', text: 'Sign in needed' } : { state: 'ok', text: null };
   if (auth === 'signin-required') {
     const failures = a.provider === 'claude' ? (a.renew?.consecutiveFailures ?? 0) : 0;
     const expired = String(a.signinReason || '').toLowerCase() === 'expired';
     if (expired && failures >= 2) return { state: 'needed', text: 'Renewal failed — sign in needed' };
-    if (expired) return { state: 'idle', text: 'Idle — renews on next use' };
+    if (expired && !waitsForSignIn) return { state: 'idle', text: 'Idle — renews on next use' };
     return { state: 'needed', text: 'Sign in needed' };
   }
   if (auth === 'duplicate-token') return { state: 'needed', text: 'Same sign-in as another account' };
@@ -304,8 +307,10 @@ export function headlineOf(windows, provider) {
   return headline;
 }
 
+// Claude is never in the pool (decision 0047), so it has no weight. Undefined,
+// not null: null draws "Outside the proxy pool".
 export function weightOf(account) {
-  if (!account) return undefined;
+  if (!account || account.provider === 'claude') return undefined;
   return account.proxyPool === 'member' ? account.proxyWeight ?? null : null;
 }
 
@@ -559,16 +564,17 @@ function displaySafe(value) {
 
 // Issue #827: on the pool host (one local source), the pool's own record of
 // each member, for remote Macs' decks. Members are named only by a one-way
-// tag of their identity; accounts outside the pool are left out entirely.
+// tag of their identity; accounts outside the pool are left out entirely, and
+// so is Claude (decision 0047).
 export function hubPoolOf(machines) {
   const list = machineList(machines);
   if (list.length !== 1 || list[0].remote || list[0].listed || !list[0].state) return undefined;
   const m = list[0];
   const members = [];
   for (const a of m.state.accounts) {
-    if (!a.enabled || a.proxyPool !== 'member') continue;
     const provider = normProvider(a.provider);
-    const match = poolMemberTag(provider, provider === 'claude' ? a.identity : a.codexAccountId);
+    if (!a.enabled || a.proxyPool !== 'member' || provider === 'claude') continue;
+    const match = poolMemberTag(provider, a.codexAccountId);
     if (!match) continue;
     const credential = ['ok', 'error', 'resting', 'disabled'].includes(a.proxyCredential) ? a.proxyCredential : null;
     members.push({

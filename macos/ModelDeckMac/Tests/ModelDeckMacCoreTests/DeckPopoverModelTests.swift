@@ -2273,168 +2273,28 @@ struct DeckChangeTrackerTests {
     }
 }
 
-@Suite("Proxy weight badge follows the displayed window (issues #272/#287)")
+@Suite("Proxy weight badge")
 struct ProxyWeightPresentationTests {
-    // Tim, 2026-08-06 (two screenshots): LoanMeld read "⑂8 at 0% Fable left"
-    // in the Fable view. Not a display regression — the 2026-08-05 two-tier
-    // rebalance made one weight mean two things (general-pace duty for a
-    // Fable-benched account), and the badge kept showing the raw number in
-    // both views. Before the split a Fable-drained account's weight WAS 0,
-    // so the Fable view looked right by coincidence.
-    //
-    // Issue #287 rekeyed "view" from the #254 toggle to the window the row
-    // actually displays: with Weekly focus ON but no measurable general
-    // weekly, `worstWindow` keeps the Fable window on screen, and the
-    // toggle-keyed badge overstated routing (live weight beside a Fable
-    // number for a benched account).
-
-    private func window(_ scope: String, remaining: Double? = 50) -> DeckWindow {
-        DeckWindow(
-            scope: scope,
-            title: DeckBuilder.windowTitle(for: scope),
-            remainingPercent: remaining,
-            resetsAt: nil,
-            resetText: "no reset data",
-            severity: .healthy,
-            stale: false
-        )
-    }
-
-    private func row(
-        provider: String = "claude",
-        weight: Int? = nil,
-        fableExcluded: Bool? = nil,
-        generalWeekly: Bool = false,
-        windows: [DeckWindow] = []
-    ) -> DeckAccountRow {
+    private func row(weight: Int? = nil) -> DeckAccountRow {
         DeckAccountRow(
-            account: DeckAccount(
-                id: "a1", provider: provider, label: "Studio",
-                proxyWeight: weight, proxyFableExcluded: fableExcluded
-            ),
-            provider: DeckProvider.from(provider),
-            windows: windows,
-            isActive: false,
-            activationState: .unknown,
-            prefersGeneralWeeklyHeadline: generalWeekly
+            account: DeckAccount(id: "a1", provider: "codex", label: "Studio", proxyWeight: weight),
+            provider: .codex, windows: [], isActive: false
         )
     }
 
-    @Test func fableViewShowsZeroForABenchedAccount() {
-        // THE field case: live weight 8 is general-pace duty; for Fable
-        // routing this account is parked, and the Fable view must say so.
-        let presentation = row(weight: 8, fableExcluded: true).proxyWeightPresentation
-        #expect(presentation?.weight == 0)
-        #expect(presentation?.benchedForFable == true)
-        #expect(presentation?.liveWeight == 8, "the tooltip keeps the whole truth")
-    }
-
-    @Test func weeklyViewShowsTheLiveWeightForTheSameAccount() {
-        // #287: the weekly side needs the general weekly actually displayed
-        // — with the datum present the toggle binds the row to it.
-        let presentation = row(
-            weight: 8, fableExcluded: true, generalWeekly: true,
-            windows: [window("week"), window("week:fable", remaining: 0)]
-        ).proxyWeightPresentation
-        #expect(presentation?.weight == 8)
-        #expect(presentation?.benchedForFable == false)
-    }
-
-    @Test func weeklyFocusFallingBackToTheFableWindowStaysBenched() {
-        // THE #287 regression: Weekly focus ON, no general-weekly datum —
-        // the row displays the Fable window (worstWindow's fallback), so
-        // the badge must tell the Fable story: benched, effective 0. The
-        // toggle-keyed badge showed 8 here, overstating Fable routing for
-        // six of seven pooled accounts.
-        let presentation = row(
-            weight: 8, fableExcluded: true, generalWeekly: true,
-            windows: [window("week:fable", remaining: 12)]
-        ).proxyWeightPresentation
-        #expect(presentation?.weight == 0)
-        #expect(presentation?.benchedForFable == true)
-        #expect(presentation?.liveWeight == 8, "the tooltip keeps the whole truth")
-    }
-
-    @Test func aDisplayedGeneralWeeklyTellsTheLiveWeightEvenWithTheToggleOff() {
-        // The same displayed-window rule in the other direction: toggle OFF
-        // but the general weekly IS the binding (worst) window — the number
-        // on screen is general-pool quota, which the live weight truthfully
-        // routes, so no benched 0 beside it.
-        let presentation = row(
-            weight: 8, fableExcluded: true,
-            windows: [window("week", remaining: 10), window("week:fable", remaining: 40)]
-        ).proxyWeightPresentation
-        #expect(presentation?.weight == 8)
-        #expect(presentation?.benchedForFable == false)
-    }
-
-    @Test func anUnbenchedAccountShowsItsWeightInBothViews() {
-        for generalWeekly in [false, true] {
-            let presentation = row(weight: 3, generalWeekly: generalWeekly)
-                .proxyWeightPresentation
-            #expect(presentation?.weight == 3)
-            #expect(presentation?.benchedForFable == false)
-        }
-    }
-
-    @Test func aTrueZeroWeightStillRendersAsZeroUnbenched() {
-        // Weight 0 without an exclusion means "the proxy parked the whole
-        // account" — a real value since #220, distinct from Fable-benched.
-        let presentation = row(weight: 0).proxyWeightPresentation
-        #expect(presentation?.weight == 0)
-        #expect(presentation?.benchedForFable == false)
-    }
-
-    @Test func codexNeverBenches() {
-        // Codex has no Fable concept; a stray flag must not invent one.
-        let presentation = row(provider: "codex", weight: 5, fableExcluded: true)
-            .proxyWeightPresentation
-        #expect(presentation?.weight == 5)
-        #expect(presentation?.benchedForFable == false)
-    }
-
-    @Test func noWeightRendersNothingRegardlessOfTheFlag() {
-        #expect(row(fableExcluded: true).proxyWeightPresentation == nil)
+    @Test func theBadgeShowsTheWeightAndZeroIsAValue() {
+        #expect(row(weight: 5).proxyWeightPresentation?.weight == 5)
+        // Weight 0 means "the proxy parked the whole account" (#220).
+        #expect(row(weight: 0).proxyWeightPresentation?.weight == 0)
+        #expect(row().proxyWeightPresentation == nil)
     }
 
     @Test func theRowLabelSpeaksTheWeightBecauseItSuppressesTheBadge() {
         // CodeRabbit (PR #273): the row's explicit parent label suppresses
         // the badge's own element (#65/#113 pattern) — folding the weight in
         // here is the only way VoiceOver ever hears it.
-        let benched = row(weight: 8, fableExcluded: true)
-            .accessibilityLabel(showsIdentity: false)
-        #expect(benched.contains("benched for Fable routing, weight 8 for other models"))
-
-        let weekly = row(
-            weight: 8, fableExcluded: true, generalWeekly: true,
-            windows: [window("week")]
-        ).accessibilityLabel(showsIdentity: false)
-        #expect(weekly.contains("proxy routing weight 8"))
-        #expect(!weekly.contains("benched"))
-
-        // #287 lockstep: the fallback-to-Fable row SPEAKS benched too —
-        // VoiceOver must never hear a weight the badge doesn't show.
-        let fallback = row(
-            weight: 8, fableExcluded: true, generalWeekly: true,
-            windows: [window("week:fable", remaining: 12)]
-        ).accessibilityLabel(showsIdentity: false)
-        #expect(fallback.contains("benched for Fable routing, weight 8 for other models"))
-        #expect(!fallback.contains("proxy routing weight"))
-
-        let unrouted = row().accessibilityLabel(showsIdentity: false)
-        #expect(!unrouted.contains("weight"))
-    }
-
-    @Test func theDaemonFieldDecodesAndItsAbsenceReadsAsNil() throws {
-        let benched = try JSONDecoder().decode(DeckAccount.self, from: Data("""
-        {"id":"a1","provider":"claude","label":"Studio","enabled":true,"isDefault":false,"proxyWeight":8,"proxyFableExcluded":true}
-        """.utf8))
-        #expect(benched.proxyFableExcluded == true)
-
-        let plain = try JSONDecoder().decode(DeckAccount.self, from: Data("""
-        {"id":"a1","provider":"claude","label":"Studio","enabled":true,"isDefault":false,"proxyWeight":3}
-        """.utf8))
-        #expect(plain.proxyFableExcluded == nil)
+        #expect(row(weight: 8).accessibilityLabel(showsIdentity: false).contains("proxy routing weight 8"))
+        #expect(!row().accessibilityLabel(showsIdentity: false).contains("weight"))
     }
 }
 

@@ -113,14 +113,24 @@ test('headline: lowest non-spend window leads without a weekly; earlier reset br
 });
 
 test('weight: member preserves number including zero, absent is null, missing M5 account is undefined', () => {
-  assert.equal(weightOf(account('a', { proxyPool: 'member', proxyWeight: 7 })), 7);
-  assert.equal(weightOf(account('a', { proxyPool: 'member', proxyWeight: 0 })), 0);
-  assert.equal(weightOf(account('a', { proxyPool: 'absent', proxyWeight: 7 })), null);
-  assert.equal(weightOf(account('a')), null);
+  const codex = (extra = {}) => account('a', { provider: 'codex', ...extra });
+  assert.equal(weightOf(codex({ proxyPool: 'member', proxyWeight: 7 })), 7);
+  assert.equal(weightOf(codex({ proxyPool: 'member', proxyWeight: 0 })), 0);
+  assert.equal(weightOf(codex({ proxyPool: 'absent', proxyWeight: 7 })), null);
+  assert.equal(weightOf(codex()), null);
   assert.equal(weightOf(undefined), undefined);
-  const states = { M5: machine('M5'), M1: machine('M1', [account('local', { proxyPool: 'member', proxyWeight: 9 })]) };
+  const states = { M5: machine('M5'), M1: machine('M1', [codex({ proxyPool: 'member', proxyWeight: 9 })]) };
   assert.equal(buildDeck(states, NOW).accounts[0].weight, undefined);
   assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(buildDeck(states, NOW))).accounts[0], 'weight'), false);
+});
+
+test('TRIPWIRE claude-has-no-weight: a Claude card sends no weight, whatever the daemon says', () => {
+  for (const extra of [{}, { proxyPool: 'member', proxyWeight: 7 }, { proxyPool: 'absent' }]) {
+    // null would draw "Outside the proxy pool" on the page.
+    assert.equal(weightOf(account('a', extra)), undefined);
+    const deck = buildDeck({ Studio: machine('Studio', [account('a', extra)]) }, NOW);
+    assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(deck)).accounts[0], 'weight'), false);
+  }
 });
 
 test('privacy: serialized deck excludes emails, UUIDs, credentials, and identity fields', () => {
@@ -235,6 +245,15 @@ test('sign-in state distinguishes idle expiry, repeated renewal failure, and dup
   assert.equal(signInOf({ ...expired, renew: { consecutiveFailures: 2 } }).state, 'needed');
   assert.equal(signInOf(account('a', { authState: 'duplicate-token' })).state, 'needed');
 });
+test('a Claude card says what holds up its move off the proxy, without the email', () => {
+  const email = 'other@example.invalid';
+  assert.deepEqual(signInOf(account('a', { proxyMove: 'wrong-login', proxyMoveSignedInAs: email })), { state: 'needed', text: 'Signed in as someone else' });
+  const waits = { proxyMove: 'signin' };
+  assert.deepEqual(signInOf(account('a', waits)), { state: 'needed', text: 'Sign in needed' });
+  assert.deepEqual(signInOf(account('a', { ...waits, authState: 'signin-required', signinReason: 'expired' })), { state: 'needed', text: 'Sign in needed' });
+  assert.deepEqual(signInOf(account('a', { ...waits, authState: 'keychain-denied' })), { state: 'needed', text: 'Sign-in problem' });
+  for (const proxyMove of ['moved', 'own-address', 'unreadable']) assert.equal(signInOf(account('a', { proxyMove })).state, 'ok');
+});
 
 // Injected spies never delegate to the live implementations blocked above.
 const response = async (reader, url = '/api/deck', method = 'GET', host = 'localhost') => {
@@ -277,7 +296,7 @@ test('TRIPWIRE hub mode: zero SSH or pool directory reads; only local daemon GET
   const deck = JSON.parse(res.body);
   assert.deepEqual(deck.sources.map((s) => s.name), ['Pool Studio']);
   assert.equal(deck.accounts.length, 1, 'no placeholder pool cards');
-  assert.equal(deck.accounts[0].weight, 7);
+  assert.equal(Object.hasOwn(deck.accounts[0], 'weight'), false);
   assert.deepEqual(deck.accounts[0].feeds, ['Pool Studio']);
   assert.equal(deck.accounts[0].windows[0].source, 'Pool Studio');
 });
@@ -352,16 +371,17 @@ test('TRIPWIRE hub pool (#827): status lists pool members by tag only; deck and 
     account('c3', { label: 'Disabled', identity: 'off@example.invalid', proxyPool: 'member', proxyWeight: 3, enabled: false }),
     account('c4', { label: 'No identity', proxyPool: 'member', proxyWeight: 2 }),
     { id: 'x1', provider: 'codex', label: 'Codex Probe', enabled: true, codexAccountId: codexId, proxyPool: 'member', proxyWeight: 0 },
+    { id: 'x2', provider: 'codex', label: 'Codex Outside', enabled: true, codexAccountId: 'acct-outside', proxyPool: 'absent' },
+    { id: 'x3', provider: 'codex', label: 'Codex Off', enabled: false, codexAccountId: 'acct-off', proxyPool: 'member', proxyWeight: 3 },
+    { id: 'x4', provider: 'codex', label: 'Codex Unknown', enabled: true, proxyPool: 'member', proxyWeight: 2 },
   ], usage: [] };
   const { reader } = fixtureReader({ SOURCES: 'local', MACHINE_LABEL: 'Mini' }, state);
   const body = (await response(reader, '/api/status')).body;
   const status = JSON.parse(body);
   assert.deepEqual(status.pool, { readAt: status.sources[0].readAt, members: [
-    { provider: 'claude', match: poolMemberTag('claude', email), weight: 6, fableExcluded: true,
-      credential: 'error', credentialDetail: null },
     { provider: 'codex', match: poolMemberTag('codex', codexId), weight: 0, fableExcluded: false,
       credential: null, credentialDetail: null },
-  ] }, 'members only: not the absent, disabled or unidentified accounts');
+  ] }, 'members only: never Claude, nor the absent, disabled or unidentified accounts');
   assert.equal(poolMemberTag('claude', email), poolMemberTag('claude', ' pool.member@EXAMPLE.invalid'));
   for (const leak of [email.toLowerCase(), codexId, 'Outside Pool', 'ClickAI', 'Codex Probe', 'c1', 'x1']) {
     assert.ok(!body.toLowerCase().includes(leak.toLowerCase()), `status leaked ${leak}`);
@@ -445,6 +465,10 @@ test('default projection: serialized fixture remains byte-identical to the pre-h
   };
   const deck = buildDeck(states, NOW, { pool: { grok: 1, antigravity: 2 } });
   for (const source of deck.sources) delete source.ok; // New status field; preserve every pre-hub field.
+  // Claude lost its weight on purpose (decision 0047); every other byte stays.
+  assert.equal(deck.accounts[0].provider, 'claude');
+  assert.equal(deck.accounts[0].weight, undefined);
+  deck.accounts[0].weight = 3;
   const json = JSON.stringify(deck);
   // Captured from HEAD's server before this change, with exactly this fixture.
   assert.equal(createHash('sha256').update(json).digest('hex'), '27251b4acfd152f6462d20e528b7cfa05e82ed3a24d05a1ab978b1ac2ea4858b');

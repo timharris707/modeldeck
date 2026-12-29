@@ -37,11 +37,9 @@ struct SettingsWindowView: View {
     @ObservedObject var appUpdateInstallModel: AppUpdateInstallModel
     /// Issue #96: bundled background-service status + legacy takeover.
     @ObservedObject var daemonSetupModel: DaemonSetupModel
-    /// Issue #422: the recorded first-launch choice — revisitable here, and
-    /// only here. The launch flow never asks twice.
+    /// Issue #422: the recorded managed-proxy choice, and Stop Managing.
     @ObservedObject var proxyOnboardingModel: ManagedProxyOnboardingModel
-    /// False in dev builds with no bundled proxy: the section stays hidden.
-    let managedProxyAvailable: Bool
+    @ObservedObject var managedProxyModel: ManagedProxyModel
     /// Shared launch-at-login state; the SMAppService status read lives in
     /// the model's load(), not in any view-struct initializer.
     @ObservedObject var launchAtLoginModel: LaunchAtLoginModel
@@ -62,6 +60,7 @@ struct SettingsWindowView: View {
                 signInModel: signInModel,
                 renewModel: renewModel,
                 proxyPoolModel: proxyPoolModel,
+                managedProxyModel: managedProxyModel,
                 proxyReloginModel: proxyReloginModel,
                 identityVerifyModel: identityVerifyModel
             )
@@ -80,7 +79,7 @@ struct SettingsWindowView: View {
                 appUpdateInstallModel: appUpdateInstallModel,
                 daemonSetupModel: daemonSetupModel,
                 proxyOnboardingModel: proxyOnboardingModel,
-                managedProxyAvailable: managedProxyAvailable,
+                managedProxyModel: managedProxyModel,
                 launchAtLoginModel: launchAtLoginModel,
                 sharedScopeModel: sharedScopeModel
             )
@@ -117,6 +116,7 @@ struct AccountsSettingsPane: View {
     /// Issue #279: the quiet per-row proxy line (pool membership + session
     /// routing). Renders nothing at all on a machine without the proxy.
     @ObservedObject var proxyPoolModel: ProxyPoolModel
+    @ObservedObject var managedProxyModel: ManagedProxyModel
     /// Issue #396: the in-app fix for an expired pool credential — the
     /// remedy that used to require a hand-run terminal login.
     @ObservedObject var proxyReloginModel: ProxyReloginModel
@@ -273,10 +273,8 @@ struct AccountsSettingsPane: View {
         switch confirmation.action {
         case .join:
             proxyPoolModel.beginJoin(account: confirmation.account)
-        case .route:
-            Task { await proxyPoolModel.setRouting(account: confirmation.account, enabled: true) }
-        case .unroute:
-            Task { await proxyPoolModel.setRouting(account: confirmation.account, enabled: false) }
+        case .connectDirectly:
+            Task { await proxyPoolModel.connectDirectly(account: confirmation.account) }
         case .fixSignIn:
             proxyReloginModel.begin(account: confirmation.account)
         }
@@ -332,12 +330,13 @@ struct AccountsSettingsPane: View {
             // Issue #279: nil on a machine without the proxy — no line, no
             // menu item, nothing (the #149/#174 discipline). Every action
             // routes through the confirmation, never straight to the daemon.
-            // Issue #784 review: in remote role the line is session routing
-            // alone, from the same state as the row.
-            proxy: proxyPoolModel.presentation(for: account, role: state?.proxyRole ?? .host),
+            proxy: proxyPoolModel.presentation(
+                for: account,
+                role: state?.proxyRole ?? .host,
+                proxyNotNeeded: managedProxyModel.phase == .notNeeded
+            ),
             onProxyJoin: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .join) },
-            onProxyRoute: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .route) },
-            onProxyUnroute: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .unroute) },
+            onConnectDirectly: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .connectDirectly) },
             onProxyCancelJoin: { proxyPoolModel.cancelJoinWait(accountID: account.id) },
             onDismissProxyOutcome: { proxyPoolModel.dismissOutcome(accountID: account.id) },
             // Issue #396: the in-app repair. Nil on a machine without the
@@ -402,7 +401,7 @@ struct AccountsSettingsPane: View {
 /// three actions, and the plain sentence Core wrote for it. A value type so
 /// the dialog can never drift out of sync with the row it came from.
 struct ProxyPoolConfirmation: Identifiable {
-    enum Action { case join, route, unroute, fixSignIn }
+    enum Action { case join, connectDirectly, fixSignIn }
 
     let account: DeckAccount
     let action: Action
@@ -412,8 +411,7 @@ struct ProxyPoolConfirmation: Identifiable {
     var title: String {
         switch action {
         case .join: return "Add \(account.label) to the proxy pool?"
-        case .route: return "Route \(account.label) sessions through the proxy?"
-        case .unroute: return "Stop routing \(account.label) sessions?"
+        case .connectDirectly: return "Connect \(account.label) directly?"
         case .fixSignIn: return "Fix the proxy sign-in for \(account.label)?"
         }
     }
@@ -421,8 +419,7 @@ struct ProxyPoolConfirmation: Identifiable {
     var confirmTitle: String {
         switch action {
         case .join: return "Add to Pool"
-        case .route: return "Route Sessions"
-        case .unroute: return "Stop Routing"
+        case .connectDirectly: return "Connect Directly"
         case .fixSignIn: return "Open Sign-in"
         }
     }
@@ -432,8 +429,7 @@ struct ProxyPoolConfirmation: Identifiable {
     var message: String {
         switch action {
         case .join: return ProxyPool.joinConfirmation(label: account.label)
-        case .route: return ProxyPool.routeConfirmation(label: account.label)
-        case .unroute: return ProxyPool.unrouteConfirmation(label: account.label)
+        case .connectDirectly: return ProxyPool.connectDirectlyConfirmation(label: account.label)
         case .fixSignIn: return ProxyRelogin.confirmation(label: account.label)
         }
     }
@@ -677,13 +673,12 @@ struct AccountRosterRow: View {
     var isRosterMutationInFlight: Bool = false
     /// Enables (true) or disables (false) statusline capture for this profile.
     var onSetStatusline: ((Bool) -> Void)?
-    /// Issue #279: this row's proxy pool + routing state. Nil renders NOTHING
+    /// Issue #279: this row's proxy line. Nil renders NOTHING
     /// — no line, no menu item — which is exactly what a machine without the
     /// proxy (and an old daemon) must show.
     var proxy: ProxyPoolRowPresentation?
     var onProxyJoin: (() -> Void)?
-    var onProxyRoute: (() -> Void)?
-    var onProxyUnroute: (() -> Void)?
+    var onConnectDirectly: (() -> Void)?
     var onProxyCancelJoin: (() -> Void)?
     var onDismissProxyOutcome: (() -> Void)?
     /// Issue #396: this row's in-app credential repair. Nil renders NOTHING
@@ -904,17 +899,6 @@ struct AccountRosterRow: View {
                 ? StatuslineCaptureControl.installedHelp
                 : StatuslineCaptureControl.enableHelp)
         }
-        // Issue #279: leaving the pool is not ModelDeck's operation, but
-        // UNROUTING is — it's the reversible half, and the ⋯ menu is where
-        // a reversal belongs (never a second button competing with the
-        // row's one quiet action). Confirmed like every other proxy action.
-        if proxy?.offersUnroute == true, let onProxyUnroute {
-            Divider()
-            Button("Stop routing sessions…", action: onProxyUnroute)
-                .disabled(isBusy)
-                .help("New sessions for this subscription stop going through the local proxy. "
-                    + "Running sessions are never touched.")
-        }
         // Issue #396: the repair stays reachable even for a member the proxy
         // still believes in — the row only PROMOTES it to a visible button
         // when the credential is actually broken. A user who knows a sign-in
@@ -988,7 +972,7 @@ struct AccountRosterRow: View {
         }
     }
 
-    /// Issue #279: "In pool · routed" and, when the account has earned one,
+    /// Issue #279: "In pool" and, when the account has earned one,
     /// exactly ONE quiet action beside it. The trailing slot follows the
     /// #199 precedence tested in Core: progress → unread outcome → action.
     @ViewBuilder
@@ -1002,7 +986,10 @@ struct AccountRosterRow: View {
                     Text(proxy.statusText)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        // With nothing beside it, a sentence that names a
+                        // setting to take out has to be readable in full.
+                        .lineLimit(proxy.display == .quiet ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 switch proxy.display {
                 case .joinWaiting:
@@ -1016,9 +1003,9 @@ struct AccountRosterRow: View {
                             .help(ProxyPool.joinWaitStopTooltip)
                             .accessibilityLabel("Stop waiting for \(account.label) sign-in")
                     }
-                case .routing:
+                case .connectingDirectly:
                     ProgressView().controlSize(.small)
-                    Text(ProxyPool.routingProgressText)
+                    Text(ProxyPool.connectingDirectlyText)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 case .note(let text):
@@ -1035,14 +1022,13 @@ struct AccountRosterRow: View {
                                 + "it completes.")
                             .accessibilityLabel("Add \(account.label) to the proxy pool")
                     }
-                case .action(.route):
-                    if let onProxyRoute {
-                        Button("Route sessions…", action: onProxyRoute)
+                case .action(.connectDirectly):
+                    if let onConnectDirectly {
+                        Button("Connect directly…", action: onConnectDirectly)
                             .controlSize(.small)
                             .disabled(isBusy)
-                            .help("New sessions for this subscription go through the local proxy. "
-                                + "Running sessions are never touched, and this is reversible.")
-                            .accessibilityLabel("Route \(account.label) sessions through the proxy")
+                            .help(ProxyPool.connectDirectlyConfirmation(label: account.label))
+                            .accessibilityLabel("Connect \(account.label) directly")
                     }
                 case .quiet:
                     EmptyView()
@@ -1386,6 +1372,10 @@ struct AccountRosterRow: View {
     /// launch the exact same provider login in Terminal.
     private var signInChipActionableHelp: String {
         let providerName = DeckProvider.from(account.provider)?.displayName ?? "the provider"
+        // The card's own explanation, so both places say why.
+        if account.needsSignInToLeaveProxy, let recovery = DeckFreshness.signInRecovery(for: account) {
+            return "\(recovery.text). \(recovery.tooltip)"
+        }
         if account.healthChip == .idleSignIn {
             return "This subscription's sign-in renews when it is next used; its usage data is paused until then. Launch \(providerName)'s own login in Terminal to refresh now"
         }
@@ -1394,7 +1384,10 @@ struct AccountRosterRow: View {
 
     /// Issue #149: VoiceOver hears WHICH case it is, then the same action.
     private var signInChipAccessibilityLabel: String {
-        account.healthChip == .idleSignIn
+        if account.needsSignInToLeaveProxy, let recovery = DeckFreshness.signInRecovery(for: account) {
+            return "\(recovery.accessibilityLabel) Sign in again: \(account.label)"
+        }
+        return account.healthChip == .idleSignIn
             ? "Idle, sign-in renews on next use. Sign in now: \(account.label)"
             : "Sign in again: \(account.label)"
     }
@@ -1529,10 +1522,10 @@ struct GeneralSettingsPane: View {
     /// Issue #96: bundled background-service status + the only home of the
     /// legacy-LaunchAgent takeover action.
     @ObservedObject var daemonSetupModel: DaemonSetupModel
-    /// Issue #422: the managed-proxy choice, its upgrade path from a
-    /// decline, and the "stop managing" rollback with its restore steps.
+    /// Issue #422: the managed-proxy choice, and the "stop managing"
+    /// rollback with its restore steps.
     @ObservedObject var proxyOnboardingModel: ManagedProxyOnboardingModel
-    let managedProxyAvailable: Bool
+    @ObservedObject var managedProxyModel: ManagedProxyModel
     /// Shared with the popover gear menu — one status read at load(), one
     /// published value behind both toggles.
     @ObservedObject var launchAtLoginModel: LaunchAtLoginModel
@@ -1571,7 +1564,7 @@ struct GeneralSettingsPane: View {
         case .byRemaining:
             return deckModel.byRemainingCaption
         case .byZeroWeightings:
-            return "Subscriptions whose row shows routing weight 0 hide automatically. The right-click Hide line is off in this mode."
+            return "Subscriptions whose row shows routing weight 0 hide automatically. Claude has no weights, so it never hides this way. The right-click Hide line is off in this mode."
         }
     }
 
@@ -2055,12 +2048,14 @@ struct GeneralSettingsPane: View {
             // takeover can be triggered (explicit, confirmed action).
             BackgroundServiceSection(model: daemonSetupModel)
 
-            // Issue #422: the first-launch choice, revisitable — the ONLY
-            // place it can be changed after launch, and the only home of the
-            // rollback that prints the user's own launchd restore steps.
+            // Issue #422: the only home of the rollback that prints the
+            // user's own launchd restore steps. Decision 0047: and of the
+            // old Claude sign-ins.
             ManagedProxySection(
                 model: proxyOnboardingModel,
-                available: managedProxyAvailable
+                proxyModel: managedProxyModel,
+                facts: statusModel.deckState?.managedProxy,
+                onSigninsChanged: { await statusModel.refresh() }
             )
 
             // Issue #524: whether receipts can name the profile that spent a
@@ -2456,7 +2451,7 @@ struct GeneralSettingsPane: View {
             DeckProvider.from($0.provider) == provider
         }
         if let active = accounts.first(where: { $0.isDefault }) {
-            return .active(label: active.label)
+            return .active(active)
         }
         return accounts.isEmpty ? .noAccounts : .noneActive
     }
@@ -2739,7 +2734,7 @@ struct ToolStatusRow: View {
     /// whether that's because there are no accounts at all or because none
     /// of the existing ones is active. The two get distinct captions.
     enum ActiveAccountStatus: Equatable {
-        case active(label: String)
+        case active(DeckAccount)
         case noneActive
         case noAccounts
     }
@@ -2798,7 +2793,7 @@ struct ToolStatusRow: View {
             // never reads as a provider-wide claim. Health for every other
             // account lives in the Accounts pane.
             VStack(alignment: .trailing, spacing: 2) {
-                HealthChipView(chip: probe.healthChip)
+                HealthChipView(chip: probe.healthChip(active: activeSubscription))
                 Text(activeAccountCaption)
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
@@ -2807,9 +2802,13 @@ struct ToolStatusRow: View {
         }
     }
 
+    private var activeSubscription: DeckAccount? {
+        if case .active(let account) = activeAccount { account } else { nil }
+    }
+
     private var activeAccountCaption: String {
         switch activeAccount {
-        case .active(let label): return "Active: \(label)"
+        case .active(let account): return "Active: \(account.label)"
         case .noneActive: return "No active subscription"
         case .noAccounts: return "No subscriptions"
         }
@@ -2817,8 +2816,8 @@ struct ToolStatusRow: View {
 
     private var activeAccountHelp: String {
         switch activeAccount {
-        case .active(let label):
-            return "Auth state of the active subscription (\(label)). Per-subscription health is in the Subscriptions pane."
+        case .active(let account):
+            return "Auth state of the active subscription (\(account.label)). Per-subscription health is in the Subscriptions pane."
         case .noneActive:
             return "\(provider.displayName) subscriptions exist but none is active — activate one in the Subscriptions pane."
         case .noAccounts:

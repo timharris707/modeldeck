@@ -108,7 +108,7 @@ struct Issue539SoftRepairedBannerTests {
             "threshold": 3,
             "alerts": [{
               "accountId": "placeholder-account",
-              "provider": "claude",
+              "provider": "codex",
               "label": "Placeholder Sub",
               "consecutiveFailures": 7,
               "lastFailureAt": "2026-08-20T21:00:00.000Z",
@@ -136,7 +136,7 @@ struct Issue539SoftRepairedBannerTests {
             "threshold": 3,
             "alerts": [{
               "accountId": "placeholder-account",
-              "provider": "claude",
+              "provider": "codex",
               "label": "Placeholder Sub",
               "consecutiveFailures": 7,
               "lastFailureAt": "2026-08-20T21:00:00.000Z",

@@ -280,11 +280,12 @@ const assertOwnerOnlyDirectory = claudeProfile.assertOwnerOnlyDirectory;
 // path insulates the session (and every subagent — the CLI forwards the var
 // into spawned subprocesses) from later flips.
 //
-// CLAUDE_SECURESTORAGE_CONFIG_DIR must ALWAYS carry the same string: a
-// global secure-storage scope pointing at a different profile would make a
-// pinned session store its transcript under one profile while authenticating
-// as another. Verified on Claude Code 2.1.216; the keychain-scope derivation
-// is an undocumented internal — revalidate on CLI upgrades.
+// CLAUDE_SECURESTORAGE_CONFIG_DIR is only set for a process ModelDeck starts
+// itself, always to the same string. In a shell or Mac-wide it would outlive
+// the folder it belongs to: an app or alias that names another profile with
+// CLAUDE_CONFIG_DIR alone would show that profile and sign in as this one.
+// Without it Claude Code takes the sign-in from CLAUDE_CONFIG_DIR (measured on
+// 2.1.216 to 2.1.356; undocumented, so check again on CLI upgrades).
 /// The one-line form of the guarded #277 pointer, for launch PREVIEWS
 /// (CodeRabbit, PR #301): same absolute-path lookup, same non-empty-only
 /// export, same stale-managed-key clear, and xtrace suspended around the
@@ -312,6 +313,9 @@ export function claudeProxyPointerShellSnippet(keychainService = LEGACY_CLIENT_K
   ].join('; ');
 }
 
+/// Set in launchd next to CLAUDE_CONFIG_DIR, with the same path.
+export const CLAUDE_LAUNCHD_PIN_MARK = 'MODELDECK_LAUNCHD_CLAUDE_PIN';
+
 export function claudePinnedEnvFileContent(
   profileRealPath,
   proxyRouted = false,
@@ -328,8 +332,9 @@ export function claudePinnedEnvFileContent(
   return [
     '# Written by ModelDeck at account activation. Do not edit.',
     '# Pins new Claude Code sessions to the active profile real path so a',
-    '# later account switch cannot split their session storage. Both',
-    '# variables must always carry the same value (issue #66).',
+    '# later account switch cannot split their session storage (issue #66).',
+    '# The sign-in follows that folder, so a command that names another one',
+    '# gets that one\'s sign-in.',
     '#',
     '# The whole block is skipped when a pin is already exported: a nested',
     '# shell belongs to the SESSION that started it, and repinning it to',
@@ -337,9 +342,18 @@ export function claudePinnedEnvFileContent(
     '# profiles and strip its inherited credential state (adversarial',
     '# review of #278, blocker 3). Only pin-less shells — fresh terminals —',
     '# adopt the active account.',
-    'if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then',
+    '#',
+    '# A pin that came from launchd is not such a choice: every window of a',
+    '# terminal app inherits the one from when the app was opened. ModelDeck',
+    '# marks it, so those windows follow a later switch. Shells a running',
+    '# session starts never do.',
+    'if [ -z "${CLAUDE_CONFIG_DIR:-}" ] || {',
+    `  [ "\${CLAUDE_CONFIG_DIR:-}" = "\${${CLAUDE_LAUNCHD_PIN_MARK}:-}" ] &&`,
+    '  [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}" ]',
+    '}; then',
+    `  unset ${CLAUDE_LAUNCHD_PIN_MARK}`,
     `  export CLAUDE_CONFIG_DIR=${quoted}`,
-    `  export CLAUDE_SECURESTORAGE_CONFIG_DIR=${quoted}`,
+    '  unset CLAUDE_SECURESTORAGE_CONFIG_DIR',
     // An inherited stale __modeldeck_xtrace=1 must not re-enable tracing
     // for a shell that never had it on (CodeRabbit, PR #301).
     '  unset __modeldeck_xtrace',
@@ -385,6 +399,16 @@ export function claudePinnedEnvFileContent(
     ]),
     '  if [ "${__modeldeck_xtrace:-}" = "1" ]; then set -x; fi',
     '  unset __modeldeck_xtrace',
+    '#',
+    '# Editors (VS Code, Cursor) reopen their terminals after a restart with',
+    '# the environment they had: pinned, and with a proxy key ModelDeck set.',
+    '# For a profile that uses neither a key setting nor an address on this',
+    '# Mac, that key would go to Anthropic and be refused. A running session',
+    '# keeps what it started with.',
+    'elif [ "${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1" ] &&',
+    '  [ -z "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}" ] &&',
+    '  ! command grep -Eq \'"apiKeyHelper"|"ANTHROPIC_BASE_URL"[[:space:]]*:[[:space:]]*"http:\' "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null; then',
+    '  unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY',
     'fi',
     '',
   ].join('\n');

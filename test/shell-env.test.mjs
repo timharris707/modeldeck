@@ -189,18 +189,21 @@ test('a nested shell with pins keeps its session identity and key — no repin (
   // The file on disk is the NEW direct profile's — what a nested shell
   // would source after the flip.
   fs.writeFileSync(path.join(dataDir, 'claude-env.sh'), claudePinnedEnvFileContent('/profiles/new-direct', false));
+  const old = path.join(home, 'old-proxied');
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, 'settings.json'), '{ "apiKeyHelper": "placeholder" }');
   const output = execFileSync('/bin/sh', ['-c', 'set -eu; . "$HOME/.zshenv"; printf "<%s|%s|%s>" "$CLAUDE_CONFIG_DIR" "${ANTHROPIC_API_KEY-unset}" "${MODELDECK_MANAGED_ANTHROPIC_API_KEY-unset}"'], {
     env: {
       HOME: home,
       PATH: process.env.PATH,
       // Inherited from the old proxied session:
-      CLAUDE_CONFIG_DIR: '/profiles/old-proxied',
-      CLAUDE_SECURESTORAGE_CONFIG_DIR: '/profiles/old-proxied',
+      CLAUDE_CONFIG_DIR: old,
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: old,
       ANTHROPIC_API_KEY: 'inherited-managed-placeholder',
       MODELDECK_MANAGED_ANTHROPIC_API_KEY: '1',
     },
   }).toString();
-  assert.equal(output, '</profiles/old-proxied|inherited-managed-placeholder|1>');
+  assert.equal(output, `<${old}|inherited-managed-placeholder|1>`);
 });
 
 test('an unproxied profile clears an inherited key, but never the user\'s own (CodeRabbit, PR #278)', darwinOnly, (t) => {
@@ -271,12 +274,12 @@ test('override path agrees end-to-end: daemon write path and generated block sou
   assert.ok(fs.existsSync(overrideFile));
 
   // ...and a shell sourcing the installed block with the same override
-  // exports the pinned pair from that exact file.
+  // takes the folder from that exact file, and no separate sign-in folder.
   const output = execFileSync('/bin/sh', ['-c', '. "$HOME/.zshenv"; printf "%s\\n%s" "$CLAUDE_CONFIG_DIR" "$CLAUDE_SECURESTORAGE_CONFIG_DIR"'], {
     env: { HOME: home, PATH: process.env.PATH, MODELDECK_CLAUDE_SHELL_ENV_FILE: overrideFile },
   }).toString();
   const realProfile = fs.realpathSync(profileHome);
-  assert.deepEqual(output.split('\n'), [realProfile, realProfile]);
+  assert.deepEqual(output.split('\n'), [realProfile, '']);
 });
 
 // Issue #161: the Codex block freezes CODEX_HOME per terminal by resolving

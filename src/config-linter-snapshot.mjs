@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readCodexAccountId } from './adapters/codex.mjs';
+import { isOwnClaudeHelper } from './claude-direct.mjs';
 import { inspectJsonObjectAt, inspectJsonObjectDocument, inspectTopLevelJsonObject } from './shared-scope.mjs';
 
 const CLAUDE_BLOCK = '# >>> ModelDeck Claude identity switching >>>';
@@ -177,8 +178,22 @@ async function inspectActivationLink(link, profilesDir, { lstat, realpath }) {
   }
 }
 
-function sanitizedSettings(source) {
+/// Decision 0047: what tells the address and key setting ModelDeck itself
+/// wrote to route this profile. Null once it has moved the profile: the same values are
+/// then the person's own, unless an older ModelDeck wrote them again later.
+function modelDeckRouting(account, service) {
+  const { claudeDirect, clientKeyHelper } = account.metadata || {};
+  const movedAt = Date.parse(claudeDirect?.movedAt ?? '');
+  if (Number.isFinite(movedAt) && !(Date.parse(clientKeyHelper?.writtenAt ?? '') > movedAt)) return null;
+  return { account, addresses: ['http://127.0.0.1:8317', service?.cliproxyBaseUrl] };
+}
+
+/// The settings facts the rules need. A key setting, a credential and the rest
+/// of an address never leave this function.
+function sanitizedSettings(source, routing) {
   const object = inspectJsonObjectDocument(source);
+  const stringAt = (property) => (source[property?.start] === '"'
+    ? JSON.parse(source.slice(property.start, property.end)) : null);
   const result = {};
   if (object.properties.some((property) => property.key === 'apiKeyHelper')) result.apiKeyHelper = true;
   const env = {};
@@ -189,24 +204,31 @@ function sanitizedSettings(source) {
   }
   const envObject = inspectJsonObjectAt(source, envProperty.start);
   if (envObject.close + 1 !== envProperty.end) throw new Error('settings.json env must be an object');
+  // An empty string is Claude Code's "not set", so it is no credential.
   for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
-    if (envObject.properties.some((property) => property.key === key)) env[key] = true;
+    if (envObject.properties.some((property) => property.key === key && stringAt(property) !== '')) env[key] = true;
   }
   const baseUrl = envObject.properties.findLast((property) => property.key === 'ANTHROPIC_BASE_URL');
   if (baseUrl) {
     env.ANTHROPIC_BASE_URL = source[baseUrl.start] === '"'
       ? safeUrlOrigin(JSON.parse(source.slice(baseUrl.start, baseUrl.end)))
       : 'not-a-string';
+    const address = stringAt(baseUrl);
+    // A path breaks Anthropic's own address too. Named, never shown.
+    if (env.ANTHROPIC_BASE_URL === 'https://api.anthropic.com' && new URL(address).pathname !== '/') env.ANTHROPIC_BASE_URL += '/…';
+    const helper = object.properties.findLast((property) => property.key === 'apiKeyHelper');
+    if (address && routing?.addresses.includes(address) && helper && isOwnClaudeHelper(routing.account, stringAt(helper))
+      && !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN) result.routedByModelDeck = true;
   }
   result.env = env;
   return result;
 }
 
-async function inspectSettings(file, io, guard) {
+async function inspectSettings(file, io, guard, routing) {
   try {
     const source = await readRegularText(file, io, guard);
     if (source == null) return { status: 'ok', path: file, value: { env: {} } };
-    return { status: 'ok', path: file, value: sanitizedSettings(source) };
+    return { status: 'ok', path: file, value: sanitizedSettings(source, routing) };
   } catch (error) {
     return { status: 'unknown', path: file, reason: safeError(error) };
   }
@@ -301,7 +323,7 @@ async function inspectShell(zshenvPath, claudeShellEnvFile, io) {
   try {
     const raw = await readRegularText(claudeShellEnvFile, io) || '';
     const readExport = (name) => {
-      const match = raw.match(new RegExp(`^export ${name}=(.*)$`, 'm'));
+      const match = raw.match(new RegExp(`^\\s*export ${name}=(.*)$`, 'm'));
       if (!match) return null;
       const encoded = match[1].trim();
       if (encoded.startsWith("'") && encoded.endsWith("'")) {
@@ -619,9 +641,7 @@ async function proxySnapshot({ service, accounts, codexProfiles, cliproxyConfigD
     // apply on a client of another Mac's pool, so they report nothing.
     const unavailable = { status: 'remote', ...remote };
     return {
-      expectedOrigin: safeUrlOrigin(service.cliproxyBaseUrl),
       managed: false,
-      roster: unavailable,
       authFiles: unavailable,
       managementKey: unavailable,
       usageQueue: unavailable,
@@ -633,7 +653,6 @@ async function proxySnapshot({ service, accounts, codexProfiles, cliproxyConfigD
   try { weights = await service?.readProxyWeights?.({ includeEmpty: true }); }
   catch (error) { readError = safeError(error); }
   let authFiles;
-  let roster;
   if (weights) {
     const claudeAccounts = new Map(accounts
       .filter((account) => account.provider === 'claude' && account.identity)
@@ -648,25 +667,20 @@ async function proxySnapshot({ service, accounts, codexProfiles, cliproxyConfigD
         : codexAccounts.get(file.identity) || null,
     }));
     authFiles = { status: 'ok', files, issues: weights.issues || [] };
-    roster = { status: 'ok', accountIds: [...new Set(files.map((file) => file.claimedAccountId).filter(Boolean))].sort() };
   } else {
     const directory = await inspectDirectory(cliproxyAuthDir, { lstat: io.lstat, uid: io.uid });
     if (directory.status === 'ok' && !directory.isDirectory) {
       authFiles = { status: 'not-installed', path: cliproxyAuthDir };
-      roster = { status: 'ok', accountIds: [] };
     } else {
       authFiles = { status: 'unknown', path: cliproxyAuthDir, reason: readError || 'no readable proxy auth metadata' };
-      roster = { status: 'unknown', reason: authFiles.reason };
     }
   }
   const config = await inspectDirectory(cliproxyConfigDir, { lstat: io.lstat, uid: io.uid });
   const reportedManaged = service?.managedProxyAppReport?.managed;
   return {
-    expectedOrigin: safeUrlOrigin(service?.cliproxyBaseUrl || 'http://127.0.0.1:8317'),
     managed: typeof reportedManaged === 'boolean'
       ? reportedManaged
       : config.status === 'ok' && !config.isDirectory ? false : null,
-    roster,
     authFiles,
     managementKey: await inspectManagementKey(cliproxyManagementKeyPath, io),
     usageQueue: await inspectUsageQueueRetention(usageQueueConsumerEnabled, cliproxyConfigDir, io),
@@ -763,13 +777,15 @@ export async function collectConfigLintSnapshot({
   uid = service?.uid ?? process.getuid?.(),
 } = {}) {
   const io = { readFile, readOpenedFile: readManagedFile, lstat, realpath, access, open, readdir, uid };
-  const accounts = store.listAccounts().map((account) => ({
+  const storedAccounts = store.listAccounts();
+  const accounts = storedAccounts.map((account) => ({
     id: account.id,
     provider: account.provider,
     enabled: account.enabled,
     identity: account.identity,
     profileRef: account.profileRef,
   }));
+  const routings = new Map(storedAccounts.map((account) => [account.id, modelDeckRouting(account, service)]));
   const claudeAccounts = accounts.filter((account) => account.provider === 'claude');
   const codexAccounts = accounts.filter((account) => account.provider === 'codex');
   const profileRoots = {
@@ -798,7 +814,7 @@ export async function collectConfigLintSnapshot({
       accountId: account.id,
       path: account.profileRef,
       home: inspected.home,
-      settings: await inspectSettings(path.join(inspected.canonicalPath, 'settings.json'), io, guard),
+      settings: await inspectSettings(path.join(inspected.canonicalPath, 'settings.json'), io, guard, routings.get(account.id)),
       claudeJson: await inspectClaudeJson(path.join(inspected.canonicalPath, '.claude.json'), io, guard),
       memory: await inspectMemory(path.join(inspected.canonicalPath, 'memory'), io, guard),
     };
