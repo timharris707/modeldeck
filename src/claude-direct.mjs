@@ -5,6 +5,7 @@ import { LEGACY_CLIENT_KEY_HELPER, clientKeyHelperCommand } from './client-key-h
 
 export const ANTHROPIC_DIRECT_URL = 'https://api.anthropic.com';
 const CREDENTIAL_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'];
+export const OTHER_CREDENTIAL_KEYS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS'];
 
 // JSON numbers are not all exactly representable as JavaScript Numbers. A
 // settings rewrite must preserve every untouched value, including large
@@ -19,7 +20,7 @@ function parseJsonPreservingNumberValues(raw) {
   ));
 }
 
-export function isJsonObject(value) {
+function isJsonObject(value) {
   return Boolean(value)
     && typeof value === 'object'
     && !Array.isArray(value)
@@ -56,8 +57,25 @@ export function isOwnClaudeHelper(account, helper) {
   try { return Boolean(service) && clientKeyHelperCommand(service) === helper; } catch { return false; }
 }
 
+// A key setting that is missing or blank gives Claude Code nothing.
+const isBlankHelper = (helper) => helper == null || (typeof helper === 'string' && !helper.trim());
+
+/// A key setting ModelDeck cannot have written.
+export function isPersonsClaudeHelper(account, helper) {
+  return !isBlankHelper(helper) && !isOwnClaudeHelper(account, helper);
+}
+
+/// Nothing in these settings supplies a key, so Claude Code sends the person's
+/// own Claude sign-in to whatever address they name.
+function claudeSendsStoredSignIn(settings) {
+  return isBlankHelper(settings.apiKeyHelper) && !claudeCredentialKeys(settings).length
+    && !OTHER_CREDENTIAL_KEYS.some((key) => settings.env?.[key]);
+}
+
 /// Where a profile's settings send Claude:
-///   'ours'   ModelDeck's address AND ModelDeck's key setting, both exact;
+///   'ours'   ModelDeck's exact address, with ModelDeck's exact key setting or
+///            with nothing that supplies a key. Older versions gave the second
+///            kind its key through the shell file;
 ///   'direct' exactly what the move writes;
 ///   'local'  another setup that points at this Mac: the person's own;
 ///   'none'   anything else, including a company gateway.
@@ -67,8 +85,9 @@ export function claudeRoute(settings, { account, proxyBaseUrls }) {
   const address = env.ANTHROPIC_BASE_URL;
   if (address === ANTHROPIC_DIRECT_URL && CREDENTIAL_KEYS.every((key) => env[key] === '')
     && !Object.hasOwn(settings, 'apiKeyHelper')) return 'direct';
-  if (proxyBaseUrls.includes(address) && isOwnClaudeHelper(account, settings.apiKeyHelper)
-    && !claudeCredentialKeys(settings).length) return 'ours';
+  const keyWasOurs = claudeSendsStoredSignIn(settings)
+    || (isOwnClaudeHelper(account, settings.apiKeyHelper) && !claudeCredentialKeys(settings).length);
+  if (proxyBaseUrls.includes(address) && keyWasOurs) return 'ours';
   return isLoopbackUrl(address) ? 'local' : 'none';
 }
 

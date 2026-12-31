@@ -8,7 +8,6 @@ import {
   activateClaudeProfile,
   adoptLegacyClaudeHome,
   claudePinnedEnvFileContent,
-  claudeProxyPointerShellSnippet,
   claudeProfileEnv,
   createClaudeProfileHome,
   fetchClaudeUsage,
@@ -887,63 +886,14 @@ test('pinned env file exports the quoted folder and clears the separate sign-in 
   // that already carries a pin is never repinned to a later activation.
   // Which windows are, is run in test/claude-shell-pin.test.mjs.
   assert.ok(content.includes('if [ -z "${CLAUDE_CONFIG_DIR:-}" ] || {'), 'repin guard present');
-  // CodeRabbit (PR #278): an unproxied profile must EXPORT no key, but it
-  // must still CLEAR one ModelDeck previously exported. The clear is
-  // guarded on our own marker so a key the user set for their own tooling
-  // is never touched.
-  assert.ok(!/^\s*export ANTHROPIC_API_KEY=/m.test(content), 'no export on an unproxied profile');
+  // CodeRabbit (PR #278): it exports no key, but it must still CLEAR one an
+  // older ModelDeck exported. The clear is guarded on our own marker so a key
+  // the user set for their own tooling is never touched.
+  assert.doesNotMatch(content, /export ANTHROPIC_API_KEY|find-generic-password|pool-client-key/);
   assert.ok(content.includes('unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY'));
   assert.ok(content.includes('"${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1"'), 'guarded on our marker');
   assert.ok(content.endsWith('\n'));
   assert.throws(() => claudePinnedEnvFileContent(), /real path is required/);
-});
-
-test('proxy-routed pinned env file adds the guarded Keychain pointer without changing the quoted pins', { skip: process.platform !== 'darwin' && 'Keychain strings are macOS-only; the Linux block is in client-key-linux.test.mjs' }, () => {
-  const content = claudePinnedEnvFileContent("/profiles/o'brien", true);
-  const expected = `'/profiles/o'\\''brien'`;
-  assert.ok(content.includes(`export CLAUDE_CONFIG_DIR=${expected}`));
-  assert.ok(content.includes('unset CLAUDE_SECURESTORAGE_CONFIG_DIR'));
-  // #278 review, major 1: absolute-path lookup (with a test-only seam),
-  // captured into a scratch variable; only a NON-EMPTY value is exported —
-  // an empty ANTHROPIC_API_KEY would override stored OAuth.
-  assert.ok(content.includes(
-    '__modeldeck_key="$("${MODELDECK_SECURITY_BIN:-/usr/bin/security}" find-generic-password -s cli-proxy-api-client -w 2>/dev/null || true)"',
-  ));
-  assert.ok(content.includes('if [ -n "${__modeldeck_key:-}" ]; then'));
-  assert.ok(content.includes('export ANTHROPIC_API_KEY="$__modeldeck_key"'));
-  // The marker (CodeRabbit, PR #278) records that WE set the key, so the
-  // unproxied branch can clear ours without touching the user's own.
-  assert.ok(content.includes('export MODELDECK_MANAGED_ANTHROPIC_API_KEY=1'));
-  // A vanished item clears a stale inherited managed key — the only unset
-  // a proxied profile performs.
-  assert.ok(content.includes('unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY'));
-  // #278 review, major 1: xtrace is suspended around the credential lines.
-  assert.ok(content.includes('case $- in *x*) __modeldeck_xtrace=1; set +x;; esac'));
-  assert.ok(content.includes('if [ "${__modeldeck_xtrace:-}" = "1" ]; then set -x; fi'));
-  assert.ok(content.endsWith('\n'));
-
-  // Issue #522: the per-profile service changes the ITEM NAME and nothing
-  // else. Every property asserted above must survive verbatim, or the
-  // per-profile world has quietly lost a guard the shared world had.
-  const perProfile = claudePinnedEnvFileContent(
-    "/profiles/o'brien", true, 'cli-proxy-api-client.7f3c9e21-4a0b-4d55-9f8e-2c1b0a9d7e64',
-  );
-  assert.ok(perProfile.includes(
-    '__modeldeck_key="$("${MODELDECK_SECURITY_BIN:-/usr/bin/security}" find-generic-password'
-    + ' -s cli-proxy-api-client.7f3c9e21-4a0b-4d55-9f8e-2c1b0a9d7e64 -w 2>/dev/null || true)"',
-  ));
-  assert.equal(
-    perProfile.replace('cli-proxy-api-client.7f3c9e21-4a0b-4d55-9f8e-2c1b0a9d7e64', 'cli-proxy-api-client'),
-    content,
-    'the service name is the only difference between the shared and per-profile blocks',
-  );
-  // The one-line preview a user pastes carries the same item and the same
-  // xtrace suspension (CodeRabbit, PR #301) — never the shared item once the
-  // profile has its own.
-  const snippet = claudeProxyPointerShellSnippet('cli-proxy-api-client.7f3c9e21-4a0b-4d55-9f8e-2c1b0a9d7e64');
-  assert.ok(snippet.includes('find-generic-password -s cli-proxy-api-client.7f3c9e21-4a0b-4d55-9f8e-2c1b0a9d7e64 -w'));
-  assert.ok(!snippet.includes('-s cli-proxy-api-client -w'));
-  assert.ok(snippet.includes('case $- in *x*) __modeldeck_xtrace=1; set +x;; esac'));
 });
 
 test('shared profile helpers preserve provider-specific required and invalid-name errors', async (t) => {

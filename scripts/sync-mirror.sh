@@ -66,15 +66,12 @@ STRIPPED_PATHS=(
   "docs/HANDOFF.md"
   "docs/ACCOUNT_ONBOARDING.md"
   "docs/lane-routing-policy.md"
-  "docs/live-proxy-ops.md"
   "docs/linux-install.md"
   "docs/incidents"
   "scripts/lane-codex.sh"
   "scripts/lane-watch.mjs"
-  "scripts/live-proxy-swap.sh"
   "test/lane-codex-args.test.mjs"
   "design/mac-app-roadmap.md"
-  "ops"
   ".github/workflows/test-linux.yml"
 )
 for stripped_path in "${STRIPPED_PATHS[@]}"; do

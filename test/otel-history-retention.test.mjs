@@ -148,7 +148,6 @@ test('TRIPWIRE #701: the daily retention schedule prunes OTLP history and then r
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     logUsageSnapshotPrune: () => {},
-    logRequestUsagePrune: () => {},
     logOtelQuarantinePrune: () => {},
     logOtelHistoryPrune: (counts) => pruneLogs.push(counts),
     logFreePageReclaim: (passes, remaining) => reclaimLogs.push({ passes, remaining }),
@@ -249,7 +248,6 @@ test('TRIPWIRE #701: shutdown during a scheduled prune waits for the run to sett
     // has started shutdown; later yields pass.
     yieldToServeLoop: async () => { yields += 1; if (yields === 1) await pruneGate; },
     logUsageSnapshotPrune: () => {},
-    logRequestUsagePrune: () => {},
     logOtelQuarantinePrune: () => {},
     logOtelHistoryPrune: () => {},
     logFreePageReclaim: () => {},
@@ -302,7 +300,6 @@ test('TRIPWIRE #701: shutdown during the reclaim itself waits for the current pa
     // The prunes find nothing and never yield; the first yield is the reclaim's.
     yieldToServeLoop: async () => { if (passes === 1) await reclaimGate; },
     logUsageSnapshotPrune: () => {},
-    logRequestUsagePrune: () => {},
     logOtelQuarantinePrune: () => {},
     logOtelHistoryPrune: () => {},
     logFreePageReclaim: () => {},

@@ -3,15 +3,14 @@ import Testing
 @testable import ModelDeckMacCore
 
 // Issue #319: the Hide/Show Accounts system — master switch (default ON),
-// three mutually exclusive modes (By account / By remaining / By zero
-// weightings), the right-click manual override, and the migration from the
-// 0.4.1 eye toggle. Per the grilled design (Tim-confirmed on the issue):
+// two mutually exclusive modes (By account / By remaining), the right-click
+// manual override, and what a mode saved by an older version reads as. Per the grilled design (Tim-confirmed on the issue):
 // the By-remaining renewal horizon is a fixed DROPDOWN of rolling windows
 // (12 hours … "7 days (All)", default 24 hours), and manual wins BOTH ways
 // across its independent criteria — Hide always hides, Show pins visible
 // even when an enabled automatic criterion fails. Every mode
-// keeps the #315/#316/#317 visual-only contract: nothing here may touch
-// routing, health, renewal, or the menu-bar number, and counts keep
+// keeps the #315 visual-only contract: nothing here may touch
+// health, renewal, or the menu-bar number, and counts keep
 // stating roster totals. Placeholder names/emails only.
 
 private let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -24,8 +23,7 @@ private func account(
     _ id: String,
     provider: String = "claude",
     label: String,
-    enabled: Bool = true,
-    proxyWeight: Int? = nil,
+    enabled: Bool = true
 ) -> DeckAccount {
     DeckAccount(
         id: id,
@@ -33,8 +31,7 @@ private func account(
         label: label,
         identity: "\(id)@example.com",
         enabled: enabled,
-        isDefault: false,
-        proxyWeight: proxyWeight,
+        isDefault: false
     )
 }
 
@@ -81,25 +78,6 @@ private func resetsFixture() -> DeckState {
     )
 }
 
-/// The #315 pool fixture shape, for the By-zero-weightings mode: z2
-/// and z4 are parked (weight 0).
-private func poolFixture() -> DeckState {
-    DeckState(
-        accounts: [
-            account("z1", label: "Studio", proxyWeight: 5),
-            account("z2", label: "Client", proxyWeight: 0),
-            account("z3", label: "Personal"),
-            account("z4", label: "Workshop", proxyWeight: 0),
-        ],
-        usage: [
-            snapshot("z1", scope: "5h", remaining: 40, resetsAt: iso(3_600)),
-            snapshot("z2", scope: "5h", remaining: 5, resetsAt: iso(3_600)),
-            snapshot("z3", scope: "5h", remaining: 80, resetsAt: iso(3_600)),
-            snapshot("z4", scope: "5h", remaining: 60, resetsAt: iso(3_600)),
-        ]
-    )
-}
-
 @Suite("Issue #319 Hide/Show Subscriptions")
 @MainActor
 struct Issue319HideShowTests {
@@ -134,31 +112,62 @@ struct Issue319HideShowTests {
         #expect(claude.hiddenAccountCount == 0)
     }
 
-    // MARK: Migration from the 0.4.1 eye toggle
+    // MARK: The zero-weight mode older versions had
 
-    @Test func legacyEyeOnMapsToZeroWeightingsMode() {
-        let defaults = freshDefaults()
-        defaults.set(true, forKey: DeckPopoverModel.hideZeroWeightDefaultsKey)
-        let model = DeckPopoverModel(defaults: defaults)
-        #expect(model.hideShowEnabled)
-        #expect(model.hideMode == .byZeroWeightings,
-                "a 0.4.1 user hiding zero-weight rows keeps exactly that behavior")
+    /// Older versions could hide cards by proxy weight. No card has a weight,
+    /// so both saved forms of that choice read as By subscription. Neither is
+    /// written over, so going back to an older version keeps the choice.
+    @Test func aSavedZeroWeightChoiceReadsAsBySubscription() {
+        for saved: [String: Any] in [
+            ["modeldeck.popover.hideShow.mode": "by-zero-weightings"],
+            ["modeldeck.popover.hideZeroWeight": true],
+        ] {
+            let defaults = freshDefaults()
+            for (key, value) in saved { defaults.set(value, forKey: key) }
+            let model = DeckPopoverModel(defaults: defaults)
+            #expect(model.hideShowEnabled)
+            #expect(model.hideMode == .byAccount)
+            #expect(claudeColumn(model, resetsFixture()).rows.count == 5)
+            for (key, value) in saved {
+                #expect(defaults.object(forKey: key) as? NSObject == value as? NSObject, "\(key) was written over")
+            }
+            // A mode picked now sticks.
+            model.hideMode = .byRemaining
+            #expect(DeckPopoverModel(defaults: defaults).hideMode == .byRemaining)
+        }
     }
 
-    @Test func legacyEyeOffLandsOnTheByAccountDefault() {
-        let defaults = freshDefaults()
-        defaults.set(false, forKey: DeckPopoverModel.hideZeroWeightDefaultsKey)
-        #expect(DeckPopoverModel(defaults: defaults).hideMode == .byAccount)
-    }
+    /// That mode ignored the manual list, so a card hidden by hand before it
+    /// was showing. The update must not hide it, and the first new choice
+    /// replaces the old one whole.
+    @Test func aCardHiddenBeforeTheZeroWeightModeStaysOnTheDeck() {
+        func saved(_ extra: [String: Any]) -> UserDefaults {
+            let defaults = freshDefaults()
+            defaults.set(["r1"], forKey: "modeldeck.popover.hideShow.manualHidden")
+            for (key, value) in extra { defaults.set(value, forKey: key) }
+            return defaults
+        }
+        func hidden(_ defaults: UserDefaults) -> Set<String> {
+            DeckPopoverModel(defaults: defaults).manuallyHiddenAccountIDs
+        }
+        for old: [String: Any] in [
+            ["modeldeck.popover.hideShow.mode": "by-zero-weightings"],
+            ["modeldeck.popover.hideZeroWeight": true],
+        ] {
+            let defaults = saved(old)
+            #expect(claudeColumn(DeckPopoverModel(defaults: defaults), resetsFixture()).hiddenAccountCount == 0)
+            #expect(defaults.stringArray(forKey: "modeldeck.popover.hideShow.manualHidden") == ["r1"], "written over")
 
-    @Test func explicitStoredModeBeatsTheLegacyKey() {
-        // Once the new mode key exists, the legacy key is history — a later
-        // switch away from By zero weightings must stick across relaunches.
-        let defaults = freshDefaults()
-        defaults.set(true, forKey: DeckPopoverModel.hideZeroWeightDefaultsKey)
-        let model = DeckPopoverModel(defaults: defaults)
-        model.hideMode = .byRemaining
-        #expect(DeckPopoverModel(defaults: defaults).hideMode == .byRemaining)
+            DeckPopoverModel(defaults: defaults).setManualVisibility(.hidden, for: "r2")
+            #expect(hidden(defaults) == ["r2"])
+
+            let picked = saved(old)
+            DeckPopoverModel(defaults: picked).hideMode = .byRemaining
+            #expect(hidden(picked).isEmpty)
+        }
+        // Everyone else keeps what they hid.
+        #expect(hidden(saved([:])) == ["r1"])
+        #expect(hidden(saved(["modeldeck.popover.hideShow.mode": "by-account", "modeldeck.popover.hideZeroWeight": true])) == ["r1"])
     }
 
     // MARK: Persistence (all eight pieces of state)
@@ -212,16 +221,15 @@ struct Issue319HideShowTests {
 
     @Test func modesAreMutuallyExclusive() {
         // A single enum value IS the exclusivity; switching modes swaps the
-        // whole hiding rule rather than stacking. z2 (weight 0) hides only
-        // in By zero weightings; a manual hide applies only outside it.
+        // whole hiding rule rather than stacking.
         let model = DeckPopoverModel(defaults: freshDefaults())
-        let state = poolFixture()
-        model.hideMode = .byZeroWeightings
-        #expect(!claudeColumn(model, state).rows.map(\.id).contains("z2"))
+        let state = resetsFixture()
+        model.hideMode = .byRemaining
+        #expect(!claudeColumn(model, state).rows.map(\.id).contains("r5"))
         model.hideMode = .byAccount
         let byAccount = claudeColumn(model, state)
-        #expect(byAccount.rows.map(\.id).contains("z2"),
-                "leaving By zero weightings un-hides the automatic set")
+        #expect(byAccount.rows.map(\.id).contains("r5"),
+                "leaving By remaining un-hides the automatic set")
         #expect(byAccount.hiddenAccountCount == 0)
     }
 
@@ -556,52 +564,6 @@ struct Issue319HideShowTests {
         #expect(model.manuallyHiddenAccountIDs == ["d1"])
     }
 
-    // MARK: By zero weightings — exactly the #317 predicate
-
-    @Test func zeroWeightModeMatchesTheSharedPredicateRowForRow() {
-        let model = DeckPopoverModel(defaults: freshDefaults())
-        model.hideMode = .byZeroWeightings
-        for row in DeckBuilder.rows(state: poolFixture(), now: now) {
-            #expect(model.isRowHidden(row, now: now)
-                == DeckPopoverModel.isHiddenByZeroWeightFilter(row),
-                "mode and #317 predicate must agree on \(row.id) — one derivation, no fork")
-        }
-    }
-
-    @Test func zeroWeightModeIgnoresManualOverridesBothWays() {
-        // The context-menu line is disabled in this mode, and stale manual
-        // entries must not leak in as invisible extra rules — in EITHER
-        // direction: a hide on a routed row, or a pin on a ⑂ 0 row.
-        let model = DeckPopoverModel(defaults: freshDefaults())
-        model.setManualVisibility(.hidden, for: "z1")
-        model.setManualVisibility(.shown, for: "z2")
-        model.hideMode = .byZeroWeightings
-        let visible = Set(claudeColumn(model, poolFixture()).rows.map(\.id))
-        #expect(visible.contains("z1"),
-                "z1 shows weight 5 — By zero weightings must show it despite the manual hide")
-        #expect(!visible.contains("z2"),
-                "z2 shows ⑂ 0 — the Show pin must not override the automatic rule")
-        #expect(visible == ["z1", "z3"])
-    }
-
-    // MARK: Context-menu enablement
-
-    @Test func contextMenuLineEnabledPerMode() {
-        let model = DeckPopoverModel(defaults: freshDefaults())
-        model.hideMode = .byAccount
-        #expect(model.contextMenuHideShowEnabled)
-        model.hideMode = .byRemaining
-        #expect(model.contextMenuHideShowEnabled)
-        model.hideMode = .byZeroWeightings
-        #expect(!model.contextMenuHideShowEnabled,
-                "disabled (grayed), never hidden — the view renders the line regardless")
-        // Master OFF keeps the line usable: toggling while everything is
-        // visible is the peek-and-pin path.
-        model.hideMode = .byAccount
-        model.hideShowEnabled = false
-        #expect(model.contextMenuHideShowEnabled)
-    }
-
     // MARK: Everything hidden — never stranded
 
     @Test func everythingHiddenKeepsTheRosterCountAndTheEscapeHatch() {
@@ -643,29 +605,34 @@ struct Issue319HideShowTests {
                 model.setManualVisibility(.hidden, for: "r5")
             case .byRemaining:
                 model.hideResetsHorizon = .oneDay // r5 fails threshold and renewal legs
-            case .byZeroWeightings:
-                break // exercised on the pool fixture below
             }
-            let probeState = mode == .byZeroWeightings ? poolFixture() : state
-            let hiddenID = mode == .byZeroWeightings ? "z2" : "r5"
-            let visible = model.columns(for: probeState, now: now).flatMap(\.rows).map(\.id)
-            #expect(!visible.contains(hiddenID), "precondition: \(mode) really hides \(hiddenID)")
+            let visible = model.columns(for: state, now: now).flatMap(\.rows).map(\.id)
+            #expect(!visible.contains("r5"), "precondition: \(mode) really hides r5")
 
-            let worst = WorstRemainingCalculator.worstRemaining(in: probeState, now: now)
-            #expect(worst?.accountId == hiddenID,
+            let worst = WorstRemainingCalculator.worstRemaining(in: state, now: now)
+            #expect(worst == baselineWorst,
                     "\(mode): the hidden subscription still drives the menu-bar number")
             #expect(MenuBarSourceResolver.sourceAccountID(
-                pinnedSetting: nil, state: probeState, worstRemaining: worst) == hiddenID)
-            #expect(Set(DeckBuilder.rows(state: probeState, now: now).map(\.id))
-                .contains(hiddenID),
-                "\(mode): pure builders keep deriving hidden rows")
-            if mode != .byZeroWeightings {
-                #expect(worst == baselineWorst)
-                #expect(AvailabilityHealthEngine.report(
-                    for: .claude, state: state, now: now) == baselineHealth)
-                #expect(Set(DeckBuilder.rows(state: state, now: now).map(\.id)) == baselineRows)
-            }
+                pinnedSetting: nil, state: state, worstRemaining: worst) == "r5")
+            #expect(AvailabilityHealthEngine.report(
+                for: .claude, state: state, now: now) == baselineHealth)
+            #expect(Set(DeckBuilder.rows(state: state, now: now).map(\.id)) == baselineRows,
+                    "\(mode): pure builders keep deriving hidden rows")
         }
+    }
+
+    @Test func changeTrackingStillCoversHiddenAccounts() {
+        let model = DeckPopoverModel(defaults: freshDefaults())
+        model.setManualVisibility(.hidden, for: "r2")
+        var state = resetsFixture()
+        model.captureUsageChanges(state: state, now: now)
+        // r2's headline moves between opens; the tracker must report it
+        // even though the row is hidden.
+        state.usage = state.usage.map {
+            $0.accountId == "r2" ? snapshot("r2", remaining: 3, resetsAt: iso(3 * 86_400)) : $0
+        }
+        model.captureUsageChanges(state: state, now: now)
+        #expect(model.usageChange(for: "r2") != nil)
     }
 
     @Test func interleavedLayoutHonorsEveryMode() {

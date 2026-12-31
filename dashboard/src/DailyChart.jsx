@@ -3,7 +3,7 @@ import {
   Area, Bar, Brush, CartesianGrid, ComposedChart, DefaultZIndexes, ResponsiveContainer,
   Tooltip, XAxis, YAxis, ZIndexLayer,
 } from 'recharts';
-import { formatDayShort, formatHourOnly, formatHourShort, formatSubs, formatUsd } from './format.js';
+import { formatDayShort, formatHourOnly, formatHourShort, formatSubs } from './format.js';
 import { Legend, Why } from './ui.jsx';
 
 /*
@@ -149,10 +149,9 @@ export function readoutRows(series, bucketRow) {
   };
 }
 
-function Readout({ active, payload, label, series, unit, resolution, formatLabel }) {
+function Readout({ active, payload, label, series, resolution, formatLabel }) {
   if (!active || !payload || !payload.length) return null;
   const { shown, rest, restValue, total, empty } = readoutRows(series, payload[0].payload);
-  const format = unit === 'cost' ? formatUsd : formatSubs;
   return (
     <div className="tip">
       <div className="tip-head">
@@ -168,25 +167,25 @@ function Readout({ active, payload, label, series, unit, resolution, formatLabel
             {entry.mark || null}
             {entry.label}
           </span>
-          <span className="tip-value">{format(entry.value)}</span>
+          <span className="tip-value">{formatSubs(entry.value)}</span>
         </div>
       ))}
       {rest.length ? (
         <div className="tip-row">
           <span className="tip-name">{'+' + rest.length + ' more'}</span>
-          <span className="tip-value">{format(restValue)}</span>
+          <span className="tip-value">{formatSubs(restValue)}</span>
         </div>
       ) : null}
       <div className="tip-row tip-total">
         <span className="tip-name">Total</span>
-        <span className="tip-value">{format(total)}</span>
+        <span className="tip-value">{formatSubs(total)}</span>
       </div>
     </div>
   );
 }
 
 export default function DailyChart({
-  buckets, series, values, unit, resolution, selection, onSelect, height = 300,
+  buckets, series, values, resolution, selection, onSelect, height = 300,
   chartStyle = 'bars',
   /*
    * THE DRILL'S RE-USE (issue #386). The same chart draws three different time
@@ -229,7 +228,6 @@ export default function DailyChart({
     return rows;
   }, [buckets, series, values]);
 
-  const format = unit === 'cost' ? formatUsd : formatSubs;
   const inSelection = (bucket) => {
     if (!selection) return true;
     return bucket >= selection.from && bucket <= selection.to;
@@ -270,7 +268,7 @@ export default function DailyChart({
         minTickGap={16}
       />
       <YAxis
-        tickFormatter={(value) => (value === 0 ? '0' : format(value))}
+        tickFormatter={(value) => (value === 0 ? '0' : formatSubs(value))}
         tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
         axisLine={false}
         tickLine={false}
@@ -284,7 +282,6 @@ export default function DailyChart({
           <Readout
             {...props}
             series={series}
-            unit={unit}
             resolution={resolution}
             formatLabel={formatLabel}
           />
@@ -372,7 +369,7 @@ export default function DailyChart({
         <div className="chart-hint">
           Click a {resolution === 'hour' ? 'point' : 'day'} to scope everything below it; drag the rail to scope a range.
           {selection ? ' Click the same one again to clear.' : ''}
-          <Why text="The blocks, the model table and the headline detail all follow the chart's selection — under either chart style, which changes the marks and nothing else. The headline total always stays the full range, so you can see the part against the whole." />
+          <Why text="The blocks and the headline detail follow the chart's selection — under either chart style, which changes the marks and nothing else. The headline total always stays the full range, so you can see the part against the whole." />
         </div>
       ) : hint}
 
@@ -393,9 +390,9 @@ export default function DailyChart({
                   <tr key={row.bucket}>
                     <td>{resolution === 'hour' ? formatHourShort(row.bucket) : formatDayShort(row.bucket)}</td>
                     {series.map((entry) => (
-                      <td key={entry.key} className="num muted">{format(row[entry.key] || 0)}</td>
+                      <td key={entry.key} className="num muted">{formatSubs(row[entry.key] || 0)}</td>
                     ))}
-                    <td className="num">{format(total)}</td>
+                    <td className="num">{formatSubs(total)}</td>
                   </tr>
                 );
               })}

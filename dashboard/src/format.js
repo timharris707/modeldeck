@@ -29,32 +29,11 @@ export function plural(count, one, many) {
   return formatCount(n) + ' ' + (Math.abs(n) === 1 ? one : (many || one + 's'));
 }
 
-export function formatUsd(value) {
-  const n = Number(value) || 0;
-  if (n === 0) return '$0';
-  if (Math.abs(n) >= 1000) return '$' + Math.round(n).toLocaleString('en-US');
-  if (Math.abs(n) >= 10) return '$' + n.toFixed(0);
-  if (Math.abs(n) >= 1) return '$' + n.toFixed(2);
-  return '$' + n.toFixed(2);
-}
-
-/**
- * Money at a chosen precision. The precision is chosen once per figure set and
- * every member of the set is rounded with largest-remainder at THAT precision,
- * so the printed parts sum to the printed total. Whole dollars once a set is
- * big enough that cents are noise.
- */
-export function moneyPlaces(total) {
-  return Math.abs(Number(total) || 0) >= 100 ? 0 : 2;
-}
-
-export function formatMoney(value, places) {
-  const n = Number(value) || 0;
-  return '$' + n.toLocaleString('en-US', { minimumFractionDigits: places, maximumFractionDigits: places });
-}
+/** The decimals a subscription figure prints with; a set is rounded to these once. */
+export const SUBS_PLACES = 2;
 
 export function formatSubs(value) {
-  return (Number(value) || 0).toFixed(2);
+  return (Number(value) || 0).toFixed(SUBS_PLACES);
 }
 
 /** Share as a percent, or an em dash when the denominator is meaningless. */

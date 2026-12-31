@@ -1,6 +1,6 @@
-// Decision 0047: the update takes every profile ModelDeck routed off the
-// proxy, once its own sign-in is known to work, and leaves everything else
-// alone. Temp folders and placeholder identities only; nothing here reads a
+// The move off the proxy (decision 0047): every profile ModelDeck routed goes
+// direct unless it is clearly signed in as somebody else, and everything else
+// is left alone. Temp folders and placeholder identities only; nothing here reads a
 // real sign-in, a Keychain or a port.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
+import { readClaudeAuthStatus } from '../src/adapters/claude.mjs';
 import { isLoopbackUrl } from '../src/claude-direct.mjs';
 import { LEGACY_CLIENT_KEY_HELPER, clientKeyHelperCommand, clientKeyService } from '../src/client-key-helper.mjs';
 
@@ -21,6 +22,10 @@ const EXPIRED = 'Claude usage refresh failed: stored OAuth credentials have expi
 const REVOKED = 'Claude usage refresh failed: Anthropic refused the stored sign-in; sign in explicitly before refreshing';
 const DENIED = 'macOS Keychain blocked ModelDeck from reading this sign-in';
 const NOW = Date.parse('2026-12-29T20:00:00Z');
+const OTHER = 'other@example.invalid';
+const SIGNED_OUT = { loggedIn: false };
+const SIGNED_IN_AS = (email) => ({ loggedIn: true, email });
+const addressOnly = (extra = {}) => ({ ...extra, env: { ANTHROPIC_BASE_URL: PROXY } });
 const routed = (extra = {}) => ({ ...extra, env: { ...extra.env, ANTHROPIC_BASE_URL: PROXY }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER });
 const text = (value) => `${JSON.stringify(value, null, 2)}\n`;
 
@@ -94,7 +99,7 @@ function fixture(t, { settings = routed(), settingsText, account = {}, start = t
   return { data, ready: start ? data.start() : Promise.resolve() };
 }
 
-const OK = async () => [{ scope: 'weekly', usedPercent: 1, source: 'fixture' }];
+const moveOf = (state) => Object.fromEntries(Object.entries(state).filter(([key]) => key.startsWith('proxyMove')));
 const fail = (message) => async () => { throw new Error(message); };
 const pins = (folder) => ['unsetenv CLAUDE_SECURESTORAGE_CONFIG_DIR', ...['CLAUDE_CONFIG_DIR', 'MODELDECK_LAUNCHD_CLAUDE_PIN'].map((name) => `setenv ${name} ${folder}`)];
 const quiet = (t) => { t.mock.method(console, 'log', () => {}); t.mock.method(console, 'error', () => {}); };
@@ -129,10 +134,8 @@ test('a routed 1.1.30 profile ends direct with every other byte of meaning kept,
 
   const state = await data.state();
   assert.equal(state.proxyMove, 'moved');
-  assert.equal(state.proxyRouted, false);
-  assert.equal(state.cliproxyRouted, false);
   assert.equal(state.renew.authOverride, false, 'the empty key is "unset", so renewal still works');
-  assert.deepEqual(data.calls, ['usage one', 'auth status --json'], 'no command that could spend allowance');
+  assert.deepEqual(data.calls, ['auth status --json'], 'no command that could spend allowance, no stored sign-in opened');
 });
 
 test('TRIPWIRE: an open session never sees the address disappear or the key helper go without a new address', async (t) => {
@@ -206,28 +209,26 @@ test('TRIPWIRE: the values stay after a restart while another profile still uses
     await data.restarted();
     return data;
   };
-  // Signed out, so it waits; its own address; settings that cannot be read.
-  // Any of these can be the active one, whose terminals carry the proxy key.
+  // Signed in as somebody else, so it waits; its own address; settings that
+  // cannot be read. Any of these can be the active one, whose reopened editor
+  // terminals keep the proxy key.
   for (const content of [routed(), { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9999' } }, '{ not json']) {
     const data = await settled((it) => {
       const two = it.profile('two', content);
       it.list('two', two);
-      it.usage = async (folder) => { if (folder === two.dir) throw new Error(REVOKED); return []; };
     });
     assert.deepEqual(data.json(), { env: DIRECT }, JSON.stringify(content));
   }
-  // One that waited moves only now: terminals opened since the restart still
-  // carry the key, so everyone keeps the values until the next restart.
+  // One that waited moves only now: everyone keeps the values until the next
+  // restart.
   const late = await settled((it) => {
     it.two = it.profile('two', routed());
-    it.list('two', it.two, { identity: EMAIL });
-    it.usage = async (folder) => { if (folder === it.two.dir) throw new Error(REVOKED); return OK(); };
+    it.list('two', it.two);
   });
   const [restart, moved] = [new Date(Date.now() - 10_000), new Date(Date.now() - 20_000)];
   late.bootedAt = restart.getTime();
   fs.utimesSync(late.copy(), moved, moved);
-  late.usage = OK;
-  await late.service.refreshClaudeAccount(late.store.listAccounts().find((account) => account.label === 'two').id);
+  late.status = SIGNED_IN_AS('two@example.invalid');
   await late.service.startClaudeMove();
   await late.service.startClaudeMove();
   assert.deepEqual([late.json(), late.two.json()], [{ env: DIRECT }, { env: DIRECT }]);
@@ -246,12 +247,15 @@ test('TRIPWIRE: the values stay after a restart while another profile still uses
   beside.store.saveAccount({ ...beside.store.getAccount(beside.account.id), metadata: { claudeDirect: { movedAt: moved.toISOString() } } });
   await beside.service.startClaudeMove();
   assert.deepEqual(beside.json(), {});
-  // A leftover folder nothing leads to cannot hand its key to anyone.
-  const data = await settled((it) => {
-    it.profile('left', routed());
-    it.service.claudeCredentialsPresent = async ({ claudeConfigDir }) => path.basename(claudeConfigDir) !== 'left';
-  });
-  assert.deepEqual(data.json(), {});
+  // A leftover folder nothing leads to cannot hand a key to anyone. The one
+  // `~/.claude` leads to can.
+  for (const [active, expected] of [[false, {}], [true, { env: DIRECT }]]) {
+    const data = await settled((it) => {
+      const left = it.profile('left', { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9999' } });
+      if (active) fs.symlinkSync(left.dir, it.activeLink, 'dir');
+    });
+    assert.deepEqual(data.json(), expected);
+  }
 });
 
 for (const [name, settings, expected] of [
@@ -261,7 +265,10 @@ for (const [name, settings, expected] of [
   ['another local port', { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9999' }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER }, 'own-address'],
   ['localhost', { env: { ANTHROPIC_BASE_URL: 'http://localhost:8317' }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER }, 'own-address'],
   ['a trailing slash', { env: { ANTHROPIC_BASE_URL: `${PROXY}/` }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER }, 'own-address'],
-  ['the address without a helper', { env: { ANTHROPIC_BASE_URL: PROXY } }, 'own-address'],
+  ['another local port without a helper', { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9999' } }, 'own-address'],
+  ['a token of the person\'s own under another name', { env: { ANTHROPIC_BASE_URL: PROXY, CLAUDE_CODE_OAUTH_TOKEN: 'placeholder-own-value' } }, 'own-address'],
+  ['a key in the person\'s own headers', { env: { ANTHROPIC_BASE_URL: PROXY, ANTHROPIC_CUSTOM_HEADERS: 'x-placeholder: own' } }, 'own-address'],
+  ['a key without a helper', { env: { ANTHROPIC_BASE_URL: PROXY, ANTHROPIC_API_KEY: 'placeholder-own-value' } }, 'own-address'],
   ['someone else\'s helper', { env: { ANTHROPIC_BASE_URL: PROXY }, apiKeyHelper: 'printf mine' }, 'own-address'],
   ['a helper that only looks generated', { env: { ANTHROPIC_BASE_URL: PROXY }, apiKeyHelper: `${LEGACY_CLIENT_KEY_HELPER} ` }, 'own-address'],
   ['a credential of the person\'s own', { env: { ANTHROPIC_BASE_URL: PROXY, ANTHROPIC_AUTH_TOKEN: 'placeholder-own-value' }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER }, 'own-address'],
@@ -302,90 +309,166 @@ test('left byte-identical: broken JSON, a non-object env, and a linked settings 
   }
 });
 
-test('TRIPWIRE: a revoked or expired sign-in stays put even though `claude auth status` names the right person', async (t) => {
+// The person a folder is signed in as is all that holds it back. Whether that
+// sign-in still works is the card's business: with the proxy gone, waiting for
+// one would leave Claude on an address nothing answers.
+test('TRIPWIRE: a clearly different email waits in every state a sign-in can be in, and the right one moves in all of them', async (t) => {
   quiet(t);
-  for (const error of [EXPIRED, REVOKED, DENIED]) {
-    const { data, ready } = fixture(t, { start: false });
-    await ready;
-    data.usage = async () => { throw new Error(error); };
-    const before = data.read();
-    await data.start();
-    assert.equal(data.read(), before, error);
-    assert.equal((await data.state()).proxyMove, 'signin', error);
+  const failing = (message) => (data) => { data.usage = fail(message); };
+  const withMetadata = (metadata) => (data) => data.store.saveAccount({ ...data.account, metadata });
+  for (const [name, prepare] of Object.entries({
+    working: () => {},
+    expired: failing(EXPIRED),
+    revoked: failing(REVOKED),
+    'refused by the Keychain': failing(DENIED),
+    'no network': failing('Claude usage refresh failed: network timeout'),
+    'HTTP 403': failing('Claude usage refresh failed: provider returned HTTP 403'),
+    'a moved folder nobody verified': withMetadata({ claudeHomeNeedsVerification: true }),
+    'one ModelDeck still renews': (data) => {
+      failing(EXPIRED)(data);
+      data.store.saveSettings({ ...data.store.getSettings(), autoRefreshEnabled: true, autoRenewEnabled: true });
+    },
+    duplicate: (data) => {
+      data.service.updateClaudeWeeklyFingerprints = () => {};
+      data.service.duplicateClaudeTokenAccountIds = new Set([data.account.id]);
+    },
+    active: (data) => { failing(REVOKED)(data); fs.symlinkSync(data.home, data.activeLink, 'dir'); },
+  })) {
+    for (const [email, settings, state] of [
+      [OTHER, routed(), { proxyMove: 'wrong-login', proxyMoveSignedInAs: OTHER }],
+      [EMAIL, { env: DIRECT }, { proxyMove: 'moved' }],
+    ]) {
+      const { data } = fixture(t, { start: false });
+      prepare(data);
+      data.status = SIGNED_IN_AS(email);
+      await data.start();
+      assert.deepEqual(data.json(), settings, `${name}, ${email}`);
+      assert.deepEqual(moveOf(await data.state()), state, `${name}, ${email}`);
+      assert.deepEqual(data.calls, ['auth status --json'], `${name}: no usage read, nothing that could spend`);
+    }
   }
 });
 
-test('a signed-out subscription moves by itself after a sign-in, once its own read works', async (t) => {
+test('TRIPWIRE: a subscription nobody is signed in to moves at once, and nothing more is recorded or asked', async (t) => {
   quiet(t);
-  const { data } = fixture(t, { start: false });
-  data.usage = async () => { throw new Error(REVOKED); };
-  await data.start();
-  assert.equal((await data.state()).proxyMove, 'signin');
-  data.usage = async () => [{ scope: 'weekly', usedPercent: 1, source: 'fixture' }];
-  await data.service.verifyAccount(data.account.id);
-  await data.settle();
-  assert.deepEqual(data.json(), { env: DIRECT });
-  assert.equal((await data.state()).proxyMove, 'moved');
+  for (const active of [false, true]) {
+    const { data } = fixture(t, { start: false });
+    data.usage = fail(REVOKED);
+    data.status = SIGNED_OUT;
+    if (active) fs.symlinkSync(data.home, data.activeLink, 'dir');
+    await data.start();
+    assert.deepEqual(data.json(), { env: DIRECT });
+    assert.deepEqual(JSON.parse(fs.readFileSync(data.copy(), 'utf8')), routed());
+    data.calls.length = 0;
+    // Whoever signs in there later, the move is over.
+    for (const status of [SIGNED_OUT, SIGNED_IN_AS(OTHER), SIGNED_IN_AS(EMAIL)]) {
+      data.status = status;
+      await data.service.startClaudeMove();
+      assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' });
+    }
+    assert.deepEqual(data.calls, []);
+    assert.deepEqual(data.store.getAccount(data.account.id).metadata.claudeDirect, { movedAt: new Date(NOW).toISOString() });
+  }
 });
 
-test('an expired sign-in ModelDeck may still renew is not reported as signed out yet', async (t) => {
+// 1.1.31 reads this database again after a rollback. It knows these two dates
+// and nothing else.
+test('TRIPWIRE: a move leaves exactly the record 1.1.31 leaves, also when nobody or an unknown person is signed in', async (t) => {
   quiet(t);
-  const spent = [1, 2, 3, 4, 5, 6].map((minutes) => new Date(NOW - minutes * 60_000).toISOString());
-  for (const [settings, metadata, expected] of [
-    [{ autoRenewEnabled: true, autoRefreshEnabled: true }, {}, undefined],
-    // Renewals run from the scheduled refresh, so without it none will come.
-    [{ autoRenewEnabled: true, autoRefreshEnabled: false }, {}, 'signin'],
-    [{ autoRenewEnabled: false, autoRefreshEnabled: true }, {}, 'signin'],
-    [{ autoRenewEnabled: true, autoRefreshEnabled: true }, { claudeRenewal: { attempts: spent, lastAttempt: { at: spent[0], outcome: 'failed' } } }, 'signin'],
-    // The pause after a failed one is not the end of it, unless Anthropic said no.
-    [{ autoRenewEnabled: true, autoRefreshEnabled: true }, { claudeRenewal: { attempts: [spent[0]], lastAttempt: { at: spent[0], outcome: 'failed', cause: 'other' } } }, undefined],
-    [{ autoRenewEnabled: true, autoRefreshEnabled: true }, { claudeRenewal: { attempts: [], lastNetworkFailureAt: spent[0], lastAttempt: { at: spent[0], outcome: 'failed', cause: 'network' } } }, undefined],
-    [{ autoRenewEnabled: true, autoRefreshEnabled: true }, { claudeRenewal: { attempts: [spent[0]], lastAttempt: { at: spent[0], outcome: 'failed', cause: 'auth' } } }, 'signin'],
+  const at = new Date(NOW).toISOString();
+  for (const [status, settings] of [
+    [SIGNED_IN_AS(EMAIL), routed()], [SIGNED_OUT, routed()], [{ loggedIn: true }, routed()],
+    [SIGNED_IN_AS(EMAIL), addressOnly()], [SIGNED_OUT, addressOnly()],
   ]) {
-    const { data } = fixture(t, { start: false, account: { metadata } });
-    data.store.saveSettings({ ...data.store.getSettings(), ...settings });
-    data.usage = fail(EXPIRED);
-    const before = data.read();
+    const { data } = fixture(t, { start: false, settings });
+    data.status = status;
     await data.start();
-    assert.equal(data.read(), before);
-    assert.equal((await data.state()).proxyMove, expected, JSON.stringify([settings, metadata]));
+    const record = () => data.store.getAccount(data.account.id).metadata;
+    assert.deepEqual(record(), { claudeDirect: { movedAt: at } });
+    await data.restarted();
+    assert.deepEqual(record(), { claudeDirect: { movedAt: at, tidiedAt: at } });
+    assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' });
   }
 });
 
-test('"sign in" goes away again once ModelDeck may renew by itself', async (t) => {
+// Older versions gave a profile with our address and no key setting its key
+// through the shell file, which no longer does.
+test('TRIPWIRE: a profile with ModelDeck\'s address and no key at all moves, once, and stays when the person puts the address back', async (t) => {
   quiet(t);
-  const { data } = fixture(t, { start: false });
-  data.usage = fail(EXPIRED);
-  await data.start();
-  assert.equal((await data.state()).proxyMove, 'signin');
-  data.store.saveSettings({ ...data.store.getSettings(), autoRefreshEnabled: true, autoRenewEnabled: true });
-  data.now = NOW + 60 * 60_000;
-  await data.service.startClaudeMove();
-  assert.equal(Object.hasOwn(await data.state(), 'proxyMove'), false);
-  // A network problem on top of a revoked one says nothing new.
-  data.usage = fail(REVOKED);
-  data.now += 60 * 60_000;
-  await data.service.startClaudeMove();
-  data.usage = fail('Claude usage refresh failed: network timeout');
-  data.now += 60 * 60_000;
-  await data.service.startClaudeMove();
-  assert.equal((await data.state()).proxyMove, 'signin');
-});
-
-test('an answer without usage windows is a working sign-in, and the name still has to match', async (t) => {
-  quiet(t);
-  const right = fixture(t, { start: false }).data;
-  const wrong = fixture(t, { start: false }).data;
-  wrong.status = { loggedIn: true, email: 'other@example.invalid' };
-  for (const data of [right, wrong]) {
-    data.usage = fail('Claude usage output did not contain usage windows');
-    await data.start();
+  for (const [cliproxyBaseUrl, address] of [[PROXY, PROXY], ['http://127.0.0.1:18317', 'http://127.0.0.1:18317'], ['http://127.0.0.1:18317', PROXY]]) {
+    for (const extra of [{}, { apiKeyHelper: '' }]) {
+      const settings = { theme: 'dark', ...extra, env: { ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: '' } };
+      const { data } = fixture(t, { start: false, cliproxyBaseUrl, settings });
+      const left = data.profile('left', settings);
+      await data.start();
+      assert.deepEqual([data.json(), left.json()], [{ theme: 'dark', env: DIRECT }, { theme: 'dark', env: DIRECT }]);
+      assert.deepEqual(JSON.parse(fs.readFileSync(data.copy(), 'utf8')), settings);
+      for (const profile of [data.settingsPath, left.file]) fs.writeFileSync(profile, text(settings));
+      await data.service.startClaudeMove();
+      assert.deepEqual([data.json(), left.json()], [settings, settings]);
+      assert.deepEqual(moveOf(await data.state()), { proxyMove: 'own-address' });
+      await data.service.unwireProxyRouting(data.account.id);
+      assert.deepEqual(data.json(), { theme: 'dark', env: DIRECT });
+    }
   }
-  assert.deepEqual(right.json(), { env: DIRECT });
-  assert.equal((await wrong.state()).proxyMove, 'wrong-login');
+  // Moved by 1.1.31 with a key setting, and put back without one.
+  const { data, ready } = fixture(t);
+  await ready;
+  fs.writeFileSync(data.settingsPath, text(addressOnly()));
+  await data.service.startClaudeMove();
+  assert.deepEqual(data.json(), addressOnly());
 });
 
-test('TRIPWIRE: a `claude` command that fails once is no agreement: nothing moves until it answers', async (t) => {
+test('TRIPWIRE: ModelDeck\'s address without a key setting waits for the same two reasons as one with it, and for no other', async (t) => {
+  quiet(t);
+  const noAnswer = async (args) => { if (args[0] === 'auth') throw new Error('timed out'); };
+  const stays = [addressOnly(), { proxyMove: 'wrong-login', proxyMoveSignedInAs: OTHER }];
+  const moves = [{ env: DIRECT }, { proxyMove: 'moved' }];
+  for (const [prepare, [settings, state]] of [
+    [(data) => { data.status = SIGNED_IN_AS(OTHER); }, stays],
+    [(data) => { data.command = noAnswer; }, [addressOnly(), { proxyMove: 'waiting' }]],
+    [() => {}, moves],
+    [(data) => { data.status = SIGNED_OUT; }, moves],
+    [(data) => { data.status = SIGNED_IN_AS(OTHER); data.version = '2.1.200'; }, moves],
+  ]) {
+    const { data } = fixture(t, { start: false, settings: addressOnly() });
+    prepare(data);
+    await data.start();
+    assert.deepEqual([data.json(), moveOf(await data.state())], [settings, state]);
+    // The right person signs in, or the command answers.
+    Object.assign(data, { command: null, status: SIGNED_IN_AS(EMAIL) });
+    await data.service.startClaudeMove();
+    assert.deepEqual([data.json(), moveOf(await data.state())], moves);
+  }
+});
+
+test('"Connect directly" moves one that waits or is signed in as somebody else, without asking anything', async (t) => {
+  quiet(t);
+  const noAnswer = async (args) => { if (args[0] === 'auth') throw new Error('timed out'); };
+  // With ModelDeck's own key setting, the person's headers and token were never
+  // meant for that address, so they are not in the way.
+  const headers = { ANTHROPIC_CUSTOM_HEADERS: 'x-placeholder: own', CLAUDE_CODE_OAUTH_TOKEN: 'placeholder-own-value' };
+  for (const [state, prepare, own = {}] of [
+    ['wrong-login', (data) => { data.status = SIGNED_IN_AS(OTHER); }],
+    ['waiting', (data) => { data.command = noAnswer; }],
+    ['waiting', (data) => { data.command = noAnswer; }, headers],
+  ]) {
+    const { data } = fixture(t, { start: false, settings: routed({ env: own }) });
+    prepare(data);
+    await data.start();
+    assert.deepEqual(data.json(), routed({ env: own }));
+    assert.equal((await data.state()).proxyMove, state);
+    data.calls.length = 0;
+    await data.service.unwireProxyRouting(data.account.id);
+    assert.deepEqual(data.json(), { env: { ...own, ...DIRECT } });
+    assert.deepEqual(data.calls, []);
+    assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' });
+    await data.service.startClaudeMove();
+    assert.deepEqual(data.json(), { env: { ...own, ...DIRECT } });
+  }
+});
+
+test('TRIPWIRE: a `claude` command that fails once is no agreement: nothing moves until it answers, and the card says it waits', async (t) => {
   quiet(t);
   const once = (name, error) => (data) => {
     let failed = false;
@@ -394,42 +477,38 @@ test('TRIPWIRE: a `claude` command that fails once is no agreement: nothing move
   const slow = Object.assign(new Error('timed out'), { killed: true, stdout: '' });
   for (const break_ of [once('auth', slow), once('--version', slow)]) {
     const wrong = fixture(t, { start: false }).data;
-    wrong.status = { loggedIn: true, email: 'other@example.invalid' };
-    const turnedOff = fixture(t, { start: false }).data;
-    turnedOff.store.saveAccount({ ...turnedOff.account, enabled: false });
-    turnedOff.status = { loggedIn: false };
-    for (const [data, verdict] of [[wrong, 'wrong-login'], [turnedOff, 'signin']]) {
+    wrong.status = SIGNED_IN_AS(OTHER);
+    const right = fixture(t, { start: false }).data;
+    for (const [data, verdict] of [[wrong, 'wrong-login'], [right, 'moved']]) {
       break_(data);
       const before = data.read();
       await data.start();
       assert.equal(data.read(), before);
-      assert.equal(Object.hasOwn(await data.state(), 'proxyMove'), false, 'could not tell');
+      assert.deepEqual(moveOf(await data.state()), { proxyMove: 'waiting' });
       await data.service.startClaudeMove();
-      assert.equal(data.read(), before);
       assert.equal((await data.state()).proxyMove, verdict, 'asked again');
+      assert.equal(data.read() === before, verdict === 'wrong-login');
     }
+    // One known to be somebody else's is not forgotten over it.
+    break_(wrong);
+    wrong.service.claudeSecureStorageSupported = null;
+    await wrong.service.startClaudeMove();
+    assert.deepEqual(moveOf(await wrong.state()), { proxyMove: 'wrong-login', proxyMoveSignedInAs: OTHER });
+  }
+  // Output that is no answer is not one either, whatever the exit code.
+  for (const output of ['', `notice: a new version is available\n${JSON.stringify(SIGNED_IN_AS(OTHER))}`]) {
+    const unclear = fixture(t, { start: false }).data;
+    const exec = unclear.service.exec;
+    unclear.service.exec = async (command, args, ...rest) => (args[0] === 'auth' ? { stdout: output } : exec(command, args, ...rest));
+    await unclear.start();
+    assert.deepEqual(unclear.json(), routed(), output);
+    assert.deepEqual(moveOf(await unclear.state()), { proxyMove: 'waiting' }, output);
   }
   // `claude auth status` exits with an error when it says "signed out".
   const answered = fixture(t, { start: false }).data;
-  answered.store.saveAccount({ ...answered.account, enabled: false });
   answered.command = async (args) => { if (args[0] === 'auth') throw Object.assign(new Error('exit 1'), { stdout: '{"loggedIn":false}' }); };
   await answered.start();
-  assert.equal((await answered.state()).proxyMove, 'signin');
-  // Without a `claude` to ask, a working usage read decides alone.
-  const missing = fixture(t, { start: false }).data;
-  missing.command = async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }); };
-  await missing.start();
-  assert.deepEqual(missing.json(), { env: DIRECT });
-});
-
-test('a network problem is not a verdict: nothing moves, nothing is asked of the person', async (t) => {
-  quiet(t);
-  const { data } = fixture(t, { start: false });
-  data.usage = async () => { throw new Error('Claude usage refresh failed: network timeout'); };
-  const before = data.read();
-  await data.start();
-  assert.equal(data.read(), before);
-  assert.equal(Object.hasOwn(await data.state(), 'proxyMove'), false);
+  assert.deepEqual(moveOf(await answered.state()), { proxyMove: 'moved' });
 });
 
 test('a different login than the recorded one stays and is named', async (t) => {
@@ -442,6 +521,10 @@ test('a different login than the recorded one stays and is named', async (t) => 
   const state = await data.state();
   assert.equal(state.proxyMove, 'wrong-login');
   assert.equal(state.proxyMoveSignedInAs, 'other@example.invalid');
+  // Somebody else again: the card names who is signed in now.
+  data.status = SIGNED_IN_AS('third@example.invalid');
+  await data.service.startClaudeMove();
+  assert.deepEqual(moveOf(await data.state()), { proxyMove: 'wrong-login', proxyMoveSignedInAs: 'third@example.invalid' });
   // Resetting the recorded email settles it, without waiting for a refresh.
   data.service.resetClaudeIdentity(data.account.id);
   await data.settle();
@@ -458,131 +541,235 @@ test('with no recorded email, a login that belongs to another listed subscriptio
   assert.equal((await data.service.accountsWithAuthState()).find((item) => item.label === 'One').proxyMove, 'wrong-login');
 });
 
-test('an unreadable login name moves a working sign-in', async (t) => {
+test('an answer that names nobody clearly is not somebody else, and neither are capitals or a Codex subscription', async (t) => {
   quiet(t);
-  const { data } = fixture(t, { start: false });
-  data.status = { loggedIn: true };
-  await data.start();
-  assert.deepEqual(data.json(), { env: DIRECT });
-});
-
-test('two subscriptions that look like the same sign-in both stay, whatever name they report', async (t) => {
-  quiet(t);
-  for (const status of [{ loggedIn: true }, { loggedIn: true, email: EMAIL }]) {
-    const { data } = fixture(t, { start: false });
+  const codex = (data) => {
+    const profileRef = path.join(data.root, 'codex');
+    fs.mkdirSync(profileRef, { mode: 0o700 });
+    data.store.saveAccount({ provider: 'codex', label: 'Codex', profileRef, identity: EMAIL });
+  };
+  for (const [name, status, identity = EMAIL, prepare = () => {}] of [
+    ['no email', { loggedIn: true }],
+    ['two emails', { ...SIGNED_IN_AS(OTHER), account: { email: EMAIL } }],
+    ['an email and a broken one', { ...SIGNED_IN_AS(OTHER), account: { email: 'not an email' } }],
+    ['capitals in the saved email', SIGNED_IN_AS(EMAIL), 'One@Example.Invalid'],
+    ['a Codex subscription with this email', SIGNED_IN_AS(EMAIL), null, codex],
+  ]) {
+    const { data } = fixture(t, { start: false, account: { identity } });
+    prepare(data);
     data.status = status;
-    data.service.updateClaudeWeeklyFingerprints = () => {};
-    data.service.duplicateClaudeTokenAccountIds = new Set([data.account.id]);
-    const before = data.read();
     await data.start();
-    assert.equal(data.read(), before);
+    assert.deepEqual(data.json(), { env: DIRECT }, name);
   }
 });
 
-test('TRIPWIRE: two subscriptions on one sign-in show before the first one moves, not after', async (t) => {
+test('of two subscriptions on one sign-in, the one it belongs to moves and the other waits', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false });
   const two = data.profile('two', routed());
   data.list('two', two);
-  data.status = { loggedIn: true };
-  data.usage = async () => [{ scope: 'weekly', usedPercent: 10, resetsAt: '2027-01-05T00:00:00Z', source: 'fixture' }];
   await data.start();
-  assert.deepEqual([data.json(), two.json()], [routed(), routed()]);
-  assert.deepEqual(data.calls.filter((call) => call.startsWith('usage')).sort(), ['usage one', 'usage two'], 'one reading each');
+  assert.deepEqual([data.json(), two.json()], [{ env: DIRECT }, routed()]);
+  assert.deepEqual((await data.service.accountsWithAuthState()).map(({ proxyMove }) => proxyMove), ['moved', 'wrong-login']);
 });
 
-test('TRIPWIRE: a `claude` that says nobody is signed in outweighs a good reading', async (t) => {
+test('TRIPWIRE: a different login stays also when kept in the older profiles folder', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false });
-  data.status = { loggedIn: false };
+  const older = data.profile('older', routed(), path.join(data.dataDir, 'claude-profiles'));
+  data.store.saveAccount({ ...data.account, profileRef: older.dir });
+  data.status = SIGNED_IN_AS(OTHER);
   await data.start();
-  assert.deepEqual(data.json(), routed());
-  assert.equal((await data.state()).proxyMove, 'signin');
+  assert.deepEqual(older.json(), routed());
+  assert.equal((await data.state()).proxyMove, 'wrong-login');
 });
 
-test('a good reading of the folder a subscription had before is no proof for the new one', async (t) => {
+// Nobody can sign in to one that is turned off, so it could wait forever and
+// keep the tidy step from all the others.
+test('TRIPWIRE: a turned-off subscription moves like a removed one, whoever is signed in, active or not', async (t) => {
   quiet(t);
-  const { data } = fixture(t, { start: false });
-  await data.service.refreshClaudeAccount(data.account.id);
-  const two = data.profile('two', routed());
-  data.store.saveAccount({ ...data.store.getAccount(data.account.id), profileRef: two.dir });
-  data.usage = async (folder) => { if (folder === two.dir) throw new Error(REVOKED); return OK(); };
-  await data.start();
-  assert.deepEqual(two.json(), routed());
-});
-
-test('TRIPWIRE: a different login stays also where usage may not be read', async (t) => {
-  quiet(t);
-  const off = fixture(t, { start: false }).data;
-  off.store.saveAccount({ ...off.account, enabled: false });
-  const old = fixture(t, { start: false }).data;
-  const older = old.profile('older', routed(), path.join(old.dataDir, 'claude-profiles'));
-  old.store.saveAccount({ ...old.account, profileRef: older.dir });
-  for (const [data, read] of [[off, off.json], [old, older.json]]) {
-    data.status = { loggedIn: true, email: 'other@example.invalid' };
-    await data.start();
-    assert.deepEqual(read(), routed());
-    assert.equal((await data.state()).proxyMove, 'wrong-login');
-  }
-});
-
-test('where its usage may not be read, a saved sign-in is enough', async (t) => {
-  quiet(t);
-  const readsOff = (data) => data.store.saveSettings({ ...data.store.getSettings(), providerUsageReadsEnabled: false });
-  const turnedOff = (data) => data.store.saveAccount({ ...data.account, enabled: false });
-  for (const [prepare, calls] of [[readsOff, []], [turnedOff, ['auth status --json']]]) {
-    for (const signedIn of [true, false]) {
-      const { data } = fixture(t, { start: false });
-      prepare(data);
-      data.signedIn = signedIn;
-      const before = data.read();
+  for (const settings of [routed(), addressOnly()]) {
+    for (const active of [false, true]) {
+      const { data } = fixture(t, { start: false, settings });
+      data.status = SIGNED_IN_AS(OTHER);
+      data.store.saveAccount({ ...data.account, enabled: false });
+      if (active) fs.symlinkSync(data.home, data.activeLink, 'dir');
       await data.start();
-      if (signedIn) assert.deepEqual(data.json(), { env: DIRECT });
-      else assert.equal(data.read(), before);
-      assert.deepEqual(data.calls, signedIn ? calls : []);
+      assert.deepEqual(data.json(), { env: DIRECT });
+      assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' });
+      assert.deepEqual(data.calls, [], 'nobody is asked');
     }
   }
+  // Turning off one that waits ends the wait.
+  const { data } = fixture(t, { start: false });
+  data.status = SIGNED_IN_AS(OTHER);
+  await data.start();
+  assert.equal((await data.state()).proxyMove, 'wrong-login');
+  await data.service.saveAccount({ ...data.store.getAccount(data.account.id), enabled: false });
+  await data.settle();
+  assert.deepEqual(data.json(), { env: DIRECT });
 });
 
-test('TRIPWIRE: a credentials file that holds only tool connections is not a sign-in (#767)', async (t) => {
+// The app asks this every few seconds while the person signs in, and ends the
+// sign-in at the first yes.
+test('TRIPWIRE: verify does not take ModelDeck\'s old key setting for a sign-in', async (t) => {
   quiet(t);
-  const turnedOff = fixture(t, { start: false }).data;
-  turnedOff.store.saveAccount({ ...turnedOff.account, enabled: false });
-  turnedOff.status = { loggedIn: false };
-  // With stored sign-ins off limits nothing may open the file; on macOS the
-  // Keychain can still say whether the item is there.
-  const readsOff = fixture(t, {
-    start: false, platform: 'darwin', settings: { env: { ANTHROPIC_BASE_URL: PROXY }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER },
-    claudeCredentialKeychainSlotState: async () => ({ profileScoped: false, unscoped: true }),
-  }).data;
-  readsOff.store.saveSettings({ ...readsOff.store.getSettings(), providerUsageReadsEnabled: false });
-  for (const data of [turnedOff, readsOff]) {
-    const before = data.read();
-    await data.start();
-    assert.equal(data.read(), before);
-    assert.equal((await data.state()).proxyMove, 'signin');
+  const standIn = (settings, version = '2.1.356') => {
+    const program = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-stand-in-')), 'claude');
+    t.after(() => fs.rmSync(path.dirname(program), { recursive: true, force: true }));
+    // Like the real one: a key setting in reach answers first, and "signed
+    // out" is an error exit.
+    fs.writeFileSync(program, `#!/bin/sh
+if [ "$1" = --version ]; then echo "${version} (Claude Code)"; exit; fi
+[ "$1 $2" = "auth status" ] || exit 9
+if /usr/bin/grep -qs apiKeyHelper "$CLAUDE_CONFIG_DIR/settings.json"; then echo '{"loggedIn":true,"authMethod":"api_key_helper"}'; exit; fi
+/bin/cat "$CLAUDE_SECURESTORAGE_CONFIG_DIR/stand-in.json"
+/usr/bin/grep -q '"loggedIn":true' "$CLAUDE_SECURESTORAGE_CONFIG_DIR/stand-in.json"
+`, { mode: 0o755 });
+    const { data } = fixture(t, {
+      start: false, settings, claudePath: program, exec: undefined, childEnv: {},
+      // The real adapter, never the Keychain.
+      readClaudeAuth: (options) => readClaudeAuthStatus({ ...options, platform: 'linux' }),
+    });
+    fs.writeFileSync(path.join(data.home, '.credentials.json'), '{}', { mode: 0o600 });
+    data.signIn = (status) => fs.writeFileSync(path.join(data.home, 'stand-in.json'), JSON.stringify(status));
+    data.verify = async () => {
+      const { authenticated, identity, identityMismatch } = await data.service.verifyAccount(data.account.id);
+      return { authenticated, identity, ...(identityMismatch ? { identityMismatch } : {}) };
+    };
+    return data;
+  };
+  const no = { authenticated: false, identity: null };
+  const yes = { authenticated: true, identity: EMAIL };
+
+  const data = standIn(routed());
+  data.signIn(SIGNED_IN_AS(OTHER));
+  await data.start();
+  assert.equal((await data.state()).proxyMove, 'wrong-login');
+  assert.deepEqual(await data.verify(), { authenticated: true, identity: OTHER, identityMismatch: { expected: EMAIL, actual: OTHER } });
+  for (const status of [SIGNED_OUT, { loggedIn: true }, { loggedIn: false, email: EMAIL }]) {
+    data.signIn(status);
+    assert.deepEqual(await data.verify(), no, JSON.stringify(status));
+    assert.deepEqual(data.json(), routed());
   }
-  readsOff.service.claudeCredentialKeychainSlotState = async () => { throw new Error('the Keychain is locked'); };
-  readsOff.service.claudeMoveStates.clear();
-  const before = readsOff.read();
-  await readsOff.service.startClaudeMove();
-  assert.equal(readsOff.read(), before);
-  assert.equal(Object.hasOwn(await readsOff.state(), 'proxyMove'), false, 'could not tell is not signed out');
+  data.signIn({ ...SIGNED_IN_AS(EMAIL), subscriptionType: 'max' });
+  assert.deepEqual(await data.verify(), yes);
+  await data.settle();
+  assert.deepEqual(data.json(), { env: DIRECT });
+  assert.equal(data.store.getAccount(data.account.id).metadata.claudePlan.subscriptionType, 'max');
+
+  // Everybody else is asked as before.
+  for (const [settings, version] of [
+    [{ theme: 'dark' }], [addressOnly()], [{ apiKeyHelper: 'printf mine' }],
+    [routed(), '2.1.200'], // too old to answer for one folder
+  ]) {
+    const other = standIn(settings, version);
+    other.signIn({ loggedIn: true });
+    assert.deepEqual(await other.verify(), yes, JSON.stringify(settings));
+  }
+  // Where ModelDeck does not manage Claude, `claude` can only be asked in that
+  // same folder, so the key setting always answers.
+  const unmanaged = standIn(routed());
+  unmanaged.signIn({ loggedIn: true });
+  fs.renameSync(unmanaged.home, unmanaged.activeLink);
+  unmanaged.store.saveAccount({ ...unmanaged.account, profileRef: unmanaged.activeLink });
+  unmanaged.store.saveSettings({ ...unmanaged.store.getSettings(), claudeManaged: false });
+  assert.deepEqual(await unmanaged.verify(), yes);
+});
+
+test('TRIPWIRE: verify never runs claude beside other Claude work, and answers before the app stops waiting', async (t) => {
+  quiet(t);
+  const limits = [];
+  const { data } = fixture(t, {
+    start: false,
+    claudePath: '/stand-in/claude', claudeActivationQueueTimeoutMs: 20,
+    readClaudeAuth: (options) => readClaudeAuthStatus({ ...options, platform: 'linux' }),
+    exec: async (_command, args, { timeout } = {}) => {
+      if (args[0] === '--version') return { stdout: '2.1.356 (Claude Code)' };
+      limits.push(timeout);
+      return { stdout: JSON.stringify(SIGNED_IN_AS(EMAIL)) };
+    },
+  });
+  const gate = Promise.withResolvers();
+  const held = data.service.withClaudeActivationLock(() => gate.promise);
+  const verify = data.service.verifyAccount(data.account.id);
+  const slow = new Promise((resolve) => { setTimeout(resolve, 2_000, 'still waiting').unref(); });
+  try {
+    await assert.rejects(Promise.race([verify, slow]), { statusCode: 503, code: 'claude-activation-queue-timeout' });
+    assert.deepEqual(limits, [], 'claude was not started');
+  } finally {
+    gate.resolve();
+    await held;
+    await verify.catch(() => {});
+  }
+  assert.equal((await data.service.verifyAccount(data.account.id)).authenticated, true);
+  assert.deepEqual(limits, [20_000]);
+});
+
+test('TRIPWIRE: what another write changed while a pass was asking counts, not the list the pass began with', async (t) => {
+  quiet(t);
+  const during = async (change, two = 'two@example.invalid') => {
+    const { data } = fixture(t, { start: false });
+    data.two = data.profile('two', routed());
+    data.other = data.list('two', data.two, { identity: two });
+    let once = false;
+    data.command = async (args) => { if (args[0] === 'auth' && !once) { once = true; change(data); } };
+    await data.start();
+    data.states = (await data.service.accountsWithAuthState()).map(moveOf);
+    return data;
+  };
+  const save = (data, account, change) => data.store.saveAccount({ ...data.store.getAccount(account.id), ...change });
+
+  // The one being asked: another email, or already moved and put back.
+  let data = await during((it) => save(it, it.account, { identity: OTHER }));
+  assert.deepEqual([data.json(), data.states[0]], [routed(), { proxyMove: 'wrong-login', proxyMoveSignedInAs: EMAIL }]);
+  data = await during((it) => it.service.recordClaudeMove(it.account.id));
+  assert.deepEqual([data.json(), data.states[0]], [routed(), { proxyMove: 'own-address' }]);
+
+  // The next one on the list.
+  data = await during((it) => save(it, it.other, { identity: EMAIL }));
+  assert.deepEqual([data.two.json(), data.states[1]], [{ env: DIRECT }, { proxyMove: 'moved' }]);
+  data = await during((it) => it.service.recordClaudeMove(it.other.id), EMAIL);
+  assert.deepEqual([data.two.json(), data.states[1]], [routed(), { proxyMove: 'own-address' }]);
+  data = await during((it) => it.store.deleteAccount(it.other.id));
+  assert.deepEqual(data.two.json(), routed());
+  assert.deepEqual(data.calls, ['auth status --json'], 'a removed one is not asked about');
+
+  // And between the answer and the write.
+  for (const change of [(it) => save(it, it.account, { identity: OTHER }), (it) => it.service.recordClaudeMove(it.account.id)]) {
+    const late = fixture(t, { start: false }).data;
+    const copy = late.service.saveClaudeSettingsCopy.bind(late.service);
+    late.service.saveClaudeSettingsCopy = async (...args) => { await copy(...args); change(late); };
+    await late.start();
+    assert.deepEqual(late.json(), routed());
+  }
+});
+
+test('where `claude auth status` may not or cannot be asked, it moves, whoever is signed in', async (t) => {
+  quiet(t);
+  for (const [name, prepare] of Object.entries({
+    'stored sign-ins off limits': (data) => data.store.saveSettings({ ...data.store.getSettings(), providerUsageReadsEnabled: false }),
+    'no claude': (data) => { data.command = async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }); }; },
+    'an old claude': (data) => { data.version = '2.1.200'; },
+  })) {
+    const { data } = fixture(t, {
+      start: false, claudeCredentialKeychainSlotState: async () => assert.fail('the Keychain is not asked either'),
+    });
+    prepare(data);
+    data.status = SIGNED_IN_AS(OTHER);
+    await data.start();
+    assert.deepEqual(data.json(), { env: DIRECT }, name);
+    assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' }, name);
+    assert.deepEqual(data.calls, [], name);
+  }
 });
 
 test('a listed subscription kept in the older profiles folder moves too', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false });
   const old = data.profile('old', routed(), path.join(data.dataDir, 'claude-profiles'));
-  const account = data.list('old', old, { identity: EMAIL });
-  // The real usage reader opens only the current profiles folder.
-  data.usage = async (folder) => { if (folder === old.dir) throw new Error('Claude profile home must be inside the profiles directory'); return []; };
-  data.signedIn = false;
+  data.list('old', old, { identity: EMAIL });
   await data.start();
-  assert.deepEqual(old.json(), routed());
-  data.signedIn = true;
-  await data.service.verifyAccount(account.id);
-  await data.settle();
   assert.deepEqual(old.json(), { env: DIRECT });
 });
 
@@ -604,18 +791,26 @@ test('an unlisted folder in ModelDeck\'s own profile directories moves too, and 
   assert.deepEqual(forgotten.json(), routed(), 'values put back are the person\'s own');
 });
 
-test('an unlisted folder that is signed out, or on a Mac whose Claude is not managed, stays', async (t) => {
+test('an unlisted folder moves whoever is signed in there, also as the active one, and not where Claude is not managed', async (t) => {
   quiet(t);
-  for (const prepare of [
-    (data) => { data.signedIn = false; },
-    (data) => data.store.saveSettings({ ...data.store.getSettings(), claudeManaged: false }),
-  ]) {
-    const { data } = fixture(t, { start: false });
-    prepare(data);
-    const forgotten = data.profile('forgotten', routed());
-    await data.start();
-    assert.deepEqual(forgotten.json(), routed());
+  for (const status of [SIGNED_OUT, SIGNED_IN_AS(OTHER), SIGNED_IN_AS(EMAIL)]) {
+    for (const active of [true, false]) {
+      const { data } = fixture(t, { start: false });
+      data.status = status;
+      data.usage = fail(REVOKED);
+      const forgotten = data.profile('forgotten', routed());
+      if (active) fs.symlinkSync(forgotten.dir, data.activeLink, 'dir');
+      data.store.deleteAccount(data.account.id);
+      await data.start();
+      assert.deepEqual(forgotten.json(), { env: DIRECT });
+      assert.deepEqual(data.calls, [], 'no email to compare');
+    }
   }
+  const { data } = fixture(t, { start: false });
+  data.store.saveSettings({ ...data.store.getSettings(), claudeManaged: false });
+  const forgotten = data.profile('forgotten', routed());
+  await data.start();
+  assert.deepEqual(forgotten.json(), routed());
 });
 
 test('every string 1.1.30 can have written counts as ModelDeck\'s, whatever the record says', async (t) => {
@@ -689,7 +884,7 @@ test('stopped at any step and run again: same file, one copy', async (t) => {
     assert.deepEqual(data.json(), { env: DIRECT }, step);
     assert.equal(fs.readFileSync(data.copy(), 'utf8'), before, step);
     assert.equal(fs.readdirSync(path.dirname(data.copy())).length, 1, step);
-    assert.equal((await data.state()).proxyMove, 'moved', step);
+    assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' }, step);
   }
 });
 
@@ -794,7 +989,7 @@ test('a running renewal or switch is waited out, not raced, and the end of a swi
   const before = data.read();
   await data.start();
   assert.equal(data.read(), before);
-  assert.equal(Object.hasOwn(await data.state(), 'proxyMove'), false, 'busy is not called unreadable');
+  assert.equal((await data.state()).proxyMove, 'waiting', 'busy is not called unreadable');
   data.service.endClaudeActivation(data.account.id);
   await data.service.activateAccount(data.account.id);
   await data.settle();
@@ -830,30 +1025,29 @@ test('one broken profile does not stop the next', async (t) => {
 
 test('a waiting subscription is tried again after a refresh, a renewal, a new account and a request made meanwhile', async (t) => {
   quiet(t);
-  const offline = fixture(t, { start: false }).data;
-  offline.usage = fail('network timeout');
-  await offline.start();
-  assert.deepEqual(offline.json(), routed());
-  offline.usage = OK;
-  await offline.service.refreshAll();
-  await offline.settle();
-  assert.deepEqual(offline.json(), { env: DIRECT });
+  const waiting = async () => {
+    const { data } = fixture(t, { start: false });
+    data.command = async (args) => { if (args[0] === 'auth') throw new Error('timed out'); };
+    await data.start();
+    assert.deepEqual(data.json(), routed());
+    data.command = undefined;
+    return data;
+  };
+  const refreshed = await waiting();
+  await refreshed.service.refreshAll();
+  await refreshed.settle();
+  assert.deepEqual(refreshed.json(), { env: DIRECT });
 
-  const expired = fixture(t, { start: false }).data;
-  expired.usage = fail(EXPIRED);
-  await expired.start();
-  assert.deepEqual(expired.json(), routed());
+  const expired = await waiting();
   expired.store.saveSettings({ ...expired.store.getSettings(), autoRenewEnabled: true, autoRefreshEnabled: true });
-  expired.service.renewClaudeAccount = async () => { expired.usage = OK; return { outcome: 'renewed' }; };
+  expired.service.renewClaudeAccount = async () => ({ outcome: 'renewed' });
   await expired.service.runScheduledClaudeRenewals({ claude: { profiles: [{ accountId: expired.account.id, ok: false, error: EXPIRED }] } });
   await expired.settle();
   assert.deepEqual(expired.json(), { env: DIRECT });
 
   // The person's own "Renew", with automatic refresh and renewal off.
-  const byHand = fixture(t, { start: false }).data;
-  byHand.usage = fail(EXPIRED);
-  await byHand.start();
-  byHand.usage = OK;
+  const byHand = await waiting();
+  byHand.service.recordAccountRefreshResults([{ accountId: byHand.account.id, ok: false, error: EXPIRED }]);
   assert.equal((await byHand.service.renewClaudeAccount(byHand.account.id)).outcome, 'renewed');
   await byHand.settle();
   assert.deepEqual(byHand.json(), { env: DIRECT });
@@ -868,67 +1062,32 @@ test('a waiting subscription is tried again after a refresh, a renewal, a new ac
 
   const during = fixture(t, { start: false }).data;
   let late;
-  during.usage = async () => {
-    if (!late) {
-      late = during.profile('late', routed());
-      during.list('late', late, { identity: EMAIL });
-      void during.service.startClaudeMove();
-    }
-    return [];
+  during.command = async (args) => {
+    if (args[0] !== 'auth' || late) return;
+    late = during.profile('late', routed());
+    during.list('late', late, { identity: EMAIL });
+    void during.service.startClaudeMove();
   };
   await during.start();
   assert.deepEqual(late.json(), { env: DIRECT });
 });
 
-test('TRIPWIRE: a sign-in that lands while a pass is reading the old one is not lost', async (t) => {
+test('TRIPWIRE: a sign-in that lands while a pass still has the old answer is not lost', async (t) => {
   quiet(t);
-  const { data } = fixture(t, { start: false });
-  let first = true;
-  data.usage = async () => {
-    if (!first) return [];
-    first = false;
-    await data.service.verifyAccount(data.account.id);
-    throw new Error(REVOKED);
+  // Without the key setting verify does not wait for the pass.
+  const { data } = fixture(t, { start: false, settings: addressOnly() });
+  data.status = SIGNED_IN_AS(OTHER);
+  let asked = 0;
+  data.command = async (args) => {
+    if (args[0] !== 'auth') return;
+    asked += 1;
+    if (asked === 1) await data.service.verifyAccount(data.account.id);
+    else data.status = SIGNED_IN_AS(EMAIL);
   };
   await data.start();
-  await new Promise(setImmediate);
-  await data.settle();
+  assert.equal(asked, 2);
   assert.deepEqual(data.json(), { env: DIRECT });
-});
-
-test('only a recent reading from this very folder is proof, and one refresh makes one reading', async (t) => {
-  quiet(t);
-  const read = async (prepare) => {
-    const { data } = fixture(t, { start: false });
-    // A good reading is in hand, but a switch keeps the move from finishing.
-    data.service.beginClaudeActivation(data.account.id);
-    await data.start();
-    data.service.endClaudeActivation(data.account.id);
-    data.usage = fail(REVOKED);
-    prepare(data);
-    await data.service.startClaudeMove();
-    return data.json();
-  };
-  assert.deepEqual(await read(() => {}), { env: DIRECT });
-  assert.deepEqual(await read((data) => { data.now = NOW + 86_400_000; }), routed());
-  assert.deepEqual(await read((data) => {
-    const account = data.store.getAccount(data.account.id);
-    data.store.saveAccount({ ...account, metadata: { ...account.metadata, claudeHomeNeedsVerification: true } });
-  }), routed());
-
-  for (const prepare of [
-    (data) => { data.status = { loggedIn: true, email: 'other@example.invalid' }; },
-    (data) => { data.usage = fail(REVOKED); },
-  ]) {
-    const { data } = fixture(t, { start: false });
-    prepare(data);
-    await data.start();
-    data.now = NOW + 3_600_000;
-    data.calls.length = 0;
-    await data.service.refreshAll();
-    await data.settle();
-    assert.equal(data.calls.filter((call) => call.startsWith('usage')).length, 1);
-  }
+  assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' });
 });
 
 test('a subscription pointed at another folder during the check is not recorded as moved', async (t) => {
@@ -936,9 +1095,8 @@ test('a subscription pointed at another folder during the check is not recorded 
   const { data } = fixture(t, { start: false });
   const two = data.profile('two', routed());
   let once = false;
-  data.usage = async () => {
-    if (!once) { once = true; data.store.saveAccount({ ...data.store.getAccount(data.account.id), profileRef: two.dir }); }
-    return [];
+  data.command = async (args) => {
+    if (args[0] === 'auth' && !once) { once = true; data.store.saveAccount({ ...data.store.getAccount(data.account.id), profileRef: two.dir }); }
   };
   await data.start();
   await data.service.startClaudeMove();
@@ -1004,18 +1162,21 @@ test('Claude not managed by ModelDeck: untouched, nothing said, nothing offered'
   }
 });
 
-test('the shell file loses the proxy key when the active profile moves, and keeps it while that profile waits', async (t) => {
+test('TRIPWIRE: the shell file never hands out the proxy key, also while the active profile waits, and an old one that does is rewritten', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false });
+  const shell = () => fs.readFileSync(data.service.claudeShellEnvFile, 'utf8');
   fs.symlinkSync(data.home, data.activeLink, 'dir');
-  data.usage = async () => { throw new Error(REVOKED); };
+  fs.writeFileSync(data.service.claudeShellEnvFile, '  export ANTHROPIC_API_KEY="$__modeldeck_key"\n');
+  data.status = SIGNED_IN_AS(OTHER);
+  const noKey = () => assert.doesNotMatch(shell(), /export ANTHROPIC_API_KEY|find-generic-password|pool-client-key/);
   await data.start();
-  const key = /export ANTHROPIC_API_KEY=/;
-  assert.match(fs.readFileSync(data.service.claudeShellEnvFile, 'utf8'), key);
-  data.usage = async () => [];
-  await data.service.verifyAccount(data.account.id);
-  await data.settle();
-  assert.doesNotMatch(fs.readFileSync(data.service.claudeShellEnvFile, 'utf8'), key);
+  assert.deepEqual(data.json(), routed());
+  noKey();
+  await data.service.activateAccount(data.account.id);
+  noKey();
+  await data.service.unwireProxyRouting(data.account.id);
+  noKey();
 });
 
 test('the start-up repair of the shell file comes before the move, and a shell file that cannot be written does not undo a move', async (t) => {
@@ -1097,11 +1258,12 @@ test('TRIPWIRE: apps started outside a pinned terminal are pointed at the moved 
   assert.deepEqual(data.launchctl, pins(data.home));
 
   // The person puts the old values back, and later presses "Connect directly".
+  // The shell file has no key for them either way.
   fs.writeFileSync(data.settingsPath, text(routed()));
   await data.service.stopAutoRefresh();
   await data.start();
   const key = () => /export ANTHROPIC_API_KEY=/.test(fs.readFileSync(data.service.claudeShellEnvFile, 'utf8'));
-  assert.equal(key(), true);
+  assert.equal(key(), false);
   await data.service.unwireProxyRouting(data.account.id);
   assert.equal(key(), false);
 
@@ -1238,17 +1400,6 @@ test('a slow `claude --version` at start does not keep a switch waiting', async 
   assert.doesNotMatch(fs.readFileSync(data.service.claudeShellEnvFile, 'utf8'), /export ANTHROPIC_API_KEY=/);
 });
 
-test('a waiting profile\'s launch still names its own key item', { skip: process.platform !== 'darwin' }, async (t) => {
-  quiet(t);
-  const { data } = fixture(t, { start: false });
-  const service = clientKeyService(data.account.id);
-  data.store.saveAccount({ ...data.account, metadata: { clientKeyHelper: { mode: 'per-profile', service, helper: clientKeyHelperCommand(service) } } });
-  data.store.setDefault('claude', data.account.id);
-  const spec = await data.service.launchSpec('claude', data.root);
-  assert.equal(spec.keychainService, service);
-  assert.ok(spec.preview.includes(service));
-});
-
 test('TRIPWIRE: turning status line capture off never brings the proxy values back', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false, settings: routed({ statusLine: { type: 'command', command: 'printf mine' } }) });
@@ -1275,7 +1426,7 @@ test('TRIPWIRE: turning status line capture off never brings the proxy values ba
 test('removing a subscription leaves no routed folder behind, and what the person puts back there later stays', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false });
-  data.usage = fail(REVOKED);
+  data.status = SIGNED_IN_AS(OTHER);
   await data.start();
   const before = data.read();
   await data.service.deleteAccount(data.account.id);
@@ -1289,73 +1440,23 @@ test('removing a subscription leaves no routed folder behind, and what the perso
   assert.equal(data.read(), before);
 });
 
-test('TRIPWIRE: removing the active subscription does not cut off a `claude` whose own sign-in does not work', async (t) => {
+test('TRIPWIRE: removing a subscription that waits moves its folder without asking or refusing, also the active one', async (t) => {
   quiet(t);
-  const turnedOff = (data) => data.store.saveAccount({ ...data.store.getAccount(data.account.id), enabled: false });
-  const signedInAsAnother = (data) => { data.status = { loggedIn: true, email: 'other@example.invalid' }; };
-  for (const [usage, after, prepare] of [
-    [fail(REVOKED), routed()], [fail(REVOKED), routed(), turnedOff], [fail(REVOKED), routed(), signedInAsAnother],
-    [OK, { env: DIRECT }], [OK, { env: DIRECT }, turnedOff],
-  ]) {
-    const { data } = fixture(t, { start: false });
-    prepare?.(data);
-    fs.symlinkSync(data.home, data.activeLink, 'dir');
-    data.usage = fail(REVOKED);
-    await data.start();
-    data.usage = usage;
-    data.service.accountReadResults.clear();
-    await data.service.deleteAccount(data.account.id);
-    assert.equal(data.store.getAccount(data.account.id), null);
-    assert.deepEqual(data.json(), after);
-    // The removal itself starts another pass, and then no account names it.
-    await data.settle();
-    await data.service.startClaudeMove();
-    assert.deepEqual(data.json(), after);
-  }
-});
-
-test('TRIPWIRE: a removed active subscription whose sign-in only sat idle does not stay on the proxy for good', async (t) => {
-  quiet(t);
-  for (const [status, after] of [[{ loggedIn: true, email: EMAIL }, { env: DIRECT }], [{ loggedIn: false }, routed()]]) {
-    const { data } = fixture(t, { start: false });
-    fs.symlinkSync(data.home, data.activeLink, 'dir');
-    data.usage = fail(EXPIRED);
-    data.status = status;
-    await data.start();
-    assert.deepEqual(data.json(), routed(), 'listed, so its card can ask');
-    await data.service.deleteAccount(data.account.id);
-    await data.settle();
-    assert.deepEqual(data.json(), after);
-  }
-});
-
-test('TRIPWIRE: the active folder waits for a sign-in that works, also when no account names it or its subscription is turned off', async (t) => {
-  quiet(t);
-  const noAccount = (data) => { data.store.deleteAccount(data.account.id); return data.profile('one', routed()); };
-  const older = (data) => { data.store.deleteAccount(data.account.id); return data.profile('old', routed(), path.join(data.dataDir, 'claude-profiles')); };
-  const turnedOff = (data) => { data.store.saveAccount({ ...data.account, enabled: false }); return data.profile('one', routed()); };
-  for (const prepare of [noAccount, older, turnedOff]) {
-    const { data } = fixture(t, { start: false });
-    const active = prepare(data);
-    fs.symlinkSync(active.dir, data.activeLink, 'dir');
-    for (const [message, state] of [[REVOKED, 'signin'], ...(prepare === turnedOff ? [[EXPIRED, 'signin']] : []), ['fetch failed', undefined]]) {
-      data.usage = fail(message);
-      data.service.claudeMoveStates.clear();
-      if (data.service.autoRefreshStarted) await data.service.startClaudeMove(); else await data.start();
-      assert.deepEqual(active.json(), routed(), message);
-      if (prepare === turnedOff) assert.equal((await data.state()).proxyMove, state, message);
+  const noAnswer = async (args) => { if (args[0] === 'auth') throw new Error('timed out'); };
+  for (const settings of [routed(), addressOnly()]) {
+    for (const active of [true, false]) {
+      for (const prepare of [(data) => { data.status = SIGNED_IN_AS(OTHER); }, (data) => { data.command = noAnswer; }]) {
+        const { data } = fixture(t, { start: false, settings });
+        prepare(data);
+        if (active) fs.symlinkSync(data.home, data.activeLink, 'dir');
+        await data.start();
+        assert.deepEqual(data.json(), settings, 'listed, so its card can ask');
+        data.calls.length = 0;
+        assert.equal(await data.service.deleteAccount(data.account.id), true);
+        assert.deepEqual(data.json(), { env: DIRECT });
+        assert.deepEqual(data.calls, []);
+      }
     }
-    data.usage = OK;
-    data.signedIn = false;
-    data.service.authPresenceCache.clear();
-    await data.service.startClaudeMove();
-    assert.deepEqual(active.json(), routed(), 'a reading does not replace the saved sign-in check');
-    data.signedIn = true;
-    data.service.authPresenceCache.clear();
-    // The Keychain refusing ModelDeck says nothing about the sign-in.
-    data.usage = { noAccount: OK, older: fail('Claude usage response did not contain usage windows'), turnedOff: fail(DENIED) }[prepare.name];
-    await data.service.startClaudeMove();
-    assert.deepEqual(active.json(), { env: DIRECT });
   }
 });
 
@@ -1403,7 +1504,7 @@ test('removing a subscription does not touch an address the person put back, or 
 test('TRIPWIRE: Remove during this subscription\'s own renewal asks to try again, with nothing detached', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false, claudeActivationQueueTimeoutMs: 20 });
-  data.usage = fail(REVOKED);
+  data.status = SIGNED_IN_AS(OTHER);
   await data.start();
   let detached = 0;
   data.service.accountDetachProfile = async () => { detached += 1; };
@@ -1427,7 +1528,7 @@ test('"Connect directly" moves a hand-set local address without a sign-in check,
   quiet(t);
   const { data } = fixture(t, { start: false, settings: { theme: 'dark', env: { ANTHROPIC_BASE_URL: 'http://localhost:9999' } } });
   assert.deepEqual(await data.service.unwireProxyRouting(data.account.id), {
-    accountId: data.account.id, provider: 'claude', proxyRouted: false, cliproxyRouted: false, helperRouted: false,
+    accountId: data.account.id, provider: 'claude',
   });
   assert.deepEqual(data.json(), { theme: 'dark', env: DIRECT });
   assert.equal((await data.state()).proxyMove, 'moved');
@@ -1435,6 +1536,8 @@ test('"Connect directly" moves a hand-set local address without a sign-in check,
     [{ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.invalid' } }, /ANTHROPIC_BASE_URL/],
     [{ env: { ANTHROPIC_BASE_URL: PROXY }, apiKeyHelper: 'printf mine' }, /apiKeyHelper/],
     [{ env: { ANTHROPIC_BASE_URL: PROXY, ANTHROPIC_AUTH_TOKEN: 'placeholder-own-value' } }, /ANTHROPIC_AUTH_TOKEN/],
+    [{ env: { ANTHROPIC_BASE_URL: PROXY, ANTHROPIC_CUSTOM_HEADERS: 'x-key: placeholder-own-value' } }, /ANTHROPIC_CUSTOM_HEADERS/],
+    [{ env: { ANTHROPIC_BASE_URL: PROXY, CLAUDE_CODE_OAUTH_TOKEN: 'placeholder-own-value' } }, /CLAUDE_CODE_OAUTH_TOKEN/],
   ]) {
     fs.writeFileSync(data.settingsPath, text(settings));
     await assert.rejects(data.service.unwireProxyRouting(data.account.id), (error) => {
@@ -1464,8 +1567,7 @@ test('TRIPWIRE: the values stay after a restart while the shell file still hands
   quiet(t);
   const { data, ready } = fixture(t);
   await ready;
-  // The active folder is one ModelDeck does not know, or the file could not
-  // be rewritten: either way new terminals get the key.
+  // One an older ModelDeck wrote, that could not be rewritten.
   fs.writeFileSync(data.service.claudeShellEnvFile, '  export ANTHROPIC_API_KEY="$__modeldeck_key"\n');
   await data.restarted();
   assert.deepEqual(data.json(), { env: DIRECT });
@@ -1519,6 +1621,10 @@ test('an address of the person\'s own comes with the names of what "Connect dire
     [{ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000' } }, undefined],
     [{ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000', ANTHROPIC_AUTH_TOKEN: own } }, ['env.ANTHROPIC_AUTH_TOKEN']],
     [{ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000', ANTHROPIC_API_KEY: own }, apiKeyHelper: 'printf mine' }, ['apiKeyHelper', 'env.ANTHROPIC_API_KEY']],
+    [{ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000', ANTHROPIC_CUSTOM_HEADERS: `x-key: ${own}` } }, ['env.ANTHROPIC_CUSTOM_HEADERS']],
+    [{ env: { ANTHROPIC_BASE_URL: PROXY, ANTHROPIC_CUSTOM_HEADERS: `x-key: ${own}` } }, ['env.ANTHROPIC_CUSTOM_HEADERS']],
+    [{ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000', CLAUDE_CODE_OAUTH_TOKEN: own } }, ['env.CLAUDE_CODE_OAUTH_TOKEN']],
+    [{ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000', CLAUDE_CODE_OAUTH_TOKEN: '' } }, undefined],
   ]) {
     const { data, ready } = fixture(t, { settings });
     await ready;
@@ -1553,5 +1659,27 @@ test('the log carries counts only', async (t) => {
   await broken.ready;
   for (const { home } of [data, broken.data]) {
     assert.equal(lines.some((line) => line.includes(home) || line.includes(EMAIL) || line.includes('One')), false);
+  }
+});
+
+test('"Connect directly" is refused while this subscription is being renewed or switched to', async (t) => {
+  quiet(t);
+  for (const work of ['renewed', 'switched to']) {
+    const entered = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    const hold = async () => { entered.resolve(); await gate.promise; };
+    const { data } = fixture(t, { start: false, ...(work === 'renewed' ? {} : { activateClaude: hold }) });
+    data.command = (args) => (args[0] === 'auth' ? hold() : undefined);
+    data.service.recordAccountRefreshResults([{ accountId: data.account.id, ok: false, error: EXPIRED }]);
+    const before = data.read();
+    const running = work === 'renewed' ? data.service.renewClaudeAccount(data.account.id) : data.service.activateAccount(data.account.id);
+    await entered.promise;
+    try {
+      await assert.rejects(data.service.unwireProxyRouting(data.account.id), { statusCode: 409 }, work);
+      assert.equal(data.read(), before, work);
+    } finally {
+      gate.resolve();
+      await running;
+    }
   }
 });

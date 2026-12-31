@@ -113,30 +113,6 @@ function transcriptRequest({
   };
 }
 
-function proxyRecord({ requestId, observedAt, provider, model, source, total }) {
-  return {
-    requestId,
-    machine: 'placeholder-machine',
-    observedAt,
-    source,
-    provider,
-    model,
-    reasoningEffort: 'high',
-    endpoint: '/v1/placeholder',
-    userAgentClass: provider === 'claude' ? 'claude-code' : 'codex',
-    failed: false,
-    statusCode: 200,
-    latencyMs: 10,
-    ttftMs: 1,
-    inputUncached: Math.round(total * 0.1),
-    inputCacheRead: Math.round(total * 0.7),
-    inputCacheWrite: 0,
-    outputTotal: Math.round(total * 0.2),
-    outputReasoning: 0,
-    total,
-  };
-}
-
 /**
  * One project with TWO sessions that classify differently (a lane-branch session
  * in a worktree and a review session), one of them with subagent runs and skill
@@ -319,21 +295,6 @@ function seed(store, root) {
       timestamp: hoursAgo(turnIndex < 15 ? 26 - turnIndex / 20 : 3 - (turnIndex - 15) / 20),
     })),
   );
-
-  store.ingestRequestUsage([
-    proxyRecord({
-      requestId: 'proxy-claude-1', observedAt: hoursAgo(26), provider: 'claude',
-      model: 'claude-opus-5', source: 'placeholder-claude@example.invalid', total: 40000,
-    }),
-    proxyRecord({
-      requestId: 'proxy-claude-2', observedAt: hoursAgo(2), provider: 'claude',
-      model: 'claude-opus-5', source: 'placeholder-claude@example.invalid', total: 90000,
-    }),
-    proxyRecord({
-      requestId: 'proxy-codex-1', observedAt: hoursAgo(2), provider: 'codex',
-      model: 'gpt-5.6-sol', source: 'placeholder-codex-source-hash', total: 25000,
-    }),
-  ]);
   return { claude, codex };
 }
 
@@ -593,7 +554,7 @@ test('TRIPWIRE stale-route — a drill entry from another range is not a level t
   assert.equal(window.history.state.route.rangeKey, '30d');
 });
 
-test('filters carry through the drill and back: lens, provider scope and the chart selection', async (t) => {
+test('filters carry through the drill and back: provider scope and the chart selection', async (t) => {
   const data = await landing(t);
   const { window } = data.dom;
 
@@ -607,22 +568,15 @@ test('filters carry through the drill and back: lens, provider scope and the cha
       .querySelector('.card-note').textContent,
   ), 'the landing to scope to the clicked day');
 
-  await clickLabel('Cost', () => document.querySelector('.hero-figure').textContent.startsWith('$'),
-    'the cost lens');
-
   await clickBlock('alpha', () => crumbs().includes('alpha'), 'the drill to open');
-  // The lens carried in: the drill is denominated in API-$ with its caveat.
-  assert.match(document.querySelector('.hero-figure').textContent, /^\$/);
-  assert.match(document.querySelector('.hero-sub').textContent, /\* if billed at full API rate/);
-  // …and so did the time selection: the drill says which slice it is showing.
+  // The time selection carried in: the drill says which slice it is showing.
   const sub = document.querySelector('.hero-sub').textContent;
   assert.ok(/of the pool ·/.test(sub), 'the drill names the carried slice: ' + sub);
 
   // BROWSER BACK, which is what a reader's hand reaches for first.
   window.history.back();
   await waitFor(() => crumbs().length === 1, 'the landing to come back');
-  // Everything the reader set is still set: the lens, and the selection.
-  assert.match(document.querySelector('.hero-figure').textContent, /^\$/);
+  // What the reader set is still set: the selection.
   await waitFor(() => /scoped to /.test(
     [...document.querySelectorAll('.card')]
       .find((node) => node.querySelector('.card-title')?.textContent.startsWith('Projects'))

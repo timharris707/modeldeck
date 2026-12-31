@@ -2,6 +2,7 @@
 
 - Date: 2026-08-14
 - Links: #403, #399
+- Ended by 0048 (2026-12-29): ModelDeck includes no proxy and takes none over
 
 The bundled CLIProxyAPI pin updates only with app releases — swapping the embedded
 binary forces full re-notarization anyway, so a separate cadence buys nothing — and is

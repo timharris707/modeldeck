@@ -3,7 +3,7 @@
 A read-only ModelDeck usage page for Tim's iPhone and iPad, available only on
 his tailnet. By default it combines the M1 and M5 readings into one card per
 account, using the freshest reading for each usage window. Hub mode reads only
-the pool host’s daemon. As on the Mac deck, a Claude
+the daemon of the computer it runs on. As on the Mac deck, a Claude
 card leads with its all-models weekly window; Codex and Google cards, and Claude cards
 without a weekly, lead with the lowest remaining window.
 
@@ -53,12 +53,11 @@ hostname. Optional `ALLOWED_NAMES` adds comma-separated short names using only
 lowercase `a-z`, digits and hyphens (no spaces or empty entries). Set it to an
 empty string to clear aliases. Other names are refused to limit DNS rebinding.
 
-## Run on the pool host (hub mode)
+## Run for one computer (hub mode)
 
-Set `SOURCES=local` to read only the pool host's ModelDeck daemon at
+Set `SOURCES=local` to read only this computer's ModelDeck daemon at
 `http://127.0.0.1:3867` (GET state, exhaustion forecast, and history). Hub mode
-never runs SSH or lists the pool auth directory, and adds no Grok/Antigravity
-placeholder cards. `MACHINE_LABEL` names the source, defaults to `Studio`, and
+never runs SSH. `MACHINE_LABEL` names the source, defaults to `Studio`, and
 must be 1–24 ASCII letters, digits, spaces, or hyphens. `SOURCES` must be exactly
 `local` or unset; other values (including an empty string) refuse startup.
 `MACHINE_LABEL` without `SOURCES=local` also refuses startup. `DAEMON_PORT`
@@ -97,16 +96,26 @@ instead of the M1 address below.
 its five-minute grace period, and `readAt` is the last successful state read.
 It permits no CORS access. Remote Macs' daemons read it every minute (#788).
 
-In hub mode it also returns `pool` (#827): `readAt` and, for each enabled pool
-member, `provider`, `match`, `weight`, `fableExcluded`, `credential` and
-`credentialDetail`. `match` is a one-way tag of the account's identity
-(`src/pool-member-tag.mjs`), so a remote Mac can pair its own card with the
-member without the page sending a name, email or account id. Accounts outside
-the pool are left out, and so is Claude, which connects directly. `credentialDetail` is never the proxy's own status
-text: it is a retry time for a resting member, `provider overloaded` for an
-overload, or null. A remote Mac refuses any other value, and shows the record
-only while it is under 10 minutes old, counted from the page's `readAt` or its
-arrival, whichever is earlier. Two-Mac mode sends no `pool`.
+It also returns `usage` (#836) when a Claude card has readings: each card's
+readings under one-way tags of the account's email and Claude account id
+(`src/pool-member-tag.mjs`), so another Mac can pair them with its own card
+without the page sending an email or account id. Up to 1.1.31 it could also
+return `pool`; a ModelDeck that is older or newer reads the page without it.
+
+### Show the page in another computer's deck
+
+On a computer that should show this page's numbers in its own ModelDeck, run
+this from the repo root:
+
+```sh
+node tools/phone-deck/use-page.mjs http://<tailnet address of the page>:3871
+```
+
+Its deck header then links to the page, its cards use the page's readings when
+they are newer, and subscriptions with no sign-in on that computer stay quiet.
+`node tools/phone-deck/use-page.mjs off` undoes it. The script talks only to
+ModelDeck on the same computer (`DAEMON_URL` for another port) and refuses any
+other address, because the change carries ModelDeck's token.
 
 ## Run on the Studio (several machines, #834)
 
@@ -137,8 +146,7 @@ old it is. A direct folder counts as signed in. A direct reading updates when
 the account is used (each conversation's start and each percent change), so an
 idle account keeps its last number. A banner names a machine whose reader
 failed, or whose T3 ran Claude conversations in the last day with no reading in
-its log (a sign that a T3 update changed the log). This mode sends no `pool`,
-shows no routing weights and lists no pool directory. Known limit: T3's log lines
+its log (a sign that a T3 update changed the log). Known limit: T3's log lines
 do not name the account, only the T3 entry. The reader records each reading's
 account uuid when it first reads the line, and drops readings when a folder is
 later signed in to another account; but a reader starting without its cache
@@ -207,22 +215,18 @@ Google entry; with no such entry there is no card.
 
 ## What it reads
 
-- **Hub mode (`SOURCES=local`):** only the pool host's daemon at
+- **Hub mode (`SOURCES=local`):** only this computer's daemon at
   `127.0.0.1:3867`, using GET requests for `/api/state`,
-  `/api/usage/exhaustion-forecast`, and `/api/usage/history`. No SSH or pool
-  directory reads.
+  `/api/usage/exhaustion-forecast`, and `/api/usage/history`. No SSH.
 - **Two-Mac mode (`SOURCES` unset):** the same GET endpoints on the local M1
-  daemon and the M5 daemon through `ssh m5 curl …`. File **names only** in the
-  M1's `~/.config/cliproxyapi/auth` directory count Grok and Antigravity sign-ins;
-  the files are never opened.
+  daemon and the M5 daemon through `ssh m5 curl …`.
 - **Several-machine mode (`MACHINES`):** the same GET endpoints on each listed
   machine's daemon (locally, or `ssh <host> curl …`), and the direct reader
-  described above on each machine. No pool directory reads.
+  described above on each machine.
 - **All modes:** this folder's page, manifest and icons, and the repo's provider images.
 
 The browser receives display labels, plans, usage percentages, reset times,
-reading ages, sign-in status, forecasts/history, and the pool's routing
-weights for Codex. It omits account email fields (except the Google card's, #873), account UUID fields, tokens, profile paths, and
+reading ages, sign-in status, and forecasts/history. It omits account email fields (except the Google card's, #873), account UUID fields, tokens, profile paths, and
 credentials from the projection. Use non-identifying display labels. A whole
 display string becomes `[redacted]` if it contains any of these patterns:
 
@@ -272,7 +276,7 @@ bash -n tools/phone-deck/launch-agent.sh
 ```
 
 The tests import the pure deck builder with placeholder machine states. Live
-HTTP calls, SSH, pool/file reads, and starting an HTTP server are blocked by test
+HTTP calls, SSH, file reads, and starting an HTTP server are blocked by test
 stubs. Installer tests use a temporary HOME, fixture plists, and replacements for
 all service and Tailscale commands; they never run the live installer. The repo's ordinary `node --test` discovery also finds the test file. Do not start the
 server or run the installer to verify changes in a sandbox.

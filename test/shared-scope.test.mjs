@@ -1014,11 +1014,9 @@ test('a settings PUT conflict restores the prior shared-scope opt-in value', asy
   t.after(() => store.close());
   const conflict = new Error('a shared-scope operation is already in progress');
   conflict.statusCode = 409;
-  const queueReschedules = [];
   const service = {
     updateSettings: async (input) => store.saveSettings(input),
     applySharedScopeSettings: async () => { throw conflict; },
-    rescheduleUsageQueueConsumer: async (settings) => { queueReschedules.push(settings); },
     stopAutoRefresh() {},
   };
   const port = 43210;
@@ -1057,8 +1055,6 @@ test('a settings PUT conflict restores the prior shared-scope opt-in value', asy
   assert.deepEqual(payload, { error: conflict.message });
   assert.equal(store.getSettings().sharedUserScopeEnabled, false);
   assert.equal(store.getSettings().usageQueueConsumerEnabled, false);
-  assert.equal(queueReschedules.length, 1);
-  assert.equal(queueReschedules[0].usageQueueConsumerEnabled, false);
 });
 
 // TRIPWIRE #590 round 4 (CodeRabbit minor): the adoption reset clears a

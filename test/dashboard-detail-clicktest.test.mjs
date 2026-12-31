@@ -139,30 +139,6 @@ function transcriptRequest({
   };
 }
 
-function proxyRecord({ requestId, observedAt, provider, model, source, total }) {
-  return {
-    requestId,
-    machine: 'placeholder-machine',
-    observedAt,
-    source,
-    provider,
-    model,
-    reasoningEffort: 'high',
-    endpoint: '/v1/placeholder',
-    userAgentClass: provider === 'claude' ? 'claude-code' : 'codex',
-    failed: false,
-    statusCode: 200,
-    latencyMs: 10,
-    ttftMs: 1,
-    inputUncached: Math.round(total * 0.1),
-    inputCacheRead: Math.round(total * 0.7),
-    inputCacheWrite: 0,
-    outputTotal: Math.round(total * 0.2),
-    outputReasoning: 0,
-    total,
-  };
-}
-
 /**
  * Two Claude projects whose sessions run three model × effort combinations, and
  * a Codex project beside them. The Claude account carries BOTH weekly limits, so
@@ -307,21 +283,6 @@ function seed(store, root) {
       timestamp: hoursAgo(turnIndex < 3 ? 26 : 3),
     })),
   );
-
-  store.ingestRequestUsage([
-    proxyRecord({
-      requestId: 'proxy-claude-1', observedAt: hoursAgo(26), provider: 'claude',
-      model: 'claude-opus-5', source: 'placeholder-claude@example.invalid', total: 40000,
-    }),
-    proxyRecord({
-      requestId: 'proxy-claude-2', observedAt: hoursAgo(2), provider: 'claude',
-      model: 'claude-opus-5', source: 'placeholder-claude@example.invalid', total: 90000,
-    }),
-    proxyRecord({
-      requestId: 'proxy-codex-1', observedAt: hoursAgo(2), provider: 'codex',
-      model: 'gpt-5.6-sol', source: 'placeholder-codex-source-hash', total: 25000,
-    }),
-  ]);
 }
 
 function fixture(t) {

@@ -1,5 +1,7 @@
 # Keys-with-riders recon — V1–V5 findings (issue #518)
 
+_History: the proxy this page counts on ended with [decision 0048](../decisions/0048-no-built-in-proxy.md)._
+
 _Claude recon lane, 2026-08-18. Answers the five verification items defined in
 [docs/keys-with-riders-design.md](../keys-with-riders-design.md) §4, under
 decision 0036 and the lane safety contract: every proxy probe ran against an

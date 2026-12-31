@@ -1,5 +1,7 @@
 # Grilling record — usage analytics reporting — 2026-08-09
 
+_History: the proxy this page counts on ended with [decision 0048](decisions/0048-no-built-in-proxy.md)._
+
 Decider: Tim Harris. Session: usage-analytics research + grilling (orchestrator session,
 2026-08-09). Confirmed by Tim in-session. This record is the plan source for any
 spec/tickets filed later; no build work is authorized by this document itself.

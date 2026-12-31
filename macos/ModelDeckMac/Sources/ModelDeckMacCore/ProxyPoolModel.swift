@@ -1,68 +1,43 @@
 import Foundation
 import Observation
 
-// Issue #279 — the UI half of proxy pool management: whether a subscription's
-// credential serves pooled traffic, and the button that adds it. Claude is
-// never in the pool; its row speaks only when ModelDeck could not take it off
-// a proxy address by itself, and then offers "Connect directly". The daemon
-// owns every mutation; this model asks, renders progress, and relays decided
-// outcomes calmly — the AccountRenewModel / AccountSignInModel presentation
-// pattern, one shared instance so Settings and any future surface can never
-// diverge.
-//
-// The #149/#174 discipline end to end: on a machine without the proxy the
-// daemon omits `proxyPool` entirely and `presentation(for:)` returns nil —
-// the UI renders NOTHING anywhere. A Mac that uses the pool on another
-// machine (#784) says nothing about membership: that is the host's business.
+// What is left of the proxy in the app: a Claude subscription ModelDeck could
+// not take off a proxy address by itself. Its Settings row says why and, where
+// that can work, offers "Connect directly"; so does the deck card while
+// ModelDeck cannot tell whose sign-in it is. The daemon owns every mutation;
+// this model asks, renders progress, and relays decided outcomes calmly — the
+// AccountRenewModel / AccountSignInModel presentation pattern, one shared
+// instance so the deck and Settings can never diverge.
 
-/// Daemon seam for the proxy-pool ops; `DaemonClient` conforms, tests stub.
+/// Daemon seam for "Connect directly"; `DaemonClient` conforms, tests stub.
 public protocol ProxyPoolManaging: Sendable {
-    /// `POST /api/accounts/:id/proxy-pool/join`.
-    func joinProxyPool(accountID: String) async throws -> ProxyPoolJoin
     /// `POST /api/accounts/:id/proxy-routing/unwire`.
     func connectDirectly(accountID: String) async throws
 }
 
 extension DaemonClient: ProxyPoolManaging {}
 
-/// Pure derivations + single-source strings for the proxy pool surfaces.
-/// Every sentence a confirmation dialog speaks lives here, tested — Tim's
-/// "ask each time" rule means these are product copy, not view scratch.
+/// Pure derivations + single-source strings for "Connect directly". Every
+/// sentence a confirmation speaks lives here, tested.
 public enum ProxyPool {
-    /// The row's quiet status text, or nil when there is nothing to say
-    /// (render nothing — the #149/#174 discipline). `proxyNotNeeded` is
-    /// `ManagedProxyModel.Phase.notNeeded`: ModelDeck's own proxy is not running
-    /// and won't be started, so there is no pool to be outside of and a join
-    /// could only fail.
-    public static func statusText(
-        for account: DeckAccount, role: ProxyRole = .host, proxyNotNeeded: Bool = false
-    ) -> String? {
+    /// The row's quiet status text, or nil when there is nothing to say.
+    public static func statusText(for account: DeckAccount) -> String? {
         switch account.proxyMove {
+        case .waiting: return waitingText
         case .ownAddress: return ownAddressText(inTheWay: account.proxyMoveInTheWay)
-        case .unreadable: return unreadableText
-        default: break
-        }
-        guard role == .host else { return nil }
-        switch account.proxyPool?.lowercased() {
-        case "member": return "In pool"
-        case "absent": return proxyNotNeeded ? nil : "Not in pool"
+        case .unreadable: return unreadableTitle + ": " + unreadableText(for: account)
         default: return nil
         }
     }
 
-    /// The row's single quiet action, if any.
-    public enum Action: Equatable, Sendable {
-        case join
-        case connectDirectly
+    /// Whether the row offers "Connect directly".
+    public static func offersConnectDirectly(for account: DeckAccount) -> Bool {
+        account.proxyMove == .waiting
+            || (account.proxyMove == .ownAddress && account.proxyMoveInTheWay.isEmpty)
     }
 
-    public static func action(
-        for account: DeckAccount, role: ProxyRole = .host, proxyNotNeeded: Bool = false
-    ) -> Action? {
-        if account.proxyMove == .ownAddress { return account.proxyMoveInTheWay.isEmpty ? .connectDirectly : nil }
-        return role == .host && !proxyNotNeeded && account.proxyPool?.lowercased() == "absent" ? .join : nil
-    }
-
+    static let waitingTitle = "Claude can't connect here"
+    public static let waitingText = waitingTitle + ": this subscription still points at the old proxy"
     /// Claude rows ModelDeck left as they were, and why.
     public static let ownAddressText = "Uses an address on this Mac that ModelDeck didn't set"
     /// The daemon refuses while the person's own key is in the settings, so
@@ -73,62 +48,33 @@ public enum ProxyPool {
         return ownAddressText + ". To connect it directly, take \(names.joined(separator: " and ")) "
             + "out of its settings.json first."
     }
-    /// Also for a file it can read and not safely change, such as a link.
-    public static let unreadableText = "ModelDeck couldn't change this subscription's settings.json, so it left it as it was"
-
-    // MARK: - Confirmation sentences (Tim: "ask each time")
-
-    /// One plain sentence of what will happen, per action. Join names the
-    /// browser sign-in explicitly — the surprising step is the disclosure.
-    public static func joinConfirmation(label: String) -> String {
-        "A browser sign-in for \(label) will open so the proxy can add this "
-            + "subscription to its pool. Nothing changes until that sign-in completes."
+    /// Also for a file it can read and not safely change, such as a link. The
+    /// daemon does not say which it is, so the advice has to help with both.
+    static let unreadableTitle = "Claude may not work here"
+    static func unreadableText(for account: DeckAccount) -> String {
+        let file = account.profileRef.map { ($0 as NSString).abbreviatingWithTildeInPath + "/settings.json" }
+            ?? "this subscription's settings.json"
+        return "ModelDeck can't change \(file): it may have a typing mistake, or be a link to a file that still "
+            + "sends Claude to an address on this Mac. Fix the mistake, or take ANTHROPIC_BASE_URL and "
+            + "apiKeyHelper out of it."
     }
 
+    /// In plain words, what will happen (Tim: "ask each time").
     public static func connectDirectlyConfirmation(label: String) -> String {
         "New \(label) sessions will stop using that address and connect straight "
-            + "to Claude. Sessions you have open switch over too, so this subscription "
-            + "needs its own Claude sign-in."
+            + "to Claude, and sessions you have open switch over too. They use this subscription's "
+            + "own Claude sign-in. If Claude asks, sign in once."
     }
 
     // MARK: - Progress + outcome copy
 
-    public static let joinWaitingText = "Waiting for browser sign-in…"
     public static let connectingDirectlyText = "Updating settings…"
-    /// Honest cancel-wait outcome: the daemon keeps watching server-side, so
-    /// a finished sign-in still lands on its own — say exactly that.
-    /// The cancel control's forward-looking tooltip. Distinct from
-    /// `joinWaitStoppedText`, which reports what ALREADY happened
-    /// (CodeRabbit, PR #285) — a button's help text must describe the
-    /// action it is about to take.
-    public static let joinWaitStopTooltip =
-        "Stop waiting here. A sign-in you finish in the browser still lands on its own."
-
-    public static let joinWaitStoppedText =
-        "Stopped waiting. If you finished the sign-in, the subscription joins the pool on its own."
 
     /// Adversarial review M7: the mandatory post-mutation re-read failed, so
     /// the row may keep rendering pre-mutation state. Said out loud on the
     /// existing note/error line — never dropped silently.
     public static let stateRefreshFailedText =
         "State refresh failed — the deck may lag until the next auto-refresh."
-
-    public static func joinOutcomeText(_ join: ProxyPoolJoin) -> String {
-        if join.alreadyMember == true { return "Already in the proxy pool." }
-        if join.proxyPool == "member" {
-            return "Added to the proxy pool — a routing weight arrives with the next rebalance."
-        }
-        // CodeRabbit (PR #285): a 200 that names NO membership must not be
-        // reported as success. Decoding is shape-tolerant by policy, so an
-        // older or changed daemon lands here — say what is actually known
-        // rather than claiming a pool join that may not have happened.
-        return "Sign-in finished, but the pool has not confirmed membership yet."
-    }
-
-    // MARK: - Tooltips
-
-    /// Issue #279: the deck ⑂ badge's absent state.
-    public static let notInPoolTooltip = "Not in the proxy pool"
 }
 
 /// Everything a Settings row needs to render its proxy line: derived by
@@ -138,21 +84,19 @@ public struct ProxyPoolRowPresentation: Equatable, Sendable {
     /// precedence — the #199 rule: progress, then an unread outcome/error,
     /// and only then the armed action.
     public enum Display: Equatable, Sendable {
-        /// The join is in flight; the browser holds the next step.
-        case joinWaiting
         /// The settings write is in flight.
         case connectingDirectly
-        /// A finished outcome (join success, cancelled wait) until dismissed.
+        /// The deck could not be re-read after a click, until dismissed.
         case note(String)
         /// A daemon refusal/failure (its sanitized message verbatim).
         case error(String)
-        /// The armed quiet action, if the account earns one.
-        case action(ProxyPool.Action)
+        /// The armed "Connect directly".
+        case connectDirectly
         /// Status line only — nothing actionable in the trailing slot.
         case quiet
     }
 
-    /// "In pool" / "Not in pool", or why a Claude row was left alone.
+    /// Why this Claude row still points at a proxy.
     public var statusText: String
     public var display: Display
 
@@ -162,20 +106,19 @@ public struct ProxyPoolRowPresentation: Equatable, Sendable {
     }
 }
 
-/// Proxy pool state machine (issue #279), the `AccountRenewModel` shape:
+/// "Connect directly" state machine, the `AccountRenewModel` shape:
 /// per-account phases, decided outcomes held until dismissed, and a fresh
 /// `GET /api/state` after every settled attempt so the status line renders
-/// the daemon's truth — a joined account simply reads "In pool", which IS
-/// the calm feedback.
+/// the daemon's truth — a moved account's line simply goes, which IS the calm
+/// feedback.
 @MainActor
 public final class ProxyPoolModel: ObservableObject {
     public enum Phase: Equatable, Sendable {
-        case joining
         case connectingDirectly
     }
 
     @Published public private(set) var phases: [String: Phase] = [:]
-    /// Calm informational outcomes (join success, cancelled wait).
+    /// Calm informational outcomes.
     @Published public private(set) var notes: [String: String] = [:]
     /// Daemon refusals/failures, verbatim.
     @Published public private(set) var errors: [String: String] = [:]
@@ -189,13 +132,6 @@ public final class ProxyPoolModel: ObservableObject {
 
     private let manager: any ProxyPoolManaging
     private let stateProvider: any DeckStateProviding
-    /// The in-flight join Task per account — held so "Cancel" can stop
-    /// WAITING honestly (the daemon's watch continues server-side; the
-    /// note text says so).
-    /// Internal (not public) so tests can await a join instead of polling —
-    /// the wait is the whole point of this state machine.
-    private(set) var joinTasks: [String: Task<Void, Never>] = [:]
-
     public init(manager: any ProxyPoolManaging, stateProvider: any DeckStateProviding) {
         self.manager = manager
         self.stateProvider = stateProvider
@@ -203,97 +139,28 @@ public final class ProxyPoolModel: ObservableObject {
 
     public func phase(for accountID: String) -> Phase? { phases[accountID] }
 
-    /// The row's complete proxy rendering state; nil when the daemon
-    /// reported no pool on this machine AND no attempt state is held (a
-    /// late failure note must still answer even if the pool key flickers).
-    /// `role` is the pool role of the state `account` came from (#784).
-    public func presentation(
-        for account: DeckAccount, role: ProxyRole = .host, proxyNotNeeded: Bool = false
-    ) -> ProxyPoolRowPresentation? {
-        let status = ProxyPool.statusText(for: account, role: role, proxyNotNeeded: proxyNotNeeded)
+    /// The row's complete rendering state; nil when there is nothing to say AND
+    /// no attempt state is held (a late failure must still answer even if the
+    /// state moved on).
+    public func presentation(for account: DeckAccount) -> ProxyPoolRowPresentation? {
+        let status = ProxyPool.statusText(for: account)
         let phase = phases[account.id]
         let note = notes[account.id]
         let error = errors[account.id]
         guard status != nil || phase != nil || note != nil || error != nil else { return nil }
         let display: ProxyPoolRowPresentation.Display
         switch phase {
-        case .joining: display = .joinWaiting
         case .connectingDirectly: display = .connectingDirectly
         case nil:
             if let error { display = .error(error) }
             else if let note { display = .note(note) }
-            else if let action = ProxyPool.action(for: account, role: role, proxyNotNeeded: proxyNotNeeded) { display = .action(action) }
+            else if ProxyPool.offersConnectDirectly(for: account) { display = .connectDirectly }
             else { display = .quiet }
         }
         return ProxyPoolRowPresentation(
             statusText: status ?? "",
             display: display
         )
-    }
-
-    /// Start the join for this account (AFTER the view's confirmation —
-    /// Tim's "ask each time" gate lives at the click site). Owns the Task so
-    /// `cancelJoinWait` can stop waiting.
-    public func beginJoin(account: DeckAccount) {
-        guard phases[account.id] == nil else { return }
-        phases[account.id] = .joining
-        notes[account.id] = nil
-        errors[account.id] = nil
-        let accountID = account.id
-        // CodeRabbit (PR #285): a per-attempt generation. Phase alone was not
-        // enough — stop waiting, start a SECOND join, and the first task can
-        // still resume (its await had already returned), see the new
-        // attempt's `.joining`, and overwrite its note/error and null its
-        // task handle. The captured generation makes every mutation belong
-        // to the attempt that started it.
-        joinGenerations[accountID, default: 0] += 1
-        let generation = joinGenerations[accountID]
-        joinTasks[accountID] = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let join = try await self.manager.joinProxyPool(accountID: accountID)
-                guard self.joinGenerations[accountID] == generation,
-                      self.phases[accountID] == .joining else { return }
-                self.phases[accountID] = nil
-                self.notes[accountID] = ProxyPool.joinOutcomeText(join)
-            } catch is CancellationError {
-                return // cancelJoinWait already wrote the honest note
-            } catch {
-                guard self.joinGenerations[accountID] == generation,
-                      self.phases[accountID] == .joining else { return }
-                self.phases[accountID] = nil
-                // 409/502/504 land here with the daemon's sanitized message.
-                // Issue #784: the remote-role refusal (the role moved while
-                // the join waited) is the daemon's stated reason, not a
-                // failure.
-                let message = SettingsSyncModel.message(for: error)
-                if ProxyRoleCopy.isRemoteRefusal(error) {
-                    self.notes[accountID] = message
-                } else {
-                    self.errors[accountID] = message
-                }
-            }
-            guard self.joinGenerations[accountID] == generation else { return }
-            self.joinTasks[accountID] = nil
-            await self.refreshState(accountID: accountID)
-        }
-    }
-
-    /// Per-attempt generation, bumped on every begin and every cancel, so a
-    /// stale task can never mutate a newer attempt (CodeRabbit, PR #285).
-    private var joinGenerations: [String: Int] = [:]
-
-    /// Stop WAITING on an in-flight join. Honest by design: the daemon's
-    /// bounded watch continues server-side, so the note says a completed
-    /// sign-in still lands on its own — this never claims to abort OAuth.
-    public func cancelJoinWait(accountID: String) {
-        guard phases[accountID] == .joining else { return }
-        // Invalidate BEFORE cancelling so a task already past its await
-        // cannot win the race and write over the stopped state.
-        joinGenerations[accountID, default: 0] += 1
-        joinTasks.removeValue(forKey: accountID)?.cancel()
-        phases[accountID] = nil
-        notes[accountID] = ProxyPool.joinWaitStoppedText
     }
 
     /// Take this Claude subscription off the address its settings point at,
@@ -329,8 +196,7 @@ public final class ProxyPoolModel: ObservableObject {
     /// overwrite state a newer attempt already applied.
     private var refreshGeneration = 0
 
-    /// Internal (not private) so tests can drive overlapping refreshes —
-    /// the `joinTasks` precedent.
+    /// Internal (not private) so tests can drive overlapping refreshes.
     func refreshState(accountID: String) async {
         refreshGeneration += 1
         let generation = refreshGeneration

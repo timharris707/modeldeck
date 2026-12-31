@@ -2,6 +2,7 @@
 
 - Date: 2026-08-14
 - Links: #404
+- Ended by 0048 (2026-12-29): CLIProxyAPI no longer ships, and its notices are gone. `docs/RELEASE.md` says how the other notices work
 
 MIT's only obligation is notice-inclusion and is silent on the surrounding product's
 license; PolyForm-NC's restrictions govern only ModelDeck's own copyright, not a bundled

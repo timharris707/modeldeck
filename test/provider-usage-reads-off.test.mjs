@@ -29,7 +29,7 @@ function fixture(t, settings) {
     platform: 'linux', listProviderProcesses: async () => [],
     fetchClaude: read('fetchClaude'), fetchCodex: read('fetchCodex'), fetchGrok: read('fetchGrok'),
     readClaudeAuth: read('readClaudeAuth'), readCodexAuth: read('readCodexAuth'),
-    exec: read('exec'), spawn: read('spawn'),
+    exec: read('exec'),
   });
   t.after(async () => { await service.stopAutoRefresh(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return { service, account, reads };

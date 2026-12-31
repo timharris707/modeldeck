@@ -11,6 +11,8 @@ import { createApp } from '../src/server.mjs';
 
 const API_PORT = 43484;
 const API_TOKEN = 'activation-watchdog-placeholder-token';
+// Only stops a hung test. It is not a speed limit: a busy machine is slow.
+const SETTLE_MS = 5000;
 
 function settleWithin(promise, timeoutMs, label) {
   let timer;
@@ -75,7 +77,8 @@ test('TRIPWIRE #484: a never-settling activation cannot wedge the Claude activat
     claudeActiveLink: activeLink,
     platform: 'linux',
     listProviderProcesses: async () => [],
-    claudeActivationOperationTimeoutMs: 80,
+    // Long enough for the second request to be refused first, on a busy machine too.
+    claudeActivationOperationTimeoutMs: 1000,
     claudeActivationQueueTimeoutMs: 15,
     activateClaude: async (options) => {
       activationCalls += 1;
@@ -108,7 +111,7 @@ test('TRIPWIRE #484: a never-settling activation cannot wedge the Claude activat
 
   const queued = await settleWithin(
     apiRequest(app, `/api/accounts/${second.id}/activate`),
-    200,
+    SETTLE_MS,
     'queued activation',
   );
   assert.equal(queued.status, 503);
@@ -117,7 +120,7 @@ test('TRIPWIRE #484: a never-settling activation cannot wedge the Claude activat
     code: 'claude-activation-queue-timeout',
   });
 
-  const watchdog = await settleWithin(wedged, 200, 'wedged activation watchdog');
+  const watchdog = await settleWithin(wedged, SETTLE_MS, 'wedged activation watchdog');
   assert.equal(watchdog.status, 504);
   assert.deepEqual(watchdog.body, {
     error: 'Claude account work exceeded its safety limit. The underlying operation may still be running, so ModelDeck is refusing overlapping credential changes until it stops.',
@@ -126,7 +129,7 @@ test('TRIPWIRE #484: a never-settling activation cannot wedge the Claude activat
 
   const fenced = await settleWithin(
     apiRequest(app, `/api/accounts/${second.id}/activate`),
-    200,
+    SETTLE_MS,
     'activation while timed-out work is still running',
   );
   assert.equal(fenced.status, 503);
@@ -137,10 +140,10 @@ test('TRIPWIRE #484: a never-settling activation cannot wedge the Claude activat
   assert.equal(activationCalls, 1, 'the safety fence must prevent overlapping activation work');
 
   releaseFirst();
-  await settleWithin(firstDefaulted, 200, 'timed-out activation completion');
+  await settleWithin(firstDefaulted, SETTLE_MS, 'timed-out activation completion');
   await new Promise((resolve) => setImmediate(resolve));
 
-  const recovered = await settleWithin(service.activateAccount(second.id), 200, 'post-settlement activation');
+  const recovered = await settleWithin(service.activateAccount(second.id), SETTLE_MS, 'post-settlement activation');
   assert.equal(recovered.account.id, second.id);
   assert.equal(activationCalls, 2);
   assert.equal(fs.realpathSync(activeLink), fs.realpathSync(secondHome));
@@ -178,14 +181,14 @@ test('TRIPWIRE #484: a never-settling settings operation cannot strand the Claud
   });
   await settingsStarted;
 
-  const activationError = await settleWithin(wedged, 200, 'outer activation watchdog').then(
+  const activationError = await settleWithin(wedged, SETTLE_MS, 'outer activation watchdog').then(
     () => assert.fail('the outer activation watchdog should reject'),
     (error) => error,
   );
   assert.equal(activationError.statusCode, 504);
   assert.equal(activationError.code, 'claude-activation-operation-timeout');
 
-  const settingsError = await settleWithin(settingsPromise, 200, 'inner settings watchdog').then(
+  const settingsError = await settleWithin(settingsPromise, SETTLE_MS, 'inner settings watchdog').then(
     () => assert.fail('the inner settings watchdog should reject'),
     (error) => error,
   );
@@ -197,7 +200,7 @@ test('TRIPWIRE #484: a never-settling settings operation cannot strand the Claud
     service.withClaudeActivationLock(
       () => service.withClaudeProfileSettingsLock(recoveredProfileRef, async () => 'recovered'),
     ),
-    200,
+    SETTLE_MS,
     'Claude work after the settings timeout',
   );
   assert.equal(recovered, 'recovered');
@@ -222,7 +225,8 @@ test('TRIPWIRE #484: a timed-out settings write stays fenced until its late oper
   const service = new ModelDeckService(store, {
     dataDir: path.join(root, 'data'),
     platform: 'linux',
-    claudeProfileSettingsOperationTimeoutMs: 40,
+    // Long enough for a real write on a busy machine.
+    claudeProfileSettingsOperationTimeoutMs: 400,
   });
 
   let firstStartedResolve;
@@ -239,7 +243,7 @@ test('TRIPWIRE #484: a timed-out settings write stays fenced until its late oper
   });
   await firstStarted;
 
-  const timeoutError = await settleWithin(timedOut, 200, 'timed-out settings write').then(
+  const timeoutError = await settleWithin(timedOut, SETTLE_MS, 'timed-out settings write').then(
     () => assert.fail('the settings watchdog should reject'),
     (error) => error,
   );
@@ -258,15 +262,15 @@ test('TRIPWIRE #484: a timed-out settings write stays fenced until its late oper
   });
 
   assert.equal(
-    await settleWithin(otherProfile, 200, 'different-profile settings write'),
+    await settleWithin(otherProfile, SETTLE_MS, 'different-profile settings write'),
     'other profile settings',
   );
   await new Promise((resolve) => setImmediate(resolve));
   const newerOverlappedTimedOutWrite = newerStarted;
 
   releaseFirst();
-  await settleWithin(firstWriteCompleted, 200, 'late timed-out settings write');
-  assert.equal(await settleWithin(newer, 200, 'newer settings write'), 'newer settings');
+  await settleWithin(firstWriteCompleted, SETTLE_MS, 'late timed-out settings write');
+  assert.equal(await settleWithin(newer, SETTLE_MS, 'newer settings write'), 'newer settings');
 
   assert.equal(newerOverlappedTimedOutWrite, false);
   assert.equal(fs.readFileSync(settingsPath, 'utf8'), 'newer settings');

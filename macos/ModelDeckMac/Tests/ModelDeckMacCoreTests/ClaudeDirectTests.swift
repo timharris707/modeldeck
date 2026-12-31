@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import ModelDeckMacCore
 
-// Claude connects directly: no Claude subscription is in the proxy pool, and
-// the app says what became of the ones that used it. The card, the Settings
+// Claude connects directly, nothing on the deck speaks of a proxy pool, and the
+// app says what became of the ones that used it. The card, the Settings
 // chip and the footer read the same field, so they cannot disagree.
 //
 // Placeholder labels and emails only.
@@ -17,63 +17,99 @@ private func claude(
     inTheWay: [String] = [],
     identity: String? = "studio@example.com",
     enabled: Bool = true,
+    isDefault: Bool = false,
     authState: String = "ok",
     signinReason: String? = nil
 ) -> DeckAccount {
     DeckAccount(
         id: id, provider: "claude", label: "Studio", identity: identity,
-        enabled: enabled, authState: authState, signinReason: signinReason,
+        profileRef: "/placeholder/studio", enabled: enabled, isDefault: isDefault,
+        authState: authState, signinReason: signinReason,
         proxyMove: move, proxyMoveSignedInAs: signedInAs, proxyMoveInTheWay: inTheWay
     )
 }
 
-private func deck(_ accounts: [DeckAccount], role: ProxyRole = .host) -> DeckState {
+private let page = DeckProxyHub(url: "http://studio:3871")
+
+private func deck(_ accounts: [DeckAccount], hub: DeckProxyHub? = nil) -> DeckState {
     DeckState(
         accounts: accounts,
         usage: accounts.map {
             UsageSnapshot(accountId: $0.id, scope: "5h", remainingPercent: 50,
                           observedAt: ISO8601DateFormatter().string(from: now.addingTimeInterval(-60)), stale: false)
         },
-        proxy: DeckProxyStatus(role: role, hub: nil)
+        proxy: DeckProxyStatus(hub: hub)
     )
 }
 
-private func row(_ account: DeckAccount, role: ProxyRole = .host) throws -> DeckAccountRow {
-    try #require(DeckBuilder.rows(state: deck([account], role: role), now: now).first)
+private func row(_ account: DeckAccount, hub: DeckProxyHub? = nil) throws -> DeckAccountRow {
+    try #require(DeckBuilder.rows(state: deck([account], hub: hub), now: now).first)
 }
 
 private func footer(_ state: DeckState) -> String {
     DeckFreshness.explainedFooterText(DeckFreshness.footerBreakdown(state: state, now: now, autoRefreshInterval: 300))
 }
 
-@Suite("TRIPWIRE claude-direct: Claude shows nothing of the proxy pool")
-struct ClaudePoolFieldsTests {
-    /// What a daemon from before this change sends for a Claude pool member.
-    private let olderDaemon = """
-    {"accounts":[
-      {"id":"a1","provider":"claude","label":"Studio","enabled":true,"isDefault":true,
-       "proxyPool":"POOL","proxyWeight":8,"proxyFableExcluded":true,"proxyRouted":true,"cliproxyRouted":true,
-       "proxyCredential":"error","proxyCredentialDetail":"unauthorized","proxyRelogin":{"available":true}}],
-     "usage":[],
-     "memberBlackout":{"threshold":3,"alerts":[
-      {"accountId":"a1","provider":"claude","label":"Studio","consecutiveFailures":4,
-       "lastFailureAt":"2026-08-14T12:02:00.000Z","statusCode":401,"remedy":"Sign in again."},
-      {"accountId":"x1","provider":"codex","label":"Workshop","consecutiveFailures":4,
-       "lastFailureAt":"2026-08-14T12:02:00.000Z","statusCode":401,"remedy":"Sign in again."}]}}
-    """
+@Suite("TRIPWIRE no-proxy-pool: what a daemon up to 1.1.31 still sends about its pool is ignored")
+@MainActor
+struct OldDaemonPoolFieldsTests {
+    /// Every pool, proxy and credential field a 1.1.31 daemon can send, all of
+    /// them saying something is wrong. The same state without them follows.
+    private func state(poolFields: Bool) throws -> DeckState {
+        let account = poolFields ? """
+        ,"proxyPool":"absent","proxyWeight":0,"proxyFableExcluded":true,"proxyRouted":true,"cliproxyRouted":true,
+         "proxyCredential":"error","proxyCredentialDetail":"unauthorized","proxyRelogin":{"available":true}
+        """ : ""
+        let top = poolFields ? """
+        ,"proxy":{"role":"remote"},
+         "managedProxy":{"managed":true,"phase":"running","needed":true,"appReport":{"accepted":true}},
+         "memberBlackout":{"threshold":3,"alerts":[
+          {"accountId":"x1","provider":"codex","label":"Workshop","consecutiveFailures":4,
+           "lastFailureAt":"2026-08-14T12:02:00.000Z","statusCode":401,"remedy":"Sign in again."}]}
+        """ : ""
+        return try JSONDecoder().decode(DeckState.self, from: Data("""
+        {"accounts":[
+          {"id":"a1","provider":"claude","label":"Studio","enabled":true,"isDefault":true,"authState":"ok"\(account)},
+          {"id":"x1","provider":"codex","label":"Workshop","enabled":true,"isDefault":false,"authState":"ok"\(account)}],
+         "usage":[
+          {"accountId":"a1","scope":"weekly","remainingPercent":40,"stale":false},
+          {"accountId":"x1","scope":"weekly","remainingPercent":70,"stale":false}]\(top)}
+        """.utf8))
+    }
 
-    @Test(arguments: ["member", "absent"]) @MainActor
-    func anOlderDaemonsPoolFieldsAreIgnored(pool: String) throws {
-        let json = olderDaemon.replacingOccurrences(of: "POOL", with: pool)
-        let state = try JSONDecoder().decode(DeckState.self, from: Data(json.utf8))
-        let account = try #require(state.accounts.first)
+    @Test func theDeckIsTheSameWithAndWithoutThem() throws {
+        let with = try state(poolFields: true)
+        let without = try state(poolFields: false)
+        #expect(with.accounts.count == 2)
+        #expect(with.accounts == without.accounts)
+        #expect(with.usage == without.usage)
+        let model = DeckPopoverModel(defaults: ScratchDefaults.make("old-daemon-pool-fields"))
+        #expect(UsagePageLink(hub: with.proxy?.hub) == nil)
+        #expect(!model.showsBuiltInProxyRemoved(for: with))
+        #expect(footer(with) == footer(without))
+        for (old, new) in zip(DeckBuilder.rows(state: with, now: now), DeckBuilder.rows(state: without, now: now)) {
+            #expect(old.signInRecovery == nil)
+            #expect(old.usagePageNotice(now: now) == nil)
+            #expect(old.accessibilityLabel(showsIdentity: false) == new.accessibilityLabel(showsIdentity: false))
+            #expect(ProxyPool.statusText(for: old.account) == nil)
+            #expect(!ProxyPool.offersConnectDirectly(for: old.account))
+        }
+        // A card is never hidden or left out of a total for its old weight of 0.
+        #expect(model.columns(for: with, now: now).map(\.hiddenAccountCount).allSatisfy { $0 == 0 })
+        #expect(WorstRemainingCalculator.worstRemaining(in: with, now: now)
+            == WorstRemainingCalculator.worstRemaining(in: without, now: now))
+    }
+
+    /// The role alone used to quiet a missing sign-in. Without a page there is
+    /// nothing else to show those numbers, so the card asks.
+    @Test func aRemoteRoleWithoutAPageKeepsTheSignInWarnings() throws {
+        let state = try JSONDecoder().decode(DeckState.self, from: Data("""
+        {"accounts":[{"id":"x1","provider":"codex","label":"Workshop","enabled":true,"isDefault":false,
+          "authState":"signin-required","signinReason":"missing"}],"usage":[],"proxy":{"role":"remote"}}
+        """.utf8))
         let row = try #require(DeckBuilder.rows(state: state, now: now).first)
-        #expect(row.proxyWeightPresentation == nil)
-        #expect(ProxyPool.statusText(for: account) == nil)
-        #expect(ProxyPool.action(for: account) == nil)
-        #expect(ProxyRelogin.credentialText(for: account) == nil)
-        #expect(account.proxyRelogin == nil)
-        #expect(state.memberBlackout?.alerts.map(\.provider) == ["codex"])
+        #expect(row.signInRecovery?.tone == .signedOut)
+        #expect(row.usagePageNotice(now: now) == nil)
     }
 }
 
@@ -86,7 +122,7 @@ struct ClaudeProxyMoveTests {
              "proxyMoveSignedInAs":"other@example.com"}
             """.utf8))
         }
-        for (word, move) in [("moved", DeckAccount.ProxyMove.moved), ("signin", .signin), ("wrong-login", .wrongLogin),
+        for (word, move) in [("moved", DeckAccount.ProxyMove.moved), ("signin", .signin), ("wrong-login", .wrongLogin), ("waiting", .waiting),
                              ("own-address", .ownAddress), ("unreadable", .unreadable)] {
             #expect(try decode("\"\(word)\"").proxyMove == move)
         }
@@ -111,14 +147,14 @@ struct ClaudeProxyMoveTests {
         }
     }
 
-    /// The daemon still calls both of these signed in ("ok") with fresh usage.
+    /// The daemon calls both of these signed in ("ok") with fresh usage. Only a
+    /// 1.1.31 one sends `signin`.
     @Test func cardChipAndFooterAgreeThatASignInIsNeeded() throws {
         let signin = claude(move: .signin)
         let card = try #require(row(signin).signInRecovery(now: now, autoRefreshInterval: 300))
         #expect(card.text == "Sign in to keep using this subscription")
         #expect(card.tone == .signedOut)
-        #expect(card.tooltip.contains("still goes through the old proxy"))
-        #expect(card.tooltip.contains("moves to a direct connection by itself"))
+        #expect(card.tooltip.contains("Sign in once and it connects directly."))
         #expect(signin.healthChip == .signInAgain)
         #expect(footer(deck([signin, claude("a2", move: .moved)])) == "Live subscriptions current · 1 signed out")
         #expect(DeckPopoverModel.signInAgainTarget(accountID: "a1", state: deck([signin])) != nil)
@@ -133,7 +169,6 @@ struct ClaudeProxyMoveTests {
         #expect(explained.body.contains("Paused, or needs a sign-in:\n• Studio"))
     }
 
-    /// The daemon sends "" for a subscription with no saved email.
     /// The tool check behind Settings → General says "ok" for any sign-in that
     /// works, also somebody else's.
     @Test func theActiveSubscriptionsRowInGeneralAgrees() throws {
@@ -152,17 +187,18 @@ struct ClaudeProxyMoveTests {
         #expect(view.contains(#"return "\(recovery.accessibilityLabel) Sign in again: \(account.label)""#))
     }
 
+    /// The daemon sends "" for a subscription with no saved email.
     @Test(arguments: ["", nil])
     func aWrongLoginWithNoSavedEmailNamesNobodyElse(identity: String?) throws {
         let wrong = claude(move: .wrongLogin, signedInAs: "two@example.invalid", identity: identity)
         let card = try #require(row(wrong).signInRecovery)
         #expect(card.text == "Signed in as two@example.invalid")
-        #expect(card.tooltip == "This sign-in is also the email of another subscription here. "
-            + "Sign in with the email this subscription is for.")
+        #expect(card.tooltip == "This subscription still points at the old proxy, because its sign-in is also the email "
+            + "of another subscription here. Sign in with the email this subscription is for and it connects directly.")
         #expect(card.accessibilityLabel == "\(card.text). \(card.tooltip)")
     }
 
-    @Test(arguments: [DeckAccount.ProxyMove.moved, .ownAddress, .unreadable, nil])
+    @Test(arguments: [DeckAccount.ProxyMove.moved, .ownAddress, nil])
     func nothingElseAsksForASignIn(move: DeckAccount.ProxyMove?) throws {
         let account = claude(move: move)
         #expect(try row(account).signInRecovery == nil)
@@ -170,60 +206,132 @@ struct ClaudeProxyMoveTests {
         #expect(footer(deck([account])) == "Live subscriptions current")
     }
 
-    @Test func aBlockedKeychainKeepsItsOwnExplanation() throws {
-        let account = claude(move: .signin, authState: "keychain-denied")
+    @Test(arguments: [DeckAccount.ProxyMove.signin, .waiting])
+    func aBlockedKeychainKeepsItsOwnExplanation(move: DeckAccount.ProxyMove) throws {
+        let account = claude(move: move, authState: "keychain-denied")
         #expect(try row(account).keychainRecovery != nil)
         #expect(try row(account).signInRecovery == nil)
         #expect(account.healthChip == .unknown)
     }
 
-    /// A Mac that reads another machine's page has no local sign-ins on
-    /// purpose. Only one whose own sessions still need the old proxy asks.
-    @Test func onARemoteMacOnlyOneThatUsesItsOwnSignInAsksForIt() throws {
-        for move in [DeckAccount.ProxyMove.ownAddress, nil] {
-            let quiet = claude(move: move, authState: "signin-required", signinReason: "missing")
-            #expect(try row(quiet, role: .remote).signInRecovery == nil)
-            let notice = try row(quiet, role: .remote).remotePoolNotice(now: now)
-            #expect(notice?.text == "Not signed in on this Mac")
-            #expect(notice?.isWarning == false)
-            #expect(footer(deck([quiet], role: .remote)).isEmpty)
-        }
-        let signedOutLater = claude(move: .moved, authState: "signin-required", signinReason: "missing")
-        #expect(try row(signedOutLater, role: .remote).signInRecovery?.tone == .signedOut)
-        #expect(try row(signedOutLater, role: .remote).remotePoolNotice(now: now) == nil)
-        let asks = claude(move: .signin, authState: "signin-required", signinReason: "missing")
-        #expect(try row(asks, role: .remote).signInRecovery?.text == "Sign in to keep using this subscription")
-        #expect(try row(asks, role: .remote).remotePoolNotice(now: now) == nil)
-        #expect(footer(deck([asks], role: .remote)) == "1 signed out")
+    /// ModelDeck cannot tell whose sign-in it is, so it left the address in. If
+    /// nothing runs there, Claude cannot work: the card says so, and the same
+    /// button is on the card and on the Settings row.
+    @Test @MainActor func aWaitingOneSaysClaudeCantConnectAndOffersTheWayOut() throws {
+        let waiting = claude(move: .waiting)
+        let card = try #require(row(waiting).signInRecovery(now: now, autoRefreshInterval: 300))
+        #expect(card.text == "Claude can't connect here")
+        #expect(card.wayOut == .connectDirectly)
+        // Nothing happens until the button is clicked, and the text says so.
+        #expect(card.tooltip == "This subscription still points at the proxy ModelDeck used to have. Connect it directly and "
+            + "it uses its own Claude sign-in. If Claude asks, sign in once.")
+        #expect(card.accessibilityLabel == "\(card.text). \(card.tooltip)")
+        #expect(ProxyPool.statusText(for: waiting) == ProxyPool.waitingText)
+        #expect(ProxyPool.offersConnectDirectly(for: waiting))
+        #expect(waiting.healthChip == .healthy, "it is signed in")
+        #expect(footer(deck([waiting])) == "Live subscriptions current")
+
+        let model = DeckPopoverModel(defaults: ScratchDefaults.make("claude-waiting"))
+        var asked: [String] = []
+        model.onConnectDirectly = { asked.append($0) }
+        model.requestConnectDirectly(for: try row(waiting))
+        #expect(asked == ["a1"])
+        #expect(model.settingsPane == .accounts, "progress and a refusal show on the Settings row")
+        // It moved between the card's drawing and the click.
+        model.requestConnectDirectly(for: try row(claude(move: .moved)))
+        #expect(asked == ["a1"])
     }
 
-    @Test(arguments: [ProxyRole.host, .remote])
-    func settingsNamesTheTwoItLeftAlone(role: ProxyRole) {
-        let own = claude(move: .ownAddress)
-        #expect(ProxyPool.statusText(for: own, role: role) == ProxyPool.ownAddressText)
-        #expect(ProxyPool.action(for: own, role: role) == .connectDirectly)
+    /// ModelDeck could not change the settings file, so an old address may
+    /// still be in it. The card says what to edit and offers no button.
+    @Test func anUnreadableOneSaysClaudeMayNotWorkAndWhatToEdit() throws {
         let unreadable = claude(move: .unreadable)
-        #expect(ProxyPool.statusText(for: unreadable, role: role) == ProxyPool.unreadableText)
-        #expect(ProxyPool.action(for: unreadable, role: role) == nil)
+        let card = try #require(row(unreadable).signInRecovery(now: now, autoRefreshInterval: 300))
+        #expect(card.text == "Claude may not work here")
+        #expect(ProxyPool.statusText(for: unreadable) == "\(card.text): \(card.tooltip)")
+        #expect(card.wayOut == .editSettings)
+        #expect(unreadable.healthChip == .healthy, "it is signed in")
+        #expect(footer(deck([unreadable])) == "Live subscriptions current")
+        // "Renews on next use" would be a promise it may not keep.
+        let idle = claude(move: .unreadable, authState: "signin-required", signinReason: "expired")
+        #expect(try row(idle).signInRecovery?.wayOut == .editSettings)
+        // Nobody signed in, or a blocked Keychain, comes first.
+        let signedOut = claude(move: .unreadable, authState: "signin-required", signinReason: "missing")
+        #expect(try row(signedOut).signInRecovery?.wayOut == .signIn)
+        let blocked = try row(claude(move: .unreadable, authState: "keychain-denied"))
+        #expect(blocked.keychainRecovery != nil)
+        #expect(blocked.signInRecovery == nil)
+    }
+
+    /// The notice is about the settings, so the card still says how old its
+    /// numbers are and the column total leaves them out.
+    @Test(arguments: [DeckAccount.ProxyMove.waiting, .unreadable])
+    @MainActor func oldNumbersBehindASettingsNoticeAreNotCountedAsCurrent(move: DeckAccount.ProxyMove) throws {
+        func reading(_ id: String, _ percent: Double, hoursAgo: Double) -> UsageSnapshot {
+            UsageSnapshot(accountId: id, scope: "5h", remainingPercent: percent,
+                          observedAt: ISO8601DateFormatter().string(from: now.addingTimeInterval(-hoursAgo * 3_600)), stale: false)
+        }
+        let state = DeckState(accounts: [claude("a1", move: move), claude("a2", move: nil)],
+                              usage: [reading("a1", 90, hoursAgo: 16), reading("a2", 20, hoursAgo: 0)])
+        let old = try #require(DeckBuilder.rows(state: state, now: now).first { $0.id == "a1" })
+        #expect(old.signInRecovery != nil)
+        #expect(old.staleness(now: now, autoRefreshInterval: 300)?.text == "Data from 16 hr ago")
+        let model = DeckPopoverModel(defaults: ScratchDefaults.make("claude-old-numbers"))
+        let column = try #require(model.columns(for: state, now: now).first { $0.provider == .claude })
+        let total = try #require(DeckColumnUsageHeadline.display(
+            for: column, isStale: { $0.staleness(now: now, autoRefreshInterval: 300) != nil }))
+        #expect(total.text == "20% left")
+        #expect(!total.isComplete)
+        #expect(DeckFreshness.footerBreakdown(state: state, now: now, autoRefreshInterval: 300).hasUnexplained)
+    }
+
+    /// A Mac that shows another computer's page has no local sign-ins on
+    /// purpose, whatever became of the move. Only the active one asks: sessions
+    /// here use its sign-in.
+    @Test(arguments: [DeckAccount.ProxyMove.moved, .waiting, .wrongLogin, .signin, .ownAddress, .unreadable, nil])
+    func withAUsagePageOnlyTheActiveOneAsksForASignIn(move: DeckAccount.ProxyMove?) throws {
+        func signedOut(active: Bool = false) -> DeckAccount {
+            claude(move: move, isDefault: active, authState: "signin-required", signinReason: "missing")
+        }
+        #expect(try row(signedOut(), hub: page).signInRecovery == nil)
+        let notice = try row(signedOut(), hub: page).usagePageNotice(now: now)
+        #expect(notice?.text == "Not signed in on this Mac")
+        #expect(notice?.isWarning == false)
+        #expect(footer(deck([signedOut()], hub: page)).isEmpty)
+        // The same subscription without a page, and the active one with it.
+        #expect(try row(signedOut()).signInRecovery?.tone == .signedOut)
+        #expect(try row(signedOut(active: true), hub: page).signInRecovery?.tone == .signedOut)
+        #expect(try row(signedOut(active: true), hub: page).usagePageNotice(now: now) == nil)
+    }
+
+    @Test func settingsNamesTheTwoItLeftAlone() {
+        let own = claude(move: .ownAddress)
+        #expect(ProxyPool.statusText(for: own) == ProxyPool.ownAddressText)
+        #expect(ProxyPool.offersConnectDirectly(for: own))
+        let unreadable = claude(move: .unreadable)
+        #expect(ProxyPool.statusText(for: unreadable) == "Claude may not work here: ModelDeck can't change "
+            + "/placeholder/studio/settings.json: it may have a typing mistake, or be a link to a file that still "
+            + "sends Claude to an address on this Mac. Fix the mistake, or take ANTHROPIC_BASE_URL and apiKeyHelper out of it.")
+        #expect(!ProxyPool.offersConnectDirectly(for: unreadable))
         for move in [DeckAccount.ProxyMove.moved, .signin, .wrongLogin, nil] {
-            #expect(ProxyPool.statusText(for: claude(move: move), role: role) == nil)
-            #expect(ProxyPool.action(for: claude(move: move), role: role) == nil)
+            #expect(ProxyPool.statusText(for: claude(move: move)) == nil)
+            #expect(!ProxyPool.offersConnectDirectly(for: claude(move: move)))
         }
     }
 
     /// The daemon always refuses these, so the row says what to take out
     /// instead of offering the button.
-    @Test(arguments: [ProxyRole.host, .remote])
-    func aSettingInTheWayIsNamedAndTheButtonIsGone(role: ProxyRole) {
+    @Test func aSettingInTheWayIsNamedAndTheButtonIsGone() {
         let text = "Uses an address on this Mac that ModelDeck didn't set. To connect it directly, take "
         for (inTheWay, named) in [
             (["env.ANTHROPIC_AUTH_TOKEN"], "ANTHROPIC_AUTH_TOKEN"),
+            (["env.ANTHROPIC_CUSTOM_HEADERS"], "ANTHROPIC_CUSTOM_HEADERS"),
             (["apiKeyHelper"], "apiKeyHelper"),
             (["apiKeyHelper", "env.ANTHROPIC_API_KEY"], "apiKeyHelper and ANTHROPIC_API_KEY"),
         ] {
             let own = claude(move: .ownAddress, inTheWay: inTheWay)
-            #expect(ProxyPool.action(for: own, role: role) == nil)
-            #expect(ProxyPool.statusText(for: own, role: role) == text + named + " out of its settings.json first.")
+            #expect(!ProxyPool.offersConnectDirectly(for: own))
+            #expect(ProxyPool.statusText(for: own) == text + named + " out of its settings.json first.")
         }
     }
 
@@ -259,10 +367,67 @@ struct ClaudeMovedNoticeTests {
 
         let some = notice([claude("a1", move: .moved), claude("a2", move: .moved), claude("a3", move: .signin)])
         #expect(some?.title == "2 Claude subscriptions now connect directly")
-        #expect(some?.body.hasSuffix(" 1\u{A0}more needs you to sign in once.") == true)
+        #expect(some?.body.hasSuffix(" 1\u{A0}needs you to sign in once.") == true)
 
         let more = notice([claude("a1", move: .moved), claude("a2", move: .signin), claude("a3", move: .wrongLogin)])
-        #expect(more?.body.hasSuffix(" 2\u{A0}more need you to sign in once.") == true)
+        #expect(more?.body.hasSuffix(" 2\u{A0}need you to sign in once.") == true)
+    }
+
+    /// A signed-out one moves too. It is counted as moved and as needing a
+    /// sign-in, and "sessions keep working" is not said of it.
+    @Test func aSignedOutOneThatMovedIsAskedToSignIn() {
+        let model = model(ScratchDefaults.make("claude-moved-signed-out"))
+        let out = claude("a1", move: .moved, authState: "signin-required", signinReason: "missing")
+        let only = model.claudeMovedNotice(for: deck([out]))
+        #expect(only?.title == "1 Claude subscription now connects directly")
+        #expect(only?.body.contains("keep working") == false)
+        #expect(only?.body.hasSuffix(" 1\u{A0}needs you to sign in once.") == true)
+        let both = model.claudeMovedNotice(for: deck([out, claude("a2", move: .moved)]))
+        #expect(both?.body.contains("Sessions you have open keep working.") == true)
+    }
+
+    /// The number is of cards that ask for a sign-in because of the move.
+    @Test func onlyCardsThatAskForASignInAreCounted() {
+        let model = model(ScratchDefaults.make("claude-moved-asks"))
+        let moved = claude("a1", move: .moved)
+        func others(hub: DeckProxyHub? = nil, _ accounts: DeckAccount...) -> String? {
+            model.claudeMovedNotice(for: deck([moved] + accounts, hub: hub))?.body
+        }
+        let quiet = "ModelDeck no longer sends Claude through its proxy, because Anthropic doesn't allow it. "
+            + "Sessions you have open keep working."
+        func missing(_ id: String, _ move: DeckAccount.ProxyMove?, active: Bool = false) -> DeckAccount {
+            claude(id, move: move, isDefault: active, authState: "signin-required", signinReason: "missing")
+        }
+        // Renews by itself, blocked by the Keychain, asks for something else, or
+        // never had to do with the move.
+        #expect(others(claude("a2", move: .moved, authState: "signin-required", signinReason: "expired"),
+                       claude("a3", move: .moved, authState: "keychain-denied"),
+                       claude("a4", move: .wrongLogin, authState: "keychain-denied"),
+                       claude("a5", move: .waiting), claude("a6", move: .unreadable), missing("a7", .waiting),
+                       missing("a8", nil), missing("a9", .ownAddress)) == quiet)
+        #expect(others(claude("a2", move: .wrongLogin), missing("a3", .moved)) == quiet + " 2\u{A0}need you to sign in once.")
+        // Beside a usage page only the active one's card asks.
+        #expect(others(hub: page, missing("a2", .moved), missing("a3", .moved, active: true))
+            == quiet + " 1\u{A0}needs you to sign in once.")
+    }
+
+    /// Quiet beside a usage page, then signed in: the move is never announced.
+    @Test func signingInToAQuietOneLaterDoesNotAnnounceTheMove() throws {
+        let defaults = ScratchDefaults.make("claude-moved-quiet")
+        let quiet = claude("a1", move: .moved, authState: "signin-required", signinReason: "missing")
+        let signedIn = claude("a1", move: .moved)
+        let model = model(defaults)
+        for account in [quiet, signedIn] {
+            model.noteQuietClaudeMoves(in: deck([account], hub: page))
+            #expect(model.claudeMovedNotice(for: deck([account], hub: page)) == nil)
+        }
+        #expect(self.model(defaults).claudeMovedNotice(for: deck([signedIn], hub: page)) == nil)
+
+        // Without a page the move is news, and only what the card asks counts.
+        let other = self.model(ScratchDefaults.make("claude-moved-not-quiet"))
+        for account in [quiet, signedIn] { other.noteQuietClaudeMoves(in: deck([account])) }
+        #expect(other.claudeMovedNotice(for: deck([quiet]))?.body.contains("sign in once") == true)
+        #expect(other.claudeMovedNotice(for: deck([signedIn]))?.body.contains("sign in once") == false)
     }
 
     @Test func onceDismissedItStaysAwayUntilAnotherSubscriptionMoves() throws {
@@ -286,7 +451,6 @@ struct ClaudeMovedNoticeTests {
 
     private struct Connector: ProxyPoolManaging {
         var refuses = false
-        func joinProxyPool(accountID: String) async throws -> ProxyPoolJoin { ProxyPoolJoin() }
         func connectDirectly(accountID: String) async throws {
             if refuses { throw DaemonClientError.daemonError(message: "busy", status: 409) }
         }
@@ -337,5 +501,10 @@ struct ClaudeMovedNoticeTests {
         )
         let hook = try #require(app.range(of: "proxyPoolModel.onConnectedDirectly = {"))
         #expect(app[hook.upperBound...].prefix(120).contains("deckModel?.dismissClaudeMoves([accountID])"))
+        let update = try #require(app.range(of: "statusModel.onStateUpdate = {"))
+        #expect(app[update.upperBound...].contains("deckModel.noteQuietClaudeMoves(in: state)"))
+        // And the card's button reaches the same model as the Settings row's.
+        let button = try #require(app.range(of: "deckModel.onConnectDirectly = {"))
+        #expect(app[button.upperBound...].prefix(420).contains("await proxyPoolModel?.connectDirectly(account: account)"))
     }
 }

@@ -8,14 +8,13 @@ import { Store } from './db.mjs';
 import { startDaemonErrorLogMaintenance } from './daemon-error-log.mjs';
 import { scopeFindings } from './diagnostician.mjs';
 import { ModelDeckService } from './service.mjs';
-import { deleteProxyClaudeSignin, listProxyClaudeSignins } from './proxy-claude-signins.mjs';
 import { readLaneRuns, tagSessionsWithLaneRuns } from './lane-manifest.mjs';
 import { resolveMutationToken } from './token.mjs';
 import { CLAUDE_DIRECT_ONLY, claudeDirectOnlyError } from './claude-direct-refusal.mjs';
 import { OTEL_INGEST_BATCH_SIZE, parseOtlpLogs, parseOtlpMetrics } from './otel-ingest.mjs';
 import { usageEstimateReport } from './usage-estimate.mjs';
 import {
-  activityBreakdownReport, attributionReport, costReport, exhaustionForecastReport,
+  activityBreakdownReport, attributionReport, exhaustionForecastReport,
 } from './usage-analytics.mjs';
 import { runProbeCli as runClaudeUsageProbe } from './adapters/claude-usage-probe.mjs';
 import { runProbeCli as runGrokUsageProbe } from './adapters/grok-usage-probe.mjs';
@@ -27,8 +26,7 @@ import {
   CLAUDE_SHELL_ENV_FILE, CLAUDE_STATUSLINE_DIR, CODEX_PATH, CODEX_ACTIVE_LINK, CODEX_PROFILES_DIR,
   LEGACY_CODEX_PROFILES_DIR,
   GROK_SESSIONS_DIR,
-  CLIPROXY_AUTH_DIR, CLIPROXY_BIN, CLIPROXY_BASE_URL, CLIPROXY_CONFIG_DIR,
-  CLIPROXY_MANAGEMENT_KEY_PATH, LANE_MANIFEST_PATH, LAUNCHCTL_PATH, ZSHENV_PATH,
+  CLIPROXY_BASE_URL, LANE_MANIFEST_PATH, LAUNCHCTL_PATH, ZSHENV_PATH,
 } from './paths.mjs';
 
 // esbuild replaces the build-only identifier with a string literal for SEA;
@@ -56,8 +54,6 @@ const EXPOSED_ERROR_CODES = new Set([
   'management-in-progress',
   'claude-unmanage-unavailable',
   'profile-exists',
-  'proxy-role-remote',
-  'proxy-role-host',
   CLAUDE_DIRECT_ONLY,
   'claude-activation-operation-timeout',
   'claude-activation-operation-still-running',
@@ -163,11 +159,7 @@ export function createApp({
     codexProfilesDir: CODEX_PROFILES_DIR,
     codexLegacyProfilesDir: LEGACY_CODEX_PROFILES_DIR,
     grokSessionsDir: GROK_SESSIONS_DIR,
-    cliproxyAuthDir: CLIPROXY_AUTH_DIR,
-    cliproxyConfigDir: CLIPROXY_CONFIG_DIR,
-    cliproxyPath: CLIPROXY_BIN,
     cliproxyBaseUrl: CLIPROXY_BASE_URL,
-    cliproxyManagementKeyPath: CLIPROXY_MANAGEMENT_KEY_PATH,
     daemonGitCommit: GIT_COMMIT,
     dataDir: DATA_DIR,
     dbPath: DB_PATH,
@@ -257,29 +249,6 @@ export function createApp({
       }
       if (req.method === 'POST' && url.pathname === '/api/config-lint/run') {
         return json(res, 200, await ownedService.runConfigLint());
-      }
-      // Issue #432: the app owns the proxy process, so it reports lifecycle
-      // facts through the same token-gated mutation boundary as every other
-      // app write. The service keeps only the last report in memory.
-      if (req.method === 'POST' && url.pathname === '/api/managed-proxy/report') {
-        return json(res, 200, { appReport: ownedService.reportManagedProxy(await body(req)) });
-      }
-      if (req.method === 'GET' && url.pathname === '/api/proxy-claude-signins') {
-        return json(res, 200, { signins: await listProxyClaudeSignins(ownedService) });
-      }
-      if (req.method === 'POST' && url.pathname === '/api/proxy-claude-signins/delete') {
-        return json(res, 200, { signins: await deleteProxyClaudeSignin(ownedService, await body(req)) });
-      }
-      // Issue #520: the app owns raw client keys and reports only SHA-256
-      // hashes. Full-state and idempotent — the store applies it atomically
-      // and rejects a generation it has already applied, so a replayed report
-      // cannot resurrect a rotated key. Inherits the mutation-token gate above.
-      if (req.method === 'POST' && url.pathname === '/api/client-keys/report') {
-        return json(res, 200, { clientKeys: ownedService.reportClientKeys(await body(req)) });
-      }
-      if (url.pathname === '/api/pool-client-keys' && (req.method === 'GET' || req.method === 'POST')) {
-        return json(res, 200, req.method === 'POST'
-          ? ownedService.updatePoolClientKeys(await body(req)) : { keys: ownedService.listPoolClientKeys() });
       }
       // Issue #359: every usage-analytics API route shares the dashboard's
       // kill-switch boundary. Prefix gating keeps future /api/usage/* routes
@@ -378,13 +347,6 @@ export function createApp({
           until: url.searchParams.get('until'),
           provider: url.searchParams.get('provider'),
           project: url.searchParams.get('project'),
-        }));
-      }
-      if (req.method === 'GET' && url.pathname === '/api/usage/cost') {
-        return json(res, 200, costReport(ownedStore, {
-          since: url.searchParams.get('since'),
-          until: url.searchParams.get('until'),
-          provider: url.searchParams.get('provider'),
         }));
       }
       // Issue #347: the session/task explorer — a leaderboard across BOTH
@@ -489,23 +451,20 @@ export function createApp({
               : settings.sharedUserScopeEnabled
                 ? true
                 : previous.sharedUserScopeEnabled,
-            // A failed combined update must never arm/disarm a destructive
-            // queue consumer later than the response implies. Roll this one
-            // handoff flag and pool role back even though ordinary validated
-            // fields remain.
+            // A failed combined update must not leave this Mac reading
+            // another usage page than the response implies, so these go back
+            // even though ordinary validated fields remain.
             usageQueueConsumerEnabled: previous.usageQueueConsumerEnabled,
             proxyRole: previous.proxyRole,
             poolHubUrl: previous.poolHubUrl,
           });
           ownedService.reschedulePoolHub?.(restored);
-          await ownedService.rescheduleUsageQueueConsumer?.(restored);
           await ownedService.rescheduleWarehouseIngest?.(ownedStore.getSettings());
           throw error;
         }
         const current = ownedStore.getSettings();
         ownedService.reschedulePoolHub?.(current);
         ownedService.rescheduleAutoRefresh(current);
-        await ownedService.rescheduleUsageQueueConsumer?.(current);
         await ownedService.rescheduleWarehouseIngest?.(current);
         return json(res, 200, current);
       }
@@ -593,33 +552,6 @@ export function createApp({
         const account = ownedStore.getAccount(decodeURIComponent(verifyIdentityMatch[1]));
         if (!account) return json(res, 404, { error: 'account not found' });
         return json(res, 200, await ownedService.verifyClaudeIdentity(account.id));
-      }
-      // Issue #279: user-initiated CLIProxyAPI OAuth. The proxy binary opens
-      // the browser; the daemon waits only for matching identity evidence in
-      // the auth directory and never captures child output or credential data.
-      const proxyPoolJoinMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/proxy-pool\/join$/);
-      if (req.method === 'POST' && proxyPoolJoinMatch) {
-        const account = ownedStore.getAccount(decodeURIComponent(proxyPoolJoinMatch[1]));
-        if (!account) return json(res, 404, { error: 'account not found' });
-        return json(res, 200, await ownedService.joinProxyPool(account.id));
-      }
-      // Issue #396: in-app repair for an expired pool credential. ModelDeck
-      // asks the PROXY to run the proxy's own OAuth (#398 — the proxy stays
-      // the sole auth-file writer); start hands back the authorize URL for
-      // the app to open, and the poll reports the proxy's own verdict.
-      const proxyReloginMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/proxy-relogin$/);
-      if (proxyReloginMatch && (req.method === 'GET' || req.method === 'POST')) {
-        const account = ownedStore.getAccount(decodeURIComponent(proxyReloginMatch[1]));
-        if (!account) return json(res, 404, { error: 'account not found' });
-        return json(res, 200, req.method === 'POST'
-          ? await ownedService.startProxyRelogin(account.id)
-          : await ownedService.proxyReloginState(account.id));
-      }
-      const proxyReloginCancelMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/proxy-relogin\/cancel$/);
-      if (req.method === 'POST' && proxyReloginCancelMatch) {
-        const account = ownedStore.getAccount(decodeURIComponent(proxyReloginCancelMatch[1]));
-        if (!account) return json(res, 404, { error: 'account not found' });
-        return json(res, 200, await ownedService.cancelProxyRelogin(account.id));
       }
       // Decision 0047: wire refuses; unwire is "Connect directly".
       const proxyRoutingMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/proxy-routing\/(wire|unwire)$/);
@@ -743,7 +675,6 @@ export function createApp({
           // Retention is daemon maintenance, not provider polling: start it even
           // when auto-refresh is disabled or the daemon serves demo fixtures.
           ownedService.startUsageSnapshotRetention?.();
-          ownedService.startUsageQueueConsumer?.();
           void ownedService.startConfigLint?.()?.catch((error) => {
             console.error(`[modeldeck] config lint startup failed: ${error?.message || error}`);
           });
@@ -761,7 +692,6 @@ export function createApp({
         ownedService.stopCodexProfilesMigration?.() || Promise.resolve(),
         ownedService.stopAutoRefresh(),
         ownedService.stopUsageSnapshotRetention?.() || Promise.resolve(),
-        ownedService.stopUsageQueueConsumer?.() || Promise.resolve(),
         ownedService.stopWarehouseIngest?.() || Promise.resolve(),
         ownedService.stopConfigLint?.() || Promise.resolve(),
         new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),

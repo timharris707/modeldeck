@@ -2,6 +2,7 @@
 
 - Date: 2026-08-17
 - Links: control-plane grilling close record (addendum), docs/research/grok-xai-feasibility-2026-08-17.md, 0033
+- Ended in part by 0048 (2026-12-29): Grok never goes through a proxy. The rest stands
 
 Tim ruled to add Grok/xAI as ModelDeck's third supported provider after the
 feasibility spike cleared all three grades on evidence: the grok CLI's billing

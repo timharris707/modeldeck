@@ -1,5 +1,7 @@
 # Full-app 1.0 — decision map
 
+_History: the proxy this page counts on ended with [decision 0048](decisions/0048-no-built-in-proxy.md)._
+
 _Parent ticket: [Full package: bundle managed CLIProxyAPI + dashboard app window (post-0.4.6 decision map) (#378)](https://github.com/timharris707/modeldeck-private/issues/378) · Charted 2026-08-12 · Decider: Tim Harris · Weight: deep (child gate-decision tickets, most-gating-first)_
 
 ## Destination

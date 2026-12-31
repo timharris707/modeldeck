@@ -20,12 +20,11 @@ out on purpose.
 
 A deterministic checker that reads ModelDeck's multi-profile estate — the
 Claude profile homes, the Codex homes, the activation symlinks, the shell
-pinning, the per-profile settings files, and the proxy's non-secret routing
-metadata — and reports misconfigurations as findings with a severity, plain
-evidence, and a suggested fix. It changes nothing. Blume's context-engineering
-audit proved the product shape (a versioned registry of typed checks); ours is
-the deterministic, zero-LLM version of that shape, pointed at account/identity
-plumbing rather than prompt quality.
+pinning and the per-profile settings files — and reports misconfigurations as
+findings with a severity, plain evidence, and a suggested fix. It changes
+nothing. Blume's context-engineering audit proved the product shape (a versioned
+registry of typed checks); ours is the deterministic, zero-LLM version of that
+shape, pointed at account/identity plumbing rather than prompt quality.
 
 Explicitly not in scope for v1: linting CLAUDE.md / skills / hook *content*
 quality (that is Blume's LLM territory and stays dead per grilling 9B), and
@@ -44,10 +43,7 @@ anything requiring judgment rather than a decidable predicate.
   already performs; token values never read past the identifier.
 - The shell pinning pair: the generated block in `~/.zshenv` and the env file
   `claude-env.sh` (`CLAUDE_SHELL_ENV_FILE`).
-- CLIProxyAPI's config dir: config presence, `.mgmt-key` file perms (never its
-  contents), and the non-secret `weight` / `excluded-models` / identity fields
-  of auth files (the read the daemon already does for `/api/state`).
-- launchd state for ModelDeck's own daemon and the proxy, via read-only
+- launchd state for ModelDeck's own daemon, via read-only
   `launchctl print` (exit status, spawn-failure codes).
 - The daemon's own store, for facts the daemon already computed (account
   roster, detected CLI version, duplicate-token fingerprints). The linter
@@ -81,16 +77,18 @@ instead of asserting.
 | MD-L10 | `memory/` in a managed profile is a symlink pointing anywhere other than the shared memory dir while sharing is enabled, or a shared-scope backup/manifest inconsistency | warn | src/shared-scope.mjs, incident file 2026-07-20 |
 | MD-L11 | Multiple `claude` executables of different versions reachable (daemon-PATH version vs login-Terminal version mismatch armed the #300 trap: version-checked one binary, executed another) | info | #300 |
 | MD-L12 | ModelDeck daemon launchd job in spawn-failed state, exit code 78 (the stale launch-constraint class: launchd enforcing a constraint captured from an old binary) | error | #486, #514 |
-| MD-L13 | Proxy auth dir: a weight-bearing auth file no registered account claims (a decommissioned account silently keeping a stale weight) | warn | rebalance cron's NOTE path |
-| MD-L14 | Proxy `.mgmt-key` file missing while the proxy is managed, or readable by group/other | warn | managed-proxy-adoption.md |
-| MD-L15 | `MODELDECK_*` environment overrides active on the running daemon that point config/auth dirs at different installs (the split the CLIPROXY_AUTH_DIR comment in paths.mjs guards: reporting on one install while reading auth metadata from another) | warn | PR #430 review note in paths.mjs |
-| MD-L17 | The daemon's usage-queue consumer is on, but the proxy's `config.yaml` keeps unread usage records (`redis-usage-queue-retention-seconds`, default 60; proxy v8's `observability.usage` spelling wins when both exist) for less than two of the daemon's 5-minute pulls, so usage can be dropped before it is read. Only that one number is read from the file. MD-L16 is reserved for #585 | warn | #785 |
+| MD-L15 | `MODELDECK_*` environment overrides active on the running daemon that put its database, profile folders or Claude shell file outside its data folder (reporting on one install while reading another) | warn | PR #430 review |
+
+MD-L13, MD-L14 and MD-L17 checked ModelDeck's own proxy and ended with it
+(decision 0048). Their numbers are not used again. MD-L16 is reserved for #585.
 
 MD-L01 and MD-L03 say one of two things about a profile with another address
-(decision 0047). If the address and the key setting are exactly what ModelDeck
-wrote, the advice is to sign in, and ModelDeck then connects the profile
-directly by itself. Any other address is the person's own: the finding names it
-and says how to take it out. The values ModelDeck writes to connect a
+(decision 0047). With the exact address ModelDeck wrote, and with its key setting
+or with nothing that supplies a key, ModelDeck connects the profile directly by
+itself at its next refresh. Settings, Subscriptions says what to do if that
+doesn't happen, as when someone put the old values back after a move: those count
+as the person's own, and the linter can't tell. Any other address is the person's
+own too: the finding names it and says how to take it out. The values ModelDeck writes to connect a
 profile directly (that address, an empty `ANTHROPIC_API_KEY` and an empty
 `ANTHROPIC_AUTH_TOKEN`) raise nothing.
 
@@ -123,9 +121,9 @@ unless Tim ever relaxes it (I recommend it stays out).
    no files under an active writer. Config artifacts at rest only.
 5. **No secret bytes in memory or output.** `.claude.json` is read with the
    top-level byte-offset discipline; `auth.json` reads stop at the identifier;
-   findings carry paths and non-secret evidence only. Never the live
-   usage-queue endpoints (destructive read) and never ports 8317/3867 from
-   test code.
+   findings carry paths and non-secret evidence only. Tests never reach the
+   live ports 3867, 3871 and 8317. The `npm test` process enforces it for itself,
+   not for programs a test starts.
 6. **No guessing.** A rule either decides its predicate from evidence it can
    cite or reports "could not evaluate" with the reason. The deck showing
    Healthy while four accounts were cross-wired (#99) is the failure mode this

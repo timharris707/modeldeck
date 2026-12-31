@@ -131,7 +131,7 @@ test('the Overview landing is one self-contained page — nothing fetchable, no 
   assert.doesNotThrow(() => assertSelfContained('<img src="data:image/svg+xml,%3Csvg/%3E">'));
 
   // Its reads are relative /api paths on the daemon's own origin.
-  for (const route of ['/api/usage/projects', '/api/usage/history', '/api/usage/summary', '/api/state']) {
+  for (const route of ['/api/usage/projects', '/api/usage/history', '/api/state']) {
     assert.ok(body.includes(route), body.length + ' bytes should mention ' + route);
   }
 
@@ -153,7 +153,7 @@ test('the committed landing artifact was built from the current dashboard source
   );
 });
 
-test('the landing states its unit and labels its API-$ figures on the page itself', async (t) => {
+test('the landing states its unit on the page itself', async (t) => {
   const data = fixture(t);
   data.store.saveSettings({ usageAnalyticsEnabled: true });
   const body = (await request(data.app, '/dashboard')).body;
@@ -162,12 +162,8 @@ test('the landing states its unit and labels its API-$ figures on the page itsel
   // only in the one tooltip that defines the measurement.
   assert.ok(body.includes('weekly subscriptions'));
   assert.ok(body.includes('Can I start heavy work now?'));
-  // Amendment decision 3: every API-$ figure carries the caveat.
-  assert.ok(body.includes('* if billed at full API rate'));
   // Charter decision 12: the theme toggle ships with the page.
   for (const label of ['System', 'Light', 'Dark']) assert.ok(body.includes(label));
-  // The pinned price snapshot is vendored, never fetched (amendment decision 6).
-  assert.ok(body.includes('LiteLLM model_prices_and_context_window.json'));
 });
 
 test('ONE bundle carries every view, and nothing in it points at a second stack', () => {

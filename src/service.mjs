@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import crypto from 'node:crypto';
 import { updateProviderShellHook } from './provider-shell-env.mjs';
 import { activeLinkBlockedError, moveLegacyHome, safeProfileName } from './adapters/provider-profile.mjs';
-import { execFile, spawn as spawnChild } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,6 @@ import {
   adoptLegacyClaudeHome,
   CLAUDE_LAUNCHD_PIN_MARK,
   claudePinnedEnvFileContent,
-  claudeProxyPointerShellSnippet,
   createClaudeProfileHome,
   fetchClaudeUsage,
   importClaudeSwapProfiles as migrateClaudeSwapProfiles,
@@ -44,20 +43,19 @@ import {
   statuslineSessionDir,
   statuslineSnapshotsFromCapture,
 } from './adapters/claude-statusline.mjs';
-import { clientKeyServiceForRecord } from './client-key-helper.mjs';
 import {
   ANTHROPIC_DIRECT_URL,
+  OTHER_CREDENTIAL_KEYS,
   claudeCredentialKeys,
   claudeRoute,
-  isJsonObject,
   isLoopbackUrl,
   isOwnClaudeHelper,
+  isPersonsClaudeHelper,
   parseClaudeSettings,
   toDirectClaudeSettings,
   withoutDirectClaudeSettings,
 } from './claude-direct.mjs';
 import { claudeDirectOnlyError } from './claude-direct-refusal.mjs';
-import { assertPoolKeyHash, poolKeyEntry, poolKeySelection } from './pool-client-keys.mjs';
 import { claudeModelTier, isModelDowngrade, isModelRecovery } from './model-tier.mjs';
 import {
   createCodexProfileHome,
@@ -69,48 +67,24 @@ import {
 } from './adapters/codex.mjs';
 import { evaluateWorstCapacity } from './capacity.mjs';
 import {
-  decideProxyReloginAvailability,
-  isSettledProxyReloginPhase,
-  PROXY_CREDENTIAL_HEALTH_TTL_MS,
-  PROXY_RELOGIN_SESSION_TTL_MS,
-  proxyCredentialHealthFromAuthFiles,
-  ProxyReloginDriver,
-  ProxyReloginError,
-  proxyReloginFailureText,
-  proxyReloginNextPhase,
-} from './proxy-relogin.mjs';
-import { managedProxyNeed } from './proxy-claude-signins.mjs';
-import {
   OTEL_HISTORY_PRUNE_BATCH_SIZE,
   OTEL_HISTORY_RETENTION_DAYS,
   OTEL_QUARANTINE_PRUNE_BATCH_SIZE,
   OTEL_QUARANTINE_RETENTION_DAYS,
-  REQUEST_USAGE_PRUNE_BATCH_SIZE,
-  REQUEST_USAGE_RETENTION_DAYS,
   USAGE_SNAPSHOT_PRUNE_BATCH_SIZE,
   USAGE_SNAPSHOT_RETENTION_DAYS,
 } from './db.mjs';
 import { scanProjectRoot } from './projects.mjs';
-import { inspectJsonObjectAt, inspectJsonObjectDocument, SharedScopeEngine } from './shared-scope.mjs';
-import {
-  UsageQueueConsumer,
-  USAGE_QUEUE_CONSUMER_INTERVAL_MS,
-  usageQueueWarningCount,
-} from './usage-queue-consumer.mjs';
-import {
-  detectForeignUsageConsumers,
-  RETIRED_USAGE_CONSUMER_LABELS,
-} from './usage-queue-guard.mjs';
+import { SharedScopeEngine } from './shared-scope.mjs';
 import { ingestTranscriptArchive } from './transcript-ingest.mjs';
 import { ingestCodexRollouts } from './codex-rollout-ingest.mjs';
 import { ingestGrokSessions } from './grok-session-ingest.mjs';
 import { runDiagnostician as scanDiagnostician } from './diagnostician.mjs';
-import { refitUsageEstimates } from './usage-estimate.mjs';
 import { collectConfigLintSnapshot, configLintSnapshotOptions } from './config-linter-snapshot.mjs';
 import { configLintFailureFindings, evaluateConfigLint } from './config-linter.mjs';
 import { CLAUDE_PROFILES_DIR, CODEX_PROFILES_DIR } from './paths.mjs';
 import { migrateCodexProfilesDir } from './codex-profiles-migration.mjs';
-import { claudeUsageTags, poolCredentialDetail, poolMemberTag } from './pool-member-tag.mjs';
+import { claudeUsageTags } from './pool-member-tag.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -133,47 +107,6 @@ const OTEL_QUARANTINE_PRUNE_PAUSE_MS = 25;
 const OTEL_QUARANTINE_CHECKPOINT_BATCHES = 20;
 export const WAREHOUSE_INGEST_INTERVAL_MS = 15 * 60_000;
 export const CONFIG_LINT_INTERVAL_MS = DAY_MS;
-
-// Three consecutive routed failures suppress isolated provider/network blips
-// while exposing a deterministic expired credential on its third attempted
-// request. This is request-count based, so sparse and busy members get the
-// same evidence bar without adding a clock or polling loop.
-export const MEMBER_BLACKOUT_FAILURE_THRESHOLD = 3;
-const MEMBER_BLACKOUT_REMEDY = 'Sign in again to restore proxy routing.';
-// Issue #572: an overload-class streak (5xx incl. Anthropic's 529, plus
-// timeout/rate-limit) is the provider's problem, not the credential's —
-// telling the user to sign in again is the wrong remedy, and the live
-// incident wore it for a day. Classified on the streak's latest status code.
-const MEMBER_BLACKOUT_TRANSIENT_REMEDY = 'No action needed because a successful request through this subscription clears the alert.';
-
-export function memberBlackoutTransientStatus(statusCode) {
-  return statusCode != null && ((statusCode >= 500 && statusCode <= 599) || statusCode === 408 || statusCode === 429);
-}
-
-/// Issue #539: the Codex accounts the proxy reports as `active` — a finished
-/// sign-in, not a refresh in progress. Keyed exactly like
-/// `proxyCredentialHealthFromAuthFiles` so membership, health, and this can
-/// never disagree about who they describe. Healthy-wins, the same as the
-/// health fold: one live active file for an account is enough.
-function proxyCredentialActiveIdentities(entries) {
-  const active = new Set();
-  for (const entry of entries) {
-    if (entry.disabled || entry.unavailable || entry.status !== 'active') continue;
-    if ((entry.provider === 'codex' || entry.provider === 'openai') && entry.codexAccountId) {
-      active.add(entry.codexAccountId);
-    }
-  }
-  return active;
-}
-
-/// True when both instants parse and `later` is strictly after `earlier`.
-/// Anything unparseable answers false, so a comparison that cannot be made
-/// never softens an alert.
-function isLaterInstant(later, earlier) {
-  const a = Date.parse(later ?? '');
-  const b = Date.parse(earlier ?? '');
-  return Number.isFinite(a) && Number.isFinite(b) && a > b;
-}
 
 // Issue #377. A model-scoped weekly window this used is the reason the
 // session fell off that model. Not 100: the window observation is at most one
@@ -240,22 +173,15 @@ const CLAUDE_RENEWAL_SETTINGS_OVERRIDE = JSON.stringify({
 const CLAUDE_AUTH_OVERRIDE_ABSENT = Object.freeze({
   authOverride: false,
   proxyRouted: false,
-  cliproxyRouted: false,
   helperRouted: false,
 });
 
-export const DEFAULT_CLIPROXY_BASE_URL = 'http://127.0.0.1:8317';
-const DEFAULT_PROXY_JOIN_POLL_INTERVAL_MS = 2_000;
-const DEFAULT_PROXY_JOIN_TIMEOUT_MS = 5 * 60_000;
-// Issue #827: remote decks show the hub's pool record, so the hub is read
-// every minute, and its record counts only while under 10 minutes old
-// (the hub's rebalancer writes weights every 5).
+const DEFAULT_CLIPROXY_BASE_URL = 'http://127.0.0.1:8317';
+// A Mac that shows another computer's usage page reads it every minute; the
+// page's numbers count only while under 10 minutes old.
 export const POOL_HUB_POLL_MS = 60_000;
-const CLAUDE_MOVE_READ_FRESH_MS = 2 * 60_000; // a usage read this recent still proves a sign-in works
 const POOL_HUB_SOON_MS = 5_000; // the next read while the page is taking a new reading (#873)
 export const POOL_HUB_FRESH_MS = 10 * 60_000;
-const POOL_HUB_CREDENTIALS = new Set(['ok', 'error', 'resting', 'disabled']);
-const DEFAULT_PROXY_JOIN_TERMINATION_GRACE_MS = 2_000;
 
 const CLAUDE_RENEWAL_EMAIL_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const CLAUDE_RENEWAL_EMAIL_KEYS = new Set([
@@ -372,12 +298,11 @@ export const CLAUDE_STRAY_LOGIN_VERIFY_HINT = "That sign-in went to a different 
 // message carrying this exact suffix, so authState flips to signin-required
 // with signinReason "missing" — the amber "Sign in needed" + one-click
 // path (#114/#118), never the calm #149 idle notice.
-// Issue #636: the shell env writer exports ModelDeck's proxy client key
-// into every fresh terminal of a proxy-routed profile (#277). A login run
-// with that key in scope shows "API Usage Billing" and takes the
-// paste-the-code path instead of the plain browser handoff. Both the
-// session launcher and the login command drop OUR key first; a key the
-// user set for their own tooling (no marker) is left alone.
+// Issue #636: a terminal opened under an older ModelDeck can carry its proxy
+// client key. A login run with that key in scope shows "API Usage Billing"
+// and takes the paste-the-code path instead of the plain browser handoff.
+// Both the session launcher and the login command drop OUR key first; a key
+// the user set for their own tooling (no marker) is left alone.
 export const CLAUDE_MANAGED_KEY_UNSET_FRAGMENT = 'if [ "${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1" ]; then unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY; fi';
 
 // In this order. ModelDeck up to 1.1.30 also set the second name; left there, an
@@ -405,9 +330,6 @@ export const SIGN_IN_EXPIRED_ERROR_PATTERN = /stored oauth credentials have expi
 // purpose — the account IS signed in; the fix is "Refresh → Always Allow",
 // never a new provider login.
 export const KEYCHAIN_DENIED_ERROR_PATTERN = /keychain blocked modeldeck/i;
-
-// Anthropic took the sign-in and answered, with nothing in it to show.
-const USAGE_WITHOUT_WINDOWS_ERROR_PATTERN = /did not contain usage windows/i;
 
 export function weeklyResetFingerprint(snapshots) {
   const weekly = snapshots.find((snapshot) => snapshot.scope === 'weekly');
@@ -491,14 +413,6 @@ function updaterEnv(extra = {}, sourceEnv = process.env) {
   };
 }
 
-function proxyLoginEnv(sourceEnv = process.env) {
-  const identity = ['USER', 'LOGNAME', 'SHELL', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME'];
-  return updaterEnv(
-    Object.fromEntries(identity.filter((key) => sourceEnv[key]).map((key) => [key, sourceEnv[key]])),
-    sourceEnv,
-  );
-}
-
 class ToolUpdateConflictError extends Error {
   constructor(message) {
     super(message);
@@ -516,13 +430,6 @@ class ClaudeRenewalConflictError extends Error {
 class ClaudeIdentityVerificationConflictError extends Error {
   constructor() {
     super('Claude identity verification conflicts with an in-flight operation for this account');
-    this.statusCode = 409;
-  }
-}
-
-class ProxyPoolJoinConflictError extends Error {
-  constructor(provider) {
-    super(`a ${provider} proxy-pool join is already in progress`);
     this.statusCode = 409;
   }
 }
@@ -574,19 +481,6 @@ function logClaudeActivationWatchdog(message) {
   }
 }
 
-// Issue #520 bounds for the app's client-key report. The entry cap is a
-// structural bound on a token-gated but still untrusted body; the empty-key
-// hash is refused because a keyless proxy request reports `api_key: ""`
-// (recon V1) and must always resolve to honest NULL.
-const CLIENT_KEY_REPORT_MAX_ENTRIES = 1000;
-// The generation ratchet's ceiling, and how far ahead of the applied value a
-// single report may jump. The ceiling alone would only move the poisoning
-// problem to a lower number; the jump bound is what makes it unreachable,
-// since the counter can never be pushed far past reality in one step. Both
-// are astronomically above real use: the app bumps once per provisioning.
-const CLIENT_KEY_REPORT_MAX_GENERATION = 1_000_000_000;
-export const CLIENT_KEY_REPORT_MAX_GENERATION_JUMP = 1_000_000;
-const SHA256_OF_EMPTY_STRING = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 // #847: the refusal a disabled provider read throws. Never a provider failure.
 const PROVIDER_USAGE_READS_OFF = 'provider-usage-reads-off';
 
@@ -703,33 +597,6 @@ function managedClaudeProfile(profileRef, profilesDir) {
 
 function managedCodexProfile(profileRef, profilesDir) {
   return managedProfile(profileRef, profilesDir, 'Codex');
-}
-
-/// Issue #827: validate the hub page's `pool` block into
-/// `{ readAt, members: Map<provider:tag, entry | null> }`. A tag listed twice
-/// maps to null so it matches nobody. A detail other than the two safe forms
-/// (`poolCredentialDetail`) is refused. Throws on any malformed field.
-function parsePoolHubRecord(pool) {
-  const invalid = () => { throw new Error('invalid hub pool'); };
-  if (!pool || typeof pool !== 'object' || !isIso8601Timestamp(pool.readAt)
-    || !Array.isArray(pool.members) || pool.members.length > 200) invalid();
-  const members = new Map();
-  for (const entry of pool.members) {
-    if (!entry || (entry.provider !== 'claude' && entry.provider !== 'codex')
-      || typeof entry.match !== 'string' || !/^[0-9a-f]{24}$/.test(entry.match)
-      || !(entry.weight === null || (Number.isInteger(entry.weight) && entry.weight >= 0 && entry.weight <= 1000))
-      || typeof entry.fableExcluded !== 'boolean'
-      || !(entry.credential === null || POOL_HUB_CREDENTIALS.has(entry.credential))
-      || !(entry.credentialDetail === null
-        || poolCredentialDetail(entry.credential, entry.credentialDetail) === entry.credentialDetail)) {
-      invalid();
-    }
-    const key = `${entry.provider}:${entry.match}`;
-    members.set(key, members.has(key) ? null : {
-      weight: entry.weight, credential: entry.credential, credentialDetail: entry.credentialDetail,
-    });
-  }
-  return { readAt: Date.parse(pool.readAt), members };
 }
 
 /// Issue #836: validate the usage page's `usage` block into
@@ -850,30 +717,6 @@ function isIso8601Timestamp(value) {
   return Number.isFinite(Date.parse(value));
 }
 
-function managedProxyAppReport(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('managed proxy report must be an object');
-  }
-  const { managed, phase, pid, restartCount, appVersion, reportedAt } = input;
-  if (typeof managed !== 'boolean') throw new Error('managed must be a boolean');
-  if (typeof phase !== 'string' || phase.trim() === '') throw new Error('phase must be a non-empty string');
-  if (pid !== null && (!Number.isSafeInteger(pid) || pid <= 0)) {
-    throw new Error('pid must be a positive integer or null');
-  }
-  if (restartCount !== null && (!Number.isSafeInteger(restartCount) || restartCount < 0)) {
-    throw new Error('restartCount must be a non-negative integer or null');
-  }
-  if (appVersion !== null && (typeof appVersion !== 'string' || appVersion.trim() === '')) {
-    throw new Error('appVersion must be a non-empty string or null');
-  }
-  if (!isIso8601Timestamp(reportedAt)) {
-    throw new Error('reportedAt must be an ISO-8601 timestamp');
-  }
-  // Issue #432: discard fields a newer app adds rather than echoing facts
-  // this daemon version does not understand.
-  return { managed, phase, pid, restartCount, appVersion, reportedAt };
-}
-
 export class ModelDeckService {
   constructor(store, options = {}) {
     this.store = store;
@@ -906,108 +749,8 @@ export class ModelDeckService {
     // adapter script with the same Node.
     this.claudeStatuslineDir = options.claudeStatuslineDir
       || path.join(path.dirname(this.claudeProfilesDir), 'statusline');
-    // CLIProxyAPI auth dir (external tool; ModelDeck reads metadata only). No
-    // homedir default here: only the production server wires the real path
-    // (CLIPROXY_AUTH_DIR), so test fixtures can never accidentally read a
-    // developer's live proxy files. Null = enrichment off.
-    this.cliproxyAuthDir = options.cliproxyAuthDir || null;
-    this.proxyAuthOpen = options.proxyAuthOpen || fs.promises.open;
-    // CLIProxyAPI login owns browser OAuth. ModelDeck only starts it and
-    // watches the configured auth directory for matching identity evidence.
-    // Keep the binary/base URL configurable like claudePath/codexPath so a
-    // packaged daemon never relies on a particular interactive shell PATH.
-    this.cliproxyPath = options.cliproxyPath || options.cliproxyBin || 'cliproxyapi';
+    // Where older versions pointed Claude. Only used to recognise that wiring.
     this.cliproxyBaseUrl = options.cliproxyBaseUrl || DEFAULT_CLIPROXY_BASE_URL;
-    // Issue #421: the proxy's shared state dir, for the observed-facts block
-    // in /api/state. Same no-homedir-default rule as cliproxyAuthDir — only
-    // the production server wires the real path, so a fixture can never
-    // report on a developer's live proxy install. Null = nothing observed.
-    this.cliproxyConfigDir = options.cliproxyConfigDir || null;
-    this.cliproxyPathExists = options.cliproxyPathExists || ((target) => fs.existsSync(target));
-    // Issue #625: the pool sign-in runs the binary that is actually serving
-    // the proxy port, found through lsof. Unset = /usr/sbin/lsof on macOS and
-    // no probe elsewhere; an explicit null disables the probe (tests inject
-    // a path plus an `exec` double, so no fixture reaches the real lsof).
-    this.lsofPath = options.lsofPath;
-    this.processUid = options.processUid || (() => (typeof process.getuid === 'function' ? process.getuid() : null));
-    // Issue #396: the in-app repair for an expired pool credential. Same
-    // no-homedir-default rule — a fixture never receives a live key path, and
-    // without one the repair reports itself unavailable WITH the reason
-    // rather than failing at the first 401.
-    this.cliproxyManagementKeyPath = options.cliproxyManagementKeyPath ?? null;
-    this.proxyReloginDriver = options.proxyReloginDriver || new ProxyReloginDriver({
-      baseUrl: this.cliproxyBaseUrl,
-      managementKeyPath: this.cliproxyManagementKeyPath,
-      fetcher: (url, init) => {
-        // A role change can finish while the driver reads the key.
-        const remote = this.proxyRoleRemote();
-        if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
-        return (options.proxyReloginFetch || globalThis.fetch)(url, init);
-      },
-      readFile: options.proxyReloginReadFile || fs.promises.readFile,
-      requestTimeoutMs: options.proxyReloginRequestTimeoutMs,
-    });
-    // One in-flight sign-in per account; the proxy's own waiter expires after
-    // five minutes, so a session outliving that is reported as expired.
-    this.proxyReloginSessions = new Map();
-    // CodeRabbit (PR #435): the session record lands only after the driver's
-    // start round trip, so the already-in-progress guard cannot span the
-    // await on its own — the in-flight start is registered synchronously,
-    // same discipline as proxyJoinPromises.
-    this.proxyReloginStarts = new Map();
-    this.proxyReloginNow = options.proxyReloginNow || (() => Date.now());
-    this.proxyCredentialHealthCache = null;
-    // Issue #539: the last credential verdict this daemon saw per pool
-    // identity, and when that verdict last CHANGED to ok. Presentation
-    // metadata only — it never enters the streak math (doctrine 0034).
-    this.proxyCredentialObservations = new Map();
-    // A plain service fixture never receives a live management-key path. The
-    // production server wires src/paths.mjs explicitly; tests wire only temp
-    // key files and loopback stubs. Credential material is read inside pull().
-    this.usageQueueConsumer = options.usageQueueConsumer || new UsageQueueConsumer({
-      store: this.store,
-      managementKeyPath: options.cliproxyManagementKeyPath ?? null,
-      baseUrl: options.usageQueueBaseUrl || this.cliproxyBaseUrl,
-      machine: options.usageQueueMachine || 'studio',
-      fetcher: options.usageQueueFetch || globalThis.fetch,
-      readFile: options.usageQueueReadFile || fs.promises.readFile,
-      warn: options.warnUsageQueue,
-      log: options.logUsageQueue,
-      requestTimeoutMs: options.usageQueueRequestTimeoutMs,
-      canPull: () => !this.proxyRoleRemote(),
-    });
-    this.detectForeignUsageConsumers = options.detectForeignUsageConsumers
-      || ((guardOptions) => (options.platform || process.platform) === 'darwin'
-        ? detectForeignUsageConsumers({
-          exec: this.exec,
-          uid: options.uid,
-          ...guardOptions,
-        })
-        : Promise.resolve({ checked: true, consumers: [], probe: 'ok' }));
-    this.logUsageQueueGuard = options.logUsageQueueGuard
-      || ((message) => console.error(`[modeldeck] ${message}`));
-    this.spawn = options.spawn || spawnChild;
-    const proxyJoinPollIntervalMs = Number(options.proxyJoinPollIntervalMs ?? DEFAULT_PROXY_JOIN_POLL_INTERVAL_MS);
-    const proxyJoinTimeoutMs = Number(options.proxyJoinTimeoutMs ?? DEFAULT_PROXY_JOIN_TIMEOUT_MS);
-    const proxyJoinTerminationGraceMs = Number(options.proxyJoinTerminationGraceMs ?? DEFAULT_PROXY_JOIN_TERMINATION_GRACE_MS);
-    this.proxyJoinPollIntervalMs = Number.isFinite(proxyJoinPollIntervalMs) && proxyJoinPollIntervalMs > 0
-      ? proxyJoinPollIntervalMs
-      : DEFAULT_PROXY_JOIN_POLL_INTERVAL_MS;
-    this.proxyJoinTimeoutMs = Number.isFinite(proxyJoinTimeoutMs) && proxyJoinTimeoutMs > 0
-      ? proxyJoinTimeoutMs
-      : DEFAULT_PROXY_JOIN_TIMEOUT_MS;
-    this.proxyJoinTerminationGraceMs = Number.isFinite(proxyJoinTerminationGraceMs) && proxyJoinTerminationGraceMs > 0
-      ? proxyJoinTerminationGraceMs
-      : DEFAULT_PROXY_JOIN_TERMINATION_GRACE_MS;
-    this.proxyJoinWait = options.proxyJoinWait || ((signal, duration) => new Promise((resolve) => {
-      const timer = globalThis.setTimeout(() => resolve(false), duration);
-      signal.then(() => {
-        globalThis.clearTimeout(timer);
-        resolve(true);
-      });
-    }));
-    this.proxyJoinNow = options.proxyJoinNow || (() => globalThis.performance.now());
-    this.proxyJoinPromises = new Map();
     this.dataDir = options.dataDir || path.dirname(this.claudeProfilesDir);
     // Decision 0047: saved copies of settings changed by the Claude move, what
     // is still waiting, and when this machine last started.
@@ -1145,7 +888,6 @@ export class ModelDeckService {
     this.poolHubRequest = null;
     this.poolHubStatus = { lastAttemptAt: null, lastAnsweredAt: null, lastFailedAt: null, lastReadOk: null };
     this.poolHubFailed = false;
-    this.poolHubPool = null;
     this.poolHubUsage = null;
     this.poolHubOpened = false;
     this.poolHubRefreshing = false;
@@ -1155,8 +897,6 @@ export class ModelDeckService {
       || ((count) => {
         if (count > 0) console.log(`[modeldeck] usage snapshots pruned: ${count}`);
       });
-    this.logRequestUsagePrune = options.logRequestUsagePrune
-      || ((count) => console.log(`[modeldeck] request usage pruned: ${count}`));
     this.logOtelQuarantinePrune = options.logOtelQuarantinePrune
       || ((count, elapsedMs) => console.log(`[modeldeck] OTLP quarantine pruned: ${count} rows in ${(elapsedMs / 1_000).toFixed(2)} s`));
     this.logOtelHistoryPrune = options.logOtelHistoryPrune
@@ -1171,33 +911,15 @@ export class ModelDeckService {
       });
     this.usageSnapshotPruneTimer = null;
     this.usageSnapshotPrunePromise = null;
-    this.requestUsagePrunePromise = null;
     this.scheduledPrunePromise = null;
     this.otelQuarantinePrunePromise = null;
     this.usageSnapshotPruneStarted = false;
     this.usageSnapshotPruneWaitingForState = false;
     this.usageSnapshotPruneGeneration = 0;
-    this.usageQueueConsumerTimer = null;
-    this.usageQueueConsumerPromise = null;
-    this.usageQueueConsumerStarted = false;
-    this.usageQueueConsumerGeneration = 0;
-    this.usageQueueConsumerScheduledEnabled = null;
-    this.usageQueueGuard = {
-      status: 'not-checked',
-      checkedAt: null,
-      foreignConsumers: [],
-      message: null,
-    };
-    this.usageQueueGuardPromise = null;
-    this.usageQueueLastPull = null;
-    // Issue #432: app-owned process state is memory-only. A daemon restart
-    // honestly forgets it until the app reports another lifecycle transition.
-    this.managedProxyAppReport = null;
     this.ingestTranscriptArchive = options.ingestTranscriptArchive || ingestTranscriptArchive;
     this.ingestCodexRollouts = options.ingestCodexRollouts || ingestCodexRollouts;
     this.ingestGrokSessions = options.ingestGrokSessions || ingestGrokSessions;
     this.runDiagnostician = options.runDiagnostician || scanDiagnostician;
-    this.refitUsageEstimates = options.refitUsageEstimates || refitUsageEstimates;
     this.warehouseIngestMachine = options.warehouseIngestMachine || 'studio';
     this.logWarehouseIngest = options.logWarehouseIngest
       || ((message) => console.error(`[modeldeck] ${message}`));
@@ -1273,7 +995,6 @@ export class ModelDeckService {
     // entry is deleted the moment that account refreshes successfully.
     // refreshAll used to compute exactly these errors and drop them.
     this.accountRefreshErrors = new Map();
-    this.accountReadResults = new Map(); // the last usage read per account: { ok, error, at }
     const configLintFacts = this.store.getConfigLintFacts?.() || {
       installedCliVersions: {}, claudeWeeklyFingerprints: {},
     };
@@ -1327,11 +1048,6 @@ export class ModelDeckService {
   }
 
   configLintStatus() {
-    // A report taken under the other proxy role describes a pool this Mac no
-    // longer (or does not yet) manage; never serve it as current (#784 review).
-    if (this.configLintLatest && this.configLintRole !== this.store.getSettings().proxyRole) {
-      return { generatedAt: null, findings: [] };
-    }
     return this.configLintLatest || { generatedAt: null, findings: [] };
   }
 
@@ -1341,7 +1057,6 @@ export class ModelDeckService {
       if (this.codexProfilesMigrationPromise) await this.codexProfilesMigrationPromise;
       if (this.codexProfilesMigrationBlocked) return this.configLintStatus();
       this.configLintActive = true;
-      const role = this.store.getSettings().proxyRole;
       let findings;
       try {
         const snapshot = await this.configLintSnapshotCollector(configLintSnapshotOptions(this));
@@ -1354,7 +1069,6 @@ export class ModelDeckService {
         findings,
       };
       this.configLintLatest = report;
-      this.configLintRole = role;
       return this.configLintStatus();
     })();
     this.configLintPromise = task;
@@ -1496,13 +1210,9 @@ export class ModelDeckService {
     // Issue #377: same for the per-session model markers, so a drop that
     // happened while the daemon was down is still on the deck at startup.
     void this.trackAutoRefreshStartup(this.ingestClaudeStatuslineSessionModels()).catch(() => {});
-    // #282 adversarial review, major 2: a crash between the settings.json
-    // write and the shell pin write leaves the two split-brained until the
-    // next activation or routing change. Reconcile the pin from the active
-    // profile's ACTUAL routing state at startup, like the other repairs
-    // above — the write path is idempotent, so a consistent state is a
-    // no-op.
-    // The Claude move rewrites the same pin, so it waits for this one.
+    // #282 review: rewrite the shell pin for the active profile, like the
+    // other repairs above. The Claude move rewrites the same pin, so it waits
+    // for this one.
     void this.trackAutoRefreshStartup(this.repairClaudeProfilePins()).catch(() => {})
       .then(() => this.startClaudeMove());
     this.startClaudeStatuslineWatcher();
@@ -1594,7 +1304,6 @@ export class ModelDeckService {
     await Promise.all([
       (this.scheduledPrunePromise || Promise.resolve()).catch(() => {}),
       (this.usageSnapshotPrunePromise || Promise.resolve()).catch(() => {}),
-      (this.requestUsagePrunePromise || Promise.resolve()).catch(() => {}),
       (this.otelQuarantinePrunePromise || Promise.resolve()).catch(() => {}),
       (this.otelHistoryPrunePromise || Promise.resolve()).catch(() => {}),
       (this.freePageReclaimPromise || Promise.resolve()).catch(() => {}),
@@ -1604,7 +1313,6 @@ export class ModelDeckService {
   runScheduledUsageSnapshotPrune(generation) {
     const run = Promise.all([
       this.pruneUsageSnapshots(),
-      this.pruneRequestUsage(),
       this.pruneOtelQuarantine(),
       this.pruneOtelHistory(),
     ]).then(() => {
@@ -1649,38 +1357,8 @@ export class ModelDeckService {
     return promise;
   }
 
-  /// Drain request evidence older than the settled 400-day policy through the
-  /// same bounded, yielding shape as usage snapshot retention.
-  pruneRequestUsage() {
-    if (this.requestUsagePrunePromise) return this.requestUsagePrunePromise;
-    const cutoff = new Date(this.now() - REQUEST_USAGE_RETENTION_DAYS * DAY_MS).toISOString();
-    const promise = (async () => {
-      let total = 0;
-      try {
-        while (true) {
-          const pruned = this.store.pruneRequestUsageBatch({
-            cutoff,
-            batchSize: REQUEST_USAGE_PRUNE_BATCH_SIZE,
-          });
-          total += pruned;
-          if (pruned < REQUEST_USAGE_PRUNE_BATCH_SIZE) break;
-          await this.yieldToServeLoop();
-        }
-      } finally {
-        this.logRequestUsagePrune(total);
-      }
-      return total;
-    })();
-    this.requestUsagePrunePromise = promise;
-    const clear = () => {
-      if (this.requestUsagePrunePromise === promise) this.requestUsagePrunePromise = null;
-    };
-    void promise.then(clear, clear);
-    return promise;
-  }
-
   /// Issue #701: drain OTLP metrics and events older than the 13-month bound
-  /// through the same bounded, yielding shape as request usage.
+  /// through the same bounded, yielding shape as usage snapshots.
   pruneOtelHistory() {
     if (this.otelHistoryPrunePromise) return this.otelHistoryPrunePromise;
     const cutoff = new Date(this.now() - OTEL_HISTORY_RETENTION_DAYS * DAY_MS).toISOString();
@@ -1785,7 +1463,7 @@ export class ModelDeckService {
   }
 
   // -------------------------------------------------------------------------
-  // Issue #788 — remote decks read the pool host's status page.
+  // Issue #788 — a Mac set to "remote" shows another computer's usage page.
   poolHubState() {
     const settings = this.store.getSettings();
     if (this.autoRefreshStarted && !this.demoFixtures && !this.poolHubStopped
@@ -1826,7 +1504,6 @@ export class ModelDeckService {
     this.stopPoolHub();
     this.poolHubStatus = { lastAttemptAt: null, lastAnsweredAt: null, lastFailedAt: null, lastReadOk: null };
     this.poolHubFailed = false;
-    this.poolHubPool = null;
     this.poolHubUsage = null;
     this.poolHubRefreshing = false;
     this.poolHubUrl = url;
@@ -1911,25 +1588,22 @@ export class ModelDeckService {
             && (source.ok === undefined || typeof source.ok === 'boolean'))) {
           throw new Error('invalid hub status');
         }
-        // Issue #827: an older page sends no pool block; a malformed one
-        // fails the whole read rather than show half a pool.
-        const pool = data.pool === undefined ? null : parsePoolHubRecord(data.pool);
-        // Issue #836: the same holds for the page's usage block.
+        // Issue #836: an older page sends no usage block; a malformed one fails
+        // the whole read rather than show half the cards. A `pool` block, which
+        // pages up to 1.1.31 also send, is not looked at.
         const usage = data.usage === undefined ? null : parsePoolHubUsage(data.usage);
-        return { ok: data.sources.some((source) => source.ok ?? source.reachable), pool, usage, refreshing: data.refreshing === true };
+        return { ok: data.sources.some((source) => source.ok ?? source.reachable), usage, refreshing: data.refreshing === true };
       };
-      const { ok, pool, usage, refreshing } = await Promise.race([read(), aborted]);
+      const { ok, usage, refreshing } = await Promise.race([read(), aborted]);
       if (this.poolHubRequest !== controller || !current()) return;
       this.poolHubStatus.lastAnsweredAt = new Date(this.now()).toISOString();
       this.poolHubStatus.lastReadOk = ok;
       // A hub clock running ahead cannot make a record outlive its receipt.
-      this.poolHubPool = pool && { ...pool, readAt: Math.min(pool.readAt, this.now()) };
       this.poolHubUsage = usage && { ...usage, readAt: Math.min(usage.readAt, this.now()) };
       this.poolHubRefreshing = refreshing;
       this.recordPoolHubFailure(!ok);
     } catch {
       if (this.poolHubRequest === controller && current()) {
-        this.poolHubPool = null;
         this.poolHubUsage = null;
         this.poolHubStatus.lastFailedAt = new Date(this.now()).toISOString();
         this.recordPoolHubFailure(true);
@@ -1953,41 +1627,10 @@ export class ModelDeckService {
     }
   }
 
-  /// Issue #827: the hub's pool members by `provider:tag`, or null when this
-  /// Mac must show no pool data: not remote, no answer, the page's own read
-  /// of its daemon failing, or a record 10 minutes old or more (counted from
-  /// its own time or its arrival here, whichever is earlier).
-  poolHubMembers(settings = this.store.getSettings()) {
-    const pool = this.poolHubPool;
-    if (!pool || settings.proxyRole !== 'remote' || !settings.poolHubUrl
-      || settings.poolHubUrl !== this.poolHubUrl || this.poolHubStatus.lastReadOk !== true) return null;
-    return this.now() - pool.readAt < POOL_HUB_FRESH_MS ? pool.members : null;
-  }
-
-  /// Issue #827: put the hub's pool record on matching remote Codex accounts.
-  /// The match is the identity tag, never the label; a tag the hub lists twice
-  /// matches nothing. Repair stays on the hub, so it is offered as unavailable.
-  /// A hub on an older version still lists Claude members; none is taken.
-  applyPoolHubFields(accounts) {
-    const remote = this.proxyRoleRemote();
-    const members = remote ? this.poolHubMembers() : null;
-    if (!members) return;
-    for (const account of accounts) {
-      const identity = this.proxyPoolIdentityFor(account);
-      const entry = identity && members.get(`codex:${poolMemberTag('codex', identity)}`);
-      if (!entry) continue;
-      account.proxyPool = 'member';
-      if (entry.weight != null) account.proxyWeight = entry.weight;
-      if (entry.credential) account.proxyCredential = entry.credential;
-      if (entry.credential && entry.credentialDetail) account.proxyCredentialDetail = entry.credentialDetail;
-      account.proxyRelogin = { available: false, reason: remote.reason };
-    }
-  }
-
   /// Issue #836: usage rows with the usage page's readings on matching remote
   /// Claude accounts, each replacing this Mac's own row of the same scope
-  /// only when it is newer. Same freshness rule as the pool record; the match
-  /// is a tag of the email or the Claude account id, never the label. Rows
+  /// only when it is newer. The match is a tag of the email or the Claude
+  /// account id, never the label. Rows
   /// from the page carry `source: 'pool-hub'` and the page's own source name.
   /// The page's usage block while it is fresh and from the hub this Mac
   /// uses, else null.
@@ -2043,7 +1686,7 @@ export class ModelDeckService {
         const key = usageWindowKey(w.scope);
         const index = rows.findIndex((row) => row.accountId === account.id && usageWindowKey(row.scope) === key);
         // An equal reading is the page's copy of this Mac's own; take it so the
-        // card names its source instead of the pool line (#847).
+        // card names its source (#847).
         if (index >= 0 && observedAt < Date.parse(rows[index].observedAt)) continue;
         const row = poolHubRow(account.id, index >= 0 ? rows[index].scope : w.scope, w);
         if (index >= 0) rows[index] = row;
@@ -2058,212 +1701,17 @@ export class ModelDeckService {
     this.poolHubFailed = failed;
   }
 
-  // -------------------------------------------------------------------------
-  // Issue #338 — sole CLIProxyAPI usage-queue consumer.
-
-  // Issue #784: a local forwarder does not make this Mac the pool host.
+  /// This Mac shows another computer's usage page.
   proxyRoleRemote(settings = this.store.getSettings()) {
-    return settings.proxyRole === 'remote' ? {
-      code: 'proxy-role-remote',
-      reason: 'This Mac uses the proxy pool on another machine; manage it there.',
-    } : null;
-  }
-
-  /// This lifecycle is independent of provider auto-refresh. Enabling starts
-  /// with one immediate pull, then schedules from completion so slow pulls or
-  /// machine sleep never creates overlap/catch-up bursts. Startup always
-  /// probes both retired launchd jobs; an enabled consumer stays blocked until
-  /// the legacy poller and interim ingest job are confirmed absent.
-  async startUsageQueueConsumer() {
-    if (this.usageQueueConsumerStarted || this.demoFixtures) return;
-    this.usageQueueConsumerStarted = true;
-    this.usageQueueConsumerScheduledEnabled = null;
-    // Detect and surface a stale foreign job even before the operator enables
-    // the daemon consumer. The probe is read-only; queue access remains gated.
-    await this.refreshUsageQueueGuard();
-    if (!this.usageQueueConsumerStarted) return;
-    // A settings PUT can complete while launchctl is answering. Re-read after
-    // the await so startup cannot undo a newer operator cutover.
-    return this.rescheduleUsageQueueConsumer(this.store.getSettings(), { guardChecked: true });
-  }
-
-  async rescheduleUsageQueueConsumer(settings = this.store.getSettings(), { guardChecked = false } = {}) {
-    if (!this.usageQueueConsumerStarted) return;
-    const enabled = settings.usageQueueConsumerEnabled === true && !this.proxyRoleRemote(settings);
-    // Ordinary settings PUTs must not create extra destructive reads.
-    if (enabled === this.usageQueueConsumerScheduledEnabled) {
-      // A blocked/unknown enable can be retried after the operator unloads
-      // the foreign job without first toggling the stored kill switch off.
-      if (enabled && this.usageQueueGuard.status !== 'clear') {
-        const guard = await this.refreshUsageQueueGuard();
-        if (guard.status !== 'clear') return;
-        this.usageQueueConsumerScheduledEnabled = null;
-      } else {
-        return enabled
-          ? undefined
-          : (this.usageQueueConsumerPromise || Promise.resolve()).catch(() => {});
-      }
-    }
-    const generation = ++this.usageQueueConsumerGeneration;
-    if (this.usageQueueConsumerTimer != null) this.clearTimeout(this.usageQueueConsumerTimer);
-    this.usageQueueConsumerTimer = null;
-    if (enabled) {
-      const guard = guardChecked ? this.usageQueueGuard : await this.refreshUsageQueueGuard();
-      if (!this.usageQueueConsumerStarted || generation !== this.usageQueueConsumerGeneration) return;
-      if (guard.status !== 'clear' || this.proxyRoleRemote()
-        || !this.store.getSettings().usageQueueConsumerEnabled) {
-        this.usageQueueConsumerScheduledEnabled = false;
-        return;
-      }
-      // A release helper must observe this arming's first pull, never a clean
-      // result retained from an earlier enable/disable cycle.
-      this.usageQueueLastPull = null;
-      this.logUsageQueueGuard('USAGE QUEUE DAEMON CONSUMER ARMED: retired launchd consumers confirmed absent');
-      this.usageQueueConsumerScheduledEnabled = true;
-      this.runScheduledUsageQueuePull(generation, { guardChecked: true });
-      return;
-    }
-    this.usageQueueConsumerScheduledEnabled = false;
-    // Disabling is an operator handoff boundary. Never abort a response that
-    // may already have drained the queue, but do not report the consumer OFF
-    // until that response has completed its allowlisted ingest either.
-    return enabled
-      ? undefined
-      : (this.usageQueueConsumerPromise || Promise.resolve()).catch(() => {});
-  }
-
-  async stopUsageQueueConsumer() {
-    this.usageQueueConsumerStarted = false;
-    this.usageQueueConsumerScheduledEnabled = false;
-    this.usageQueueConsumerGeneration += 1;
-    if (this.usageQueueConsumerTimer != null) this.clearTimeout(this.usageQueueConsumerTimer);
-    this.usageQueueConsumerTimer = null;
-    // A response may already have drained the queue. Let its allowlisted ingest
-    // finish before the Store closes; generation only prevents re-arming.
-    await (this.usageQueueConsumerPromise || Promise.resolve()).catch(() => {});
-  }
-
-  async refreshUsageQueueGuard() {
-    if (this.usageQueueGuardPromise) return this.usageQueueGuardPromise;
-    const check = (async () => {
-      const previousMessage = this.usageQueueGuard.message;
-      let result;
-      try {
-        result = await this.detectForeignUsageConsumers({ labels: RETIRED_USAGE_CONSUMER_LABELS });
-      } catch {
-        result = { checked: true, consumers: [], probe: 'unknown' };
-      }
-      const checkedAt = new Date(this.now()).toISOString();
-      let status = 'clear';
-      let message = null;
-      if (result.consumers?.length) {
-        status = 'blocked';
-        message = `USAGE QUEUE FOREIGN CONSUMER DETECTED: still loaded: ${result.consumers.join(', ')}; daemon consumer blocked`;
-      } else if (result.probe !== 'ok') {
-        status = 'unknown';
-        message = 'USAGE QUEUE FOREIGN-CONSUMER CHECK UNKNOWN: could not verify retired launchd consumers are absent; daemon consumer blocked';
-      }
-      this.usageQueueGuard = {
-        status,
-        checkedAt,
-        foreignConsumers: result.consumers || [],
-        message,
-      };
-      // Log on every newly detected conflict/unknown state, including startup,
-      // without repeating the same alarm on each five-minute guard recheck.
-      if (message && message !== previousMessage) this.logUsageQueueGuard(message);
-      return this.usageQueueGuard;
-    })();
-    this.usageQueueGuardPromise = check;
-    try {
-      return await check;
-    } finally {
-      if (this.usageQueueGuardPromise === check) this.usageQueueGuardPromise = null;
-    }
-  }
-
-  usageQueueStatus(settings = this.store.getSettings()) {
-    const remote = this.proxyRoleRemote(settings);
-    return {
-      configured: settings.usageQueueConsumerEnabled === true,
-      running: !remote && this.usageQueueConsumerScheduledEnabled === true,
-      inFlight: this.usageQueueConsumerPromise != null,
-      guard: { ...this.usageQueueGuard },
-      lastPull: this.usageQueueLastPull,
-      ...remote,
-    };
-  }
-
-  async runScheduledUsageQueuePull(generation, { guardChecked = false } = {}) {
-    // Re-read the persisted gate at the moment of every destructive pull. The
-    // API normally calls rescheduleUsageQueueConsumer immediately, but this
-    // guard also makes direct Store changes fail closed.
-    if (this.proxyRoleRemote() || !this.store.getSettings().usageQueueConsumerEnabled) {
-      this.usageQueueConsumerScheduledEnabled = false;
-      return;
-    }
-    if (!guardChecked) {
-      const guard = await this.refreshUsageQueueGuard();
-      if (!this.usageQueueConsumerStarted
-        || generation !== this.usageQueueConsumerGeneration) return;
-      if (guard.status !== 'clear') {
-        this.usageQueueConsumerScheduledEnabled = false;
-        return;
-      }
-    }
-    void this.pullUsageQueue().catch(() => {
-      // pull() already converts operational failures to counted warnings. This
-      // fixed fallback protects the daemon without exposing credential context.
-      console.warn('[modeldeck] usage queue pull failed (warnings=1)');
-    }).finally(() => {
-      if (!this.usageQueueConsumerStarted
-        || generation !== this.usageQueueConsumerGeneration) return;
-      const settings = this.store.getSettings();
-      if (this.proxyRoleRemote(settings) || !settings.usageQueueConsumerEnabled) {
-        this.usageQueueConsumerScheduledEnabled = false;
-        return;
-      }
-      this.usageQueueConsumerTimer = this.setTimeout(() => {
-        this.usageQueueConsumerTimer = null;
-        if (!this.usageQueueConsumerStarted
-          || generation !== this.usageQueueConsumerGeneration) return;
-        void this.runScheduledUsageQueuePull(generation);
-      }, USAGE_QUEUE_CONSUMER_INTERVAL_MS);
-      this.usageQueueConsumerTimer?.unref?.();
-    });
-  }
-
-  pullUsageQueue() {
-    if (this.usageQueueConsumerPromise) return this.usageQueueConsumerPromise;
-    const promise = Promise.resolve().then(async () => {
-      const remote = this.proxyRoleRemote();
-      if (remote) return { skipped: true, ...remote };
-      const result = await this.usageQueueConsumer.pull();
-      if (result?.skipped) return result;
-      this.usageQueueLastPull = {
-        at: new Date(this.now()).toISOString(),
-        records: Number(result?.records || 0),
-        inserted: Number(result?.inserted || 0),
-        riderRejections: Number(result?.riderRejections || 0),
-        warnings: usageQueueWarningCount(result),
-      };
-      return result;
-    });
-    this.usageQueueConsumerPromise = promise;
-    const clear = () => {
-      if (this.usageQueueConsumerPromise === promise) this.usageQueueConsumerPromise = null;
-    };
-    void promise.then(clear, clear);
-    return promise;
+    return settings.proxyRole === 'remote';
   }
 
   // -------------------------------------------------------------------------
   // Issue #388 — daemon-owned recurring warehouse ingest.
 
-  /// Preserve the retired launchd job's 15-minute cadence. Like the usage
-  /// queue consumer, each timeout is armed only after the preceding pass has
-  /// completed, so slow local-file scans or machine sleep cannot overlap or
-  /// create catch-up bursts.
+  /// Preserve the retired launchd job's 15-minute cadence. Each timeout is
+  /// armed only after the preceding pass has completed, so slow local-file
+  /// scans or machine sleep cannot overlap or create catch-up bursts.
   startWarehouseIngest() {
     if (this.warehouseIngestStarted || this.demoFixtures) return;
     this.warehouseIngestStarted = true;
@@ -2370,7 +1818,6 @@ export class ModelDeckService {
           logger: (message) => this.logWarehouseIngest(message),
           yieldToServeLoop: this.yieldToServeLoop,
         })],
-        ['usageEstimateRefit', () => this.refitUsageEstimates(this.store)],
       ];
       const outcomes = {};
       for (const [name, run] of jobs) {
@@ -3183,8 +2630,6 @@ export class ModelDeckService {
       // #847 review: a disabled-read refusal neither sets nor clears an
       // account's refresh error, so an expired sign-in stays expired.
       if (result.readsOff) continue;
-      const profileRef = accounts.find((account) => account.id === result.accountId)?.profileRef;
-      this.accountReadResults.set(result.accountId, { ok: result.ok, error: result.error, at: this.now(), profileRef });
       if (result.ok) this.accountRefreshErrors.delete(result.accountId);
       else this.accountRefreshErrors.set(result.accountId, { message: result.error, at });
       if (result.ok) {
@@ -4598,7 +4043,7 @@ export class ModelDeckService {
       // bare name under the daemon's static PATH — so a native-installer
       // claude in ~/.local/bin signed in fine and then "wasn't installed"
       // at verify. Both steps must resolve the executable the same way.
-      ? await this.readClaudeAuth({ claudePath: await this.spawnableToolPath(this.claudePath), claudeConfigDir: account.profileRef, ...this.providerReadOptions(account) })
+      ? await this.readClaudeSignIn(account)
       : await this.readCodexAuth({ binary: await this.spawnableToolPath(this.codexPath), codexHome: account.profileRef, ...this.providerReadOptions(account) });
     let verifyHint;
     if (account.provider === 'claude' && !result.authenticated && this.isProviderManaged('claude')) {
@@ -4735,10 +4180,7 @@ export class ModelDeckService {
     if (result.authenticated) this.accountRefreshErrors.delete(account.id);
     if (account.provider === 'claude' && result.authenticated) {
       this.claudeMoveStates.delete(account.profileRef);
-      // A pass already running may have read the old sign-in, so that reading
-      // is dropped after it and a new pass takes its own.
-      const startOver = () => { this.accountReadResults.delete(account.id); return this.startClaudeMove(); };
-      void (this.claudeMovePromise ? this.claudeMovePromise.then(startOver) : startOver());
+      void this.startClaudeMove();
     }
     this.invalidateToolProbe();
     return {
@@ -4747,6 +4189,29 @@ export class ModelDeckService {
       identity: (result.authenticated && (result.identity || saved.identity)) || null,
       ...(verifyHint ? { verifyHint } : {}),
     };
+  }
+
+  /// With ModelDeck's old key setting in reach, `claude auth status` answers
+  /// for that key and names nobody. There it is asked the way the move asks,
+  /// and only an answer with an email counts as signed in. The app waits 30
+  /// seconds: a short wait for other Claude work, then the usual 20 to answer.
+  async readClaudeSignIn(account) {
+    const options = { claudePath: await this.spawnableToolPath(this.claudePath), claudeConfigDir: account.profileRef, ...this.providerReadOptions(account) };
+    const { settings } = await this.claudeAuthOverrideState(account.profileRef);
+    if (!isOwnClaudeHelper(account, settings?.apiKeyHelper) || !this.isProviderManaged('claude')
+      || await this.claudeScopingSupported() === false) return this.readClaudeAuth(options);
+    let answer;
+    const run = async (_program, _args, { timeout }) => {
+      const { invocation, failed } = await this.readScopedClaudeAuthStatus(account.profileRef, { timeout });
+      answer = invocation?.stdout;
+      if (failed) throw invocation;
+      return invocation;
+    };
+    const result = await this.withClaudeActivationLock(
+      () => this.readClaudeAuth({ ...options, run }),
+      { queueTimeoutMs: this.claudeActivationQueueTimeoutMs },
+    );
+    return { ...result, authenticated: Boolean(claudeSaysSignedIn(answer) && result.identity) };
   }
 
   async refreshCodex() {
@@ -4908,11 +4373,6 @@ export class ModelDeckService {
       authOverride: claudeCredentialKeys(settings).length > 0,
       // The address the move writes (decision 0047) is Anthropic's own.
       proxyRouted: Boolean(env && Object.hasOwn(env, 'ANTHROPIC_BASE_URL') && env.ANTHROPIC_BASE_URL !== ANTHROPIC_DIRECT_URL),
-      // Issue #277 adversarial review: injecting the CLIProxy client key must
-      // not key off base-URL PRESENCE — a corporate gateway or an explicit
-      // api.anthropic.com URL is not CLIProxy, and handing it ModelDeck's
-      // client key would be wrong. Only a loopback base URL qualifies.
-      cliproxyRouted: isLoopbackUrl(env ? env.ANTHROPIC_BASE_URL : null),
       // Issue #263: reported, deliberately NOT treated as an auth override.
       // An apiKeyHelper is what BLINDED renewal (it outranks the stored OAuth
       // in `claude auth status`, so the CLI named nobody) — but the renewal
@@ -5129,7 +4589,7 @@ export class ModelDeckService {
     return env;
   }
 
-  async runClaudeRenewalCli(args, profileRef) {
+  async runClaudeRenewalCli(args, profileRef, { timeout = CLAUDE_RENEWAL_TIMEOUT_MS } = {}) {
     await fs.promises.mkdir(this.claudeRenewalScratchDir, { recursive: true, mode: 0o700 });
     const configDir = await this.claudeRenewalConfigDir(profileRef);
     // Issue #224 pinned the base URL back to Anthropic for proxy-routed
@@ -5158,7 +4618,7 @@ export class ModelDeckService {
       // account, for no benefit — CLAUDE_CONFIG_DIR is explicit.
       cwd: this.claudeRenewalScratchDir,
       env: this.claudeRenewalEnv(profileRef, configDir),
-      timeout: CLAUDE_RENEWAL_TIMEOUT_MS,
+      timeout,
       maxBuffer: 1_000_000,
     });
     try {
@@ -5175,12 +4635,12 @@ export class ModelDeckService {
   // the SAME cheap provider read. Keeping the fixed auth-status argv here
   // makes the verifier's no-inference contract structural: unlike
   // finishClaudeRenewal, this helper has no path to the `-p` rung.
-  async readScopedClaudeAuthStatus(profileRef) {
+  async readScopedClaudeAuthStatus(profileRef, options) {
     this.assertProviderUsageReadsAllowed();
     let invocation;
     let failed = false;
     try {
-      invocation = await this.runClaudeRenewalCli(['auth', 'status', '--json'], profileRef);
+      invocation = await this.runClaudeRenewalCli(['auth', 'status', '--json'], profileRef, options);
     } catch (error) {
       // #847 review: a disabled read is a refusal for the caller, not a
       // failed status read (which would surface as "unavailable" or "busy").
@@ -6002,10 +5462,7 @@ export class ModelDeckService {
     // verification but never blocks the home switch.
     let shellPinError = null;
     try {
-      // cliproxyRouted, not proxyRouted: the Keychain client key goes only to
-      // profiles whose base URL is actually a local CLIProxy (#277 review).
-      const { cliproxyRouted } = await this.claudeAuthOverrideState(value);
-      await this.writeClaudeShellEnvFile(value, cliproxyRouted);
+      await this.writeClaudeShellEnvFile(value);
     } catch (error) {
       shellPinError = errorMessage(error);
     }
@@ -6044,19 +5501,14 @@ export class ModelDeckService {
 
   // Atomic write (temp + rename) so a shell sourcing the snippet mid-switch
   // never sees a half-written file.
-  /// #282 adversarial review, major 2: startup repair for the two-file
-  /// routing state. settings.json and the shell pin cannot be written
-  /// atomically together; a crash between them leaves a shell that still
-  /// exports (or lacks) the proxy key against what settings.json says.
-  /// Recomputing the pin from the ACTIVE profile's actual routing state is
-  /// idempotent, so a consistent pair is untouched. No active profile (no
-  /// symlink yet) means no pin to repair.
+  /// Startup repair (#282 review): the shell file an older ModelDeck or a
+  /// crash left behind can still export the proxy key or pin another profile.
+  /// No active profile (no symlink yet) means nothing to repair.
   async reconcileClaudeShellEnvFile() {
     this.requireManaged('claude');
     const activeRealPath = await this.claudeActiveFolder();
     if (!activeRealPath) return;
-    const { cliproxyRouted } = await this.claudeAuthOverrideState(activeRealPath);
-    await this.writeClaudeShellEnvFile(activeRealPath, cliproxyRouted);
+    await this.writeClaudeShellEnvFile(activeRealPath);
   }
 
   async repairClaudeProfilePins() {
@@ -6103,18 +5555,13 @@ export class ModelDeckService {
     this.claudePinsFailed = failed;
   }
 
-  async writeClaudeShellEnvFile(profileRealPath, proxyRouted = false) {
+  async writeClaudeShellEnvFile(profileRealPath) {
     this.requireManaged('claude');
     const file = this.claudeShellEnvFile;
-    // Issue #522: the Keychain service is resolved HERE, from the profile's
-    // own recorded helper state, rather than passed by each caller — the
-    // three call sites (activation, startup reconcile, routing change) cannot
-    // then disagree about which profile's key a shell will fetch.
-    const keychainService = await this.claudeClientKeyServiceFor(profileRealPath);
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
     const temporary = `${file}.modeldeck-${process.pid}-${crypto.randomUUID()}`;
     try {
-      await fs.promises.writeFile(temporary, claudePinnedEnvFileContent(profileRealPath, proxyRouted, keychainService), { mode: 0o600 });
+      await fs.promises.writeFile(temporary, claudePinnedEnvFileContent(profileRealPath), { mode: 0o600 });
       await fs.promises.rename(temporary, file);
     } catch (error) {
       await fs.promises.unlink(temporary).catch(() => {});
@@ -6146,15 +5593,12 @@ export class ModelDeckService {
 
   /// Its folder stays on disk, so a removed subscription must not leave a
   /// routed one behind (decision 0047). Before anything is detached: a move
-  /// that has to wait its turn is a reason to ask again, not to go on. While
-  /// it is the active one, `claude` still runs on it, so it moves only when
-  /// its own sign-in works.
+  /// that has to wait its turn is a reason to ask again, not to go on.
   async moveClaudeBeforeRemoval(account) {
     if (!this.autoRefreshStarted || !this.isProviderManaged('claude')) return;
     try {
       if (await this.claudeRouteWasPutBack(account, account.profileRef)) return;
-      const active = await this.claudeProfileIsActive(account.profileRef).catch(() => true);
-      await this.moveClaudeProfile(account, account.profileRef, { asked: !active, queueTimeoutMs: this.claudeActivationQueueTimeoutMs });
+      await this.moveClaudeProfile(account, account.profileRef, { asked: true, queueTimeoutMs: this.claudeActivationQueueTimeoutMs });
     } catch (error) {
       // A settings file that cannot be changed safely stays as it is.
       if (error?.statusCode !== 409 && error?.statusCode !== 503) return;
@@ -6313,666 +5757,6 @@ export class ModelDeckService {
     return 'missing';
   }
 
-  // CLIProxyAPI pool/weight display: reads ONLY the non-secret identity,
-  // weight, and model-exclusion fields from auth files. Credential values are
-  // never accessed. Codex joins by the `tokens.account_id` identifier the #108
-  // duplicate detection already remembers (Codex daemon identities are
-  // empty). A recognized identity remains membership evidence before the
-  // external rebalance job adds a valid weight. Claude files are listed in
-  // `files` and counted, but no Claude account is ever a pool member.
-  //
-  // Null deliberately means "pool state unavailable": no configured/readable
-  // directory, or no parseable JSON auth object. Once any parseable auth file
-  // exists, absence of an account identity is affirmative `absent` state.
-  async readProxyWeights({ includeEmpty = false } = {}) {
-    // The pin-compat harness also borrows this reader without a service/store.
-    if (this.proxyRoleRemote?.() || !this.cliproxyAuthDir) return null;
-    let names;
-    try { names = await fs.promises.readdir(this.cliproxyAuthDir); }
-    catch { return null; }
-    const byCodexAccountId = new Map();
-    const files = [];
-    const issues = [];
-    let parseableFiles = 0;
-    for (const name of names.sort()) {
-      if (this.proxyRoleRemote?.()) return null;
-      if (!name.endsWith('.json')) continue;
-      const file = path.join(this.cliproxyAuthDir, name);
-      let handle;
-      try {
-        handle = await (this.proxyAuthOpen || fs.promises.open)(
-          file,
-          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0),
-        );
-        const stat = await handle.stat();
-        if (!stat.isFile()) {
-          issues.push({ path: file, reason: 'auth metadata is not a regular file' });
-          continue;
-        }
-        if (this.proxyRoleRemote?.()) return null;
-        const source = await handle.readFile('utf8');
-        const object = inspectJsonObjectDocument(source);
-        const property = (key) => object.properties.findLast((item) => item.key === key);
-        const stringValue = (key) => {
-          const item = property(key);
-          return item && source[item.start] === '"' ? JSON.parse(source.slice(item.start, item.end)) : null;
-        };
-        const integerValue = (key) => {
-          const item = property(key);
-          if (!item) return null;
-          const encoded = source.slice(item.start, item.end);
-          if (!/^-?(?:0|[1-9]\d*)$/.test(encoded)) return null;
-          const value = Number(encoded);
-          return Number.isInteger(value) ? value : null;
-        };
-        const stringArrayValue = (key) => {
-          const item = property(key);
-          if (!item || source[item.start] !== '[') return [];
-          const value = JSON.parse(source.slice(item.start, item.end));
-          return Array.isArray(value) ? value.filter((entry) => typeof entry === 'string') : [];
-        };
-        parseableFiles += 1;
-        const type = stringValue('type');
-        const weight = integerValue('weight');
-        // CLIProxyAPI >= v7.2.140 canonicalizes this key to snake_case on
-        // load and rewrites the file (pin-bump finding, v7.2.149): read both
-        // spellings so a bench written as `excluded-models` still reads as
-        // benched after the proxy has renamed it to `excluded_models`.
-        const excluded = [...stringArrayValue('excluded_models'), ...stringArrayValue('excluded-models')];
-        const rawEmail = stringValue('email');
-        if (type === 'claude') {
-          const email = typeof rawEmail === 'string' && rawEmail.trim() ? rawEmail.trim().toLowerCase() : null;
-          files.push({
-            path: file,
-            provider: 'claude',
-            identity: email,
-            ...(Number.isInteger(weight) && weight >= 0 ? { weight } : {}),
-            excludedModels: excluded,
-          });
-        } else if (type === 'codex') {
-          const rawAccountId = stringValue('account_id');
-          const accountId = typeof rawAccountId === 'string' && rawAccountId.trim() ? rawAccountId.trim() : null;
-          files.push({
-            path: file,
-            provider: 'codex',
-            identity: accountId,
-            ...(Number.isInteger(weight) && weight >= 0 ? { weight } : {}),
-            excludedModels: excluded,
-          });
-          if (!accountId) continue;
-          byCodexAccountId.set(accountId, {
-            ...(byCodexAccountId.get(accountId) || {}),
-            ...(Number.isInteger(weight) && weight >= 0 ? { weight } : {}),
-          });
-        } else {
-          files.push({
-            path: file,
-            provider: typeof type === 'string' && type ? type : 'unknown',
-            identity: null,
-            ...(Number.isInteger(weight) && weight >= 0 ? { weight } : {}),
-            excludedModels: excluded,
-          });
-        }
-      } catch (error) {
-        issues.push({
-          path: file,
-          reason: error?.code ? String(error.code) : 'auth metadata is not valid JSON',
-        });
-      } finally {
-        await handle?.close().catch(() => {});
-      }
-    }
-    return parseableFiles > 0 || includeEmpty ? { byCodexAccountId, files, issues } : null;
-  }
-
-  /// The Codex account id that joins an account to its pool records.
-  proxyPoolIdentityFor(account) {
-    return account.provider === 'codex' ? this.codexAccountIdentifiers.get(account.id) || null : null;
-  }
-
-  proxyPoolRecordFor(account, weights) {
-    return weights?.byCodexAccountId.get(this.proxyPoolIdentityFor(account)) || null;
-  }
-
-  // Claude answers null, which leaves its pool fields out of state. `absent`
-  // would make the app offer to add it.
-  proxyPoolFor(account, weights) {
-    if (!weights || account.provider === 'claude') return null;
-    return this.proxyPoolRecordFor(account, weights) ? 'member' : 'absent';
-  }
-
-  // Weight 0 is a real value (the proxy stops routing there). Membership and
-  // weight are separate: a fresh auth file can prove membership while weight
-  // remains absent until the external rebalance job runs.
-  proxyWeightFor(account, weights) {
-    const record = this.proxyPoolRecordFor(account, weights);
-    return Number.isInteger(record?.weight) && record.weight >= 0 ? record : null;
-  }
-
-  // Issue #396 — CREDENTIAL HEALTH, the proxy's own verdict on its pool.
-  //
-  // The daemon has never had an expiry signal for pool members: it reads the
-  // auth files for identity and weight only, and a token's VALUE is never
-  // parsed. The honest source is CLIProxyAPI itself, which marks a credential
-  // whose refresh was rejected upstream `status: error / unavailable: true`
-  // and clears it back to active on a successful sign-in. That flip is what
-  // makes "the member is broken" and "the member recovered" both observable.
-  //
-  // Cheap by construction: one cached loopback GET, never per account. On any
-  // failure — no key, proxy down, unknown shape — the answer is null, meaning
-  // UNKNOWN, and every downstream key is omitted so the UI renders nothing.
-  async proxyCredentialHealth({ force = false } = {}) {
-    if (this.proxyRoleRemote() || !this.cliproxyManagementKeyPath) return null;
-    const now = this.proxyReloginNow();
-    const cached = this.proxyCredentialHealthCache;
-    if (!force && cached && now - cached.at < PROXY_CREDENTIAL_HEALTH_TTL_MS) {
-      return cached.pending ? cached.pending : cached.value;
-    }
-    // Issue #539: the observation needs the proxy's raw `status` as well as
-    // the health word, because only `active` is a finished sign-in.
-    // The extra read uses the same already-allowlisted fields.
-    const probe = (async () => {
-      try {
-        const entries = await this.proxyReloginDriver.authFiles();
-        return {
-          health: proxyCredentialHealthFromAuthFiles(entries, now),
-          active: proxyCredentialActiveIdentities(entries),
-        };
-      } catch {
-        return null;
-      }
-    })();
-    const pending = probe.then((result) => result?.health ?? null);
-    // Concurrent /api/state reads share one probe rather than each dialing.
-    this.proxyCredentialHealthCache = { at: now, value: null, pending };
-    const value = await pending;
-    if (this.proxyCredentialHealthCache?.pending === pending) {
-      this.proxyCredentialHealthCache = { at: this.proxyReloginNow(), value, pending: null };
-      this.observeProxyCredentialHealth(await probe);
-    }
-    return value;
-  }
-
-  // Issue #539 (RULED by Tim, 2026-08-19) — WHEN the proxy's verdict flipped
-  // back to ok, recorded beside the measured streak and never inside it.
-  //
-  // Doctrine 0034 still decides red versus clear: only a routed request can
-  // do that. This exists because the state in between was unspeakable. Tim
-  // repaired a credential, the proxy marked it active again, and the banner
-  // kept shouting that the last N requests had failed — which reads as "the
-  // sign-in didn't take". With this fact the daemon can say instead: signed
-  // in again, waiting for the next request.
-  //
-  // A flip is a CHANGE. A verdict first SEEN as ok — a restarted daemon, a
-  // member that was never broken — is not a repair and marks nothing, so the
-  // soft state can only ever follow an observed recovery.
-  //
-  // TWO RULES THE REVIEW OF PR #543 BOUGHT, both about not overclaiming:
-  //
-  // 1. The repair is stamped with the LAST MOMENT THE DAEMON KNEW THE
-  //    CREDENTIAL WAS BROKEN, never with the probe that noticed the recovery.
-  //    The probe is cached for 15s and only runs on a state read, so "now"
-  //    could be long after the real sign-in — and a request that failed in
-  //    that gap would have been softened by a repair it actually preceded.
-  //    Dating the repair to the last bad observation makes every failure the
-  //    daemon cannot place before the sign-in keep the alert red.
-  // 2. Only `active` is a finished sign-in. `refreshing` and `pending` map to
-  //    the same `ok` health (nothing is broken yet), but claiming
-  //    "signed in again" for a refresh nobody performed is exactly the false
-  //    reassurance this issue exists to remove.
-  observeProxyCredentialHealth(probe) {
-    if (!probe?.health) return; // unknown: remember nothing rather than invent a flip
-    const seenAt = new Date(this.proxyReloginNow()).toISOString();
-    for (const [key, entry] of probe.health.byCodexAccountId) {
-      // A rate-limit reset is not a sign-in. Resting must not leave a
-      // broken observation that a later active verdict calls a repair.
-      if (entry.health === 'resting') {
-        this.proxyCredentialObservations.delete(key);
-        continue;
-      }
-      const seen = this.proxyCredentialObservations.get(key);
-      let lastBrokenAt = seen?.lastBrokenAt ?? null;
-      let repairedAt = seen?.repairedAt ?? null;
-      if (entry.health !== 'ok') {
-        lastBrokenAt = seenAt;
-        repairedAt = null;
-      } else if (repairedAt == null && lastBrokenAt != null && probe.active.has(key)) {
-        repairedAt = lastBrokenAt;
-      }
-      this.proxyCredentialObservations.set(key, { lastBrokenAt, repairedAt });
-    }
-  }
-
-  /// When this account's proxy credential was last observed flipping from
-  /// broken to ok, or null when this daemon has never seen that happen.
-  proxyCredentialRepairedAt(account) {
-    return this.proxyCredentialObservations.get(this.proxyPoolIdentityFor(account))?.repairedAt || null;
-  }
-
-  /// Join an account to its health record using the SAME identity keys the
-  /// pool reader uses, so membership and health can never disagree about who
-  /// they are describing.
-  proxyCredentialFor(account, health) {
-    return health?.byCodexAccountId.get(this.proxyPoolIdentityFor(account)) || null;
-  }
-
-  /// The live session for this account, or null. Expiry is evaluated here so
-  /// a session the proxy has already abandoned (its waiter stops at five
-  /// minutes) can never read as still pending.
-  activeProxyReloginSession(accountId) {
-    const session = this.proxyReloginSessions.get(accountId);
-    if (!session || isSettledProxyReloginPhase(session.phase)) return null;
-    if (this.proxyReloginNow() - session.startedAt >= PROXY_RELOGIN_SESSION_TTL_MS) {
-      session.phase = proxyReloginNextPhase(session.phase, 'expired');
-      session.detail = proxyReloginFailureText('expired');
-      return null;
-    }
-    return session;
-  }
-
-  proxyReloginPayload(session) {
-    return {
-      accountId: session.accountId,
-      provider: session.provider,
-      phase: session.phase,
-      // The authorize URL is returned ONCE, by start(). It is never logged,
-      // never stored, and never repeated on a poll.
-      ...(session.detail ? { detail: session.detail } : {}),
-    };
-  }
-
-  proxyReloginAvailabilityFor(account, managementKeyPresent) {
-    const remote = this.proxyRoleRemote();
-    if (remote) return { available: false, ...remote };
-    return decideProxyReloginAvailability({
-      provider: account.provider,
-      baseUrl: this.cliproxyBaseUrl,
-      managementKeyPresent,
-    });
-  }
-
-  /// Ask the PROXY to start its own OAuth for this account's provider and
-  /// hand back the authorize URL for the app to open. ModelDeck performs no
-  /// login, holds no credential, and writes no auth file (#398): the proxy
-  /// binds the provider's callback port itself (`is_webui=1`), completes the
-  /// exchange, and saves its own file.
-  async startProxyRelogin(accountId) {
-    const account = this.store.getAccount(accountId);
-    if (!account) throw serviceError('account not found', 404);
-    if (account.provider === 'claude') throw claudeDirectOnlyError();
-    const remote = this.proxyRoleRemote();
-    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
-    const availability = this.proxyReloginAvailabilityFor(
-      account,
-      await this.proxyReloginDriver.managementKeyPresent(),
-    );
-    if (!availability.available) throw Object.assign(serviceError(availability.reason, 409), availability);
-    if (this.activeProxyReloginSession(accountId) || this.proxyReloginStarts.has(accountId)) {
-      throw serviceError('a proxy sign-in is already in progress for this account', 409);
-    }
-    let started;
-    const inFlight = this.proxyReloginDriver.start(account.provider);
-    this.proxyReloginStarts.set(accountId, inFlight);
-    try {
-      started = await inFlight;
-    } catch (error) {
-      const remote = this.proxyRoleRemote();
-      if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
-      const reason = error instanceof ProxyReloginError ? error.reason : null;
-      throw serviceError(
-        proxyReloginFailureText(reason, { status: error?.status ?? null }),
-        reason === 'unsupported-provider' ? 400 : 502,
-      );
-    } finally {
-      if (this.proxyReloginStarts.get(accountId) === inFlight) {
-        this.proxyReloginStarts.delete(accountId);
-      }
-    }
-    const session = {
-      accountId: account.id,
-      provider: account.provider,
-      state: started.state,
-      startedAt: this.proxyReloginNow(),
-      phase: proxyReloginNextPhase(proxyReloginNextPhase('idle', 'start'), 'started'),
-      detail: null,
-    };
-    this.proxyReloginSessions.set(account.id, session);
-    return { ...this.proxyReloginPayload(session), url: started.url };
-  }
-
-  /// Poll the proxy for the outcome of the sign-in it is running. Every
-  /// answer is a phase the UI already has copy for; nothing is inferred.
-  async proxyReloginState(accountId) {
-    const account = this.store.getAccount(accountId);
-    if (!account) throw serviceError('account not found', 404);
-    if (account.provider === 'claude') throw claudeDirectOnlyError();
-    const remote = this.proxyRoleRemote();
-    if (remote) return { accountId, provider: account.provider, phase: 'idle', available: false, ...remote };
-    const session = this.proxyReloginSessions.get(accountId);
-    if (!session) {
-      const availability = this.proxyReloginAvailabilityFor(
-        account,
-        await this.proxyReloginDriver.managementKeyPresent(),
-      );
-      return {
-        accountId: account.id,
-        provider: account.provider,
-        phase: 'idle',
-        available: availability.available,
-        ...(availability.reason ? { reason: availability.reason } : {}),
-        ...(availability.code ? { code: availability.code } : {}),
-      };
-    }
-    // Re-reading through activeProxyReloginSession applies the expiry rule.
-    if (!this.activeProxyReloginSession(accountId)) return this.proxyReloginPayload(session);
-
-    let status;
-    try {
-      status = await this.proxyReloginDriver.status(session.state);
-    } catch (error) {
-      // A role change during the key read surfaces here as a transport
-      // error; report the role, not a failed sign-in (#784 review).
-      const remote = this.proxyRoleRemote();
-      if (remote) return { accountId, provider: account.provider, phase: 'idle', available: false, ...remote };
-      session.phase = proxyReloginNextPhase(session.phase, 'transport-error');
-      session.detail = proxyReloginFailureText(
-        error instanceof ProxyReloginError ? error.reason : null,
-        { status: error?.status ?? null },
-      );
-      return this.proxyReloginPayload(session);
-    }
-    if (status.status === 'ok') {
-      session.phase = proxyReloginNextPhase(session.phase, 'poll-ok');
-      session.detail = null;
-      // The recovery signal, immediately: re-read the proxy's own health so
-      // the restored member is visible on the very next state read rather
-      // than after the cache expires.
-      await this.proxyCredentialHealth({ force: true });
-    } else if (status.status === 'error') {
-      session.phase = proxyReloginNextPhase(session.phase, 'poll-error');
-      // The proxy's own reason, verbatim and length-capped — it names the
-      // real failure ("unknown or expired state", a failed code exchange)
-      // far better than any sentence ModelDeck could guess.
-      session.detail = status.error
-        ? `CLIProxyAPI could not finish the sign-in: ${status.error}`
-        : proxyReloginFailureText(null);
-    } else {
-      session.phase = proxyReloginNextPhase(session.phase, 'poll-wait');
-    }
-    return this.proxyReloginPayload(session);
-  }
-
-  /// Stop the sign-in. Honest by construction: this asks the PROXY to drop
-  /// its own pending session, so unlike the pool-join wait there is nothing
-  /// still running server-side afterwards. A proxy that refuses is not an
-  /// error the user can act on — its session expires on its own either way.
-  async cancelProxyRelogin(accountId) {
-    const account = this.store.getAccount(accountId);
-    if (!account) throw serviceError('account not found', 404);
-    if (account.provider === 'claude') throw claudeDirectOnlyError();
-    const remote = this.proxyRoleRemote();
-    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
-    const session = this.activeProxyReloginSession(accountId);
-    if (!session) throw serviceError(proxyReloginFailureText('no-session'), 409);
-    let cancelledUpstream = false;
-    try { cancelledUpstream = await this.proxyReloginDriver.cancel(session.state); }
-    catch { cancelledUpstream = false; }
-    session.phase = proxyReloginNextPhase(session.phase, 'cancel');
-    session.detail = null;
-    return { ...this.proxyReloginPayload(session), cancelledUpstream };
-  }
-
-  async joinProxyPool(accountId) {
-    const account = this.store.getAccount(accountId);
-    if (!account) throw serviceError('account not found', 404);
-    if (account.provider === 'claude') throw claudeDirectOnlyError();
-    const remote = this.proxyRoleRemote();
-    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
-    if (account.provider !== 'codex') {
-      throw serviceError('proxy-pool login is only supported for codex accounts', 400);
-    }
-    if (this.proxyJoinPromises.has(account.provider)) {
-      throw new ProxyPoolJoinConflictError(account.provider);
-    }
-    const promise = this.performProxyPoolJoin(account);
-    this.proxyJoinPromises.set(account.provider, promise);
-    try {
-      return await promise;
-    } finally {
-      if (this.proxyJoinPromises.get(account.provider) === promise) {
-        this.proxyJoinPromises.delete(account.provider);
-      }
-    }
-  }
-
-  async performProxyPoolJoin(account) {
-    const remote = this.proxyRoleRemote();
-    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
-    if (!this.cliproxyAuthDir) {
-      throw serviceError('CLIProxyAPI auth directory is not configured', 409);
-    }
-    if (!this.proxyPoolIdentityFor(account)) {
-      throw serviceError('cannot join this codex account until its remembered account_id is available; refresh the account first', 409);
-    }
-    try { await fs.promises.readdir(this.cliproxyAuthDir); }
-    catch (error) {
-      // A first login may create the auth directory. Every other failure means
-      // there is no directory the bounded watcher can honestly observe.
-      if (error.code !== 'ENOENT') {
-        const code = typeof error.code === 'string'
-          ? error.code.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)
-          : '';
-        throw serviceError(`CLIProxyAPI auth directory is not readable${code ? ` (${code})` : ''}`, 409);
-      }
-    }
-
-    const initial = await this.readProxyWeights();
-    if (this.proxyPoolFor(account, initial) === 'member') {
-      return {
-        accountId: account.id,
-        provider: account.provider,
-        proxyPool: 'member',
-        alreadyMember: true,
-      };
-    }
-
-    // Issue #625: without `-config`, the login helper reads ./config.yaml from
-    // the daemon's cwd (`/`), finds nothing, and exits 0 with no auth file.
-    // The same config the serving proxy runs on is the only sensible one.
-    if (!this.cliproxyConfigDir) {
-      throw serviceError('CLIProxyAPI config directory is not configured', 409);
-    }
-    const configFile = path.join(this.cliproxyConfigDir, 'config.yaml');
-    let configStat = null;
-    try { configStat = await fs.promises.stat(configFile); } catch { configStat = null; }
-    if (!configStat?.isFile()) {
-      throw serviceError("The proxy's config.yaml is missing from its config directory, so the sign-in cannot start", 409);
-    }
-    const binary = await this.cliproxyLoginBinary();
-    if (!binary) {
-      throw serviceError("Couldn't find the cliproxyapi program to run the sign-in", 409);
-    }
-
-    const args = ['-config', configFile, '-codex-login'];
-    const remoteBeforeSpawn = this.proxyRoleRemote();
-    if (remoteBeforeSpawn) throw Object.assign(serviceError(remoteBeforeSpawn.reason, 409), remoteBeforeSpawn);
-    let child;
-    try {
-      child = this.spawn(binary, args, {
-        // Browser OAuth needs process basics, not the daemon's provider keys,
-        // mutation token, or unrelated ambient credentials.
-        env: proxyLoginEnv(this.childEnv),
-        shell: false,
-        // OAuth URLs can contain tokens. Never capture, log, or return either
-        // stream; process status below is the complete public failure detail.
-        stdio: ['ignore', 'ignore', 'ignore'],
-      });
-    } catch (error) {
-      const code = typeof error?.code === 'string'
-        ? error.code.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)
-        : '';
-      throw serviceError(`CLIProxyAPI ${account.provider} login could not start${code ? ` (${code})` : ''}`, 502);
-    }
-    if (!child || typeof child.once !== 'function') {
-      throw serviceError(`CLIProxyAPI ${account.provider} login did not start a watchable child process`, 502);
-    }
-
-    let childOutcome = null;
-    let resolveChild;
-    const childSettled = new Promise((resolve) => { resolveChild = resolve; });
-    const settleChild = (outcome) => {
-      if (childOutcome) return;
-      childOutcome = outcome;
-      resolveChild();
-    };
-    const onError = (error) => settleChild({
-      kind: 'error',
-      code: typeof error?.code === 'string'
-        ? error.code.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)
-        : null,
-    });
-    const onExit = (code, signal) => settleChild({ kind: 'exit', code, signal });
-    const onClose = (code, signal) => settleChild({ kind: 'exit', code, signal });
-    child.once('error', onError);
-    child.once('exit', onExit);
-    child.once('close', onClose);
-    if (child.exitCode != null || child.signalCode != null) {
-      settleChild({ kind: 'exit', code: child.exitCode, signal: child.signalCode });
-    }
-
-    // Stops the login helper: SIGTERM, then SIGKILL if it outlives the grace.
-    const stopChild = async () => {
-      try { child.kill?.('SIGTERM'); } catch { /* best-effort cleanup */ }
-      await this.proxyJoinWait(childSettled, this.proxyJoinTerminationGraceMs);
-      if (!childOutcome) {
-        try { child.kill?.('SIGKILL'); } catch { /* best-effort cleanup */ }
-        await this.proxyJoinWait(childSettled, this.proxyJoinTerminationGraceMs);
-      }
-    };
-    const startedAt = this.proxyJoinNow();
-    while (true) {
-      const remote = this.proxyRoleRemote();
-      if (remote) {
-        // A helper left running could still finish its browser sign-in and
-        // write into the local pool this Mac no longer manages (#784 review).
-        if (!childOutcome) await stopChild();
-        throw Object.assign(serviceError(remote.reason, 409), remote);
-      }
-      const pool = await this.readProxyWeights();
-      if (this.proxyPoolFor(account, pool) === 'member') {
-        return {
-          accountId: account.id,
-          provider: account.provider,
-          proxyPool: 'member',
-          alreadyMember: false,
-        };
-      }
-      if (childOutcome?.kind === 'error') {
-        throw serviceError(
-          `CLIProxyAPI ${account.provider} login failed to start${childOutcome.code ? ` (${childOutcome.code})` : ''}; no matching auth file appeared`,
-          502,
-        );
-      }
-      if (childOutcome?.kind === 'exit') {
-        const exitDetail = childOutcome.signal
-          ? `signal ${String(childOutcome.signal).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}`
-          : `exit code ${Number.isInteger(childOutcome.code) ? childOutcome.code : 'unknown'}`;
-        throw serviceError(
-          `CLIProxyAPI ${account.provider} login exited before a matching auth file appeared (${exitDetail})`,
-          502,
-        );
-      }
-      const elapsed = Math.max(0, this.proxyJoinNow() - startedAt);
-      if (elapsed >= this.proxyJoinTimeoutMs) {
-        await stopChild();
-        const termination = childOutcome?.kind === 'exit'
-          ? (childOutcome.signal
-            ? `terminated by ${String(childOutcome.signal).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}`
-            : `exited with code ${Number.isInteger(childOutcome.code) ? childOutcome.code : 'unknown'}`)
-          : childOutcome?.kind === 'error'
-            ? `reported ${childOutcome.code || 'a process error'}`
-            : 'did not exit after termination';
-        throw serviceError(
-          `CLIProxyAPI ${account.provider} login timed out without a matching auth file; child ${termination}`,
-          504,
-        );
-      }
-      const remaining = this.proxyJoinTimeoutMs - elapsed;
-      const interval = Math.max(1, Math.min(this.proxyJoinPollIntervalMs, remaining));
-      await this.proxyJoinWait(childSettled, interval);
-    }
-  }
-
-  // Issue #625 — which `cliproxyapi` runs the pool sign-in. An absolute
-  // configured path (MODELDECK_CLIPROXY_BIN) is the operator's word and wins.
-  // A bare name is resolved first to the executable of the process serving
-  // the proxy port: under coexist that is the user's launch agent's binary,
-  // under a managed proxy the app's bundled copy, and either way the version
-  // the pool actually runs. Only then does PATH (plus the #2 fallback dirs)
-  // get a turn. `null` means nothing usable was found; the caller says so
-  // instead of letting spawn fail with a bare ENOENT.
-  async cliproxyLoginBinary() {
-    if (path.isAbsolute(this.cliproxyPath)) return this.cliproxyPath;
-    const serving = await this.servingProxyExecutable();
-    if (serving) return serving;
-    try { return await this.toolExecutablePath(this.cliproxyPath); }
-    catch { return null; }
-  }
-
-  // Every program of this user listening on the proxy's loopback port, by the
-  // kernel's program-text entry (never argv[0]). Empty when nothing listens,
-  // null for one that cannot be named, and it throws when it cannot look.
-  async proxyPortPrograms() {
-    const lsof = this.lsofPath === undefined
-      ? (this.platform === 'darwin' ? '/usr/sbin/lsof' : null)
-      : this.lsofPath;
-    const uid = this.processUid();
-    const url = new URL(this.cliproxyBaseUrl);
-    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-    if (!lsof || uid == null || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
-      || !Number.isInteger(port) || port <= 0 || port > 65535) throw new Error('cannot look at the proxy port here');
-    const run = async (args) => {
-      const result = await this.exec(lsof, args, { timeout: 10_000, maxBuffer: 65_536 });
-      return String(result?.stdout ?? result ?? '');
-    };
-    let pids;
-    try {
-      pids = (await run(['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-a', '-u', String(uid), '-t']))
-        .split(/\s+/).filter((pid) => /^\d+$/.test(pid));
-    } catch (error) {
-      if (error?.code === 1) return []; // lsof exits 1 when nothing listens
-      throw error;
-    }
-    const programs = [];
-    for (const pid of pids) {
-      let executable;
-      try {
-        executable = (await run(['-p', pid, '-a', '-d', 'txt', '-Fn']))
-          .split('\n').find((line) => line.startsWith('n'))?.slice(1);
-      } catch { /* exited between the two calls */ }
-      programs.push(executable && path.isAbsolute(executable) ? executable : null);
-    }
-    return programs;
-  }
-
-  // The proxy among them, per decision 0010: a regular executable whose name
-  // is `cliproxyapi`. Anything short of that is not the proxy, and the probe
-  // answers `null`.
-  async servingProxyExecutable() {
-    for (const executable of await this.proxyPortPrograms().catch(() => [])) {
-      if (!executable || path.basename(executable).toLowerCase() !== 'cliproxyapi') continue;
-      try {
-        const stat = await fs.promises.stat(executable);
-        if (!stat.isFile()) continue;
-        await fs.promises.access(executable, fs.constants.X_OK);
-      } catch {
-        continue;
-      }
-      return executable;
-    }
-    return null;
-  }
-
   // Decision 0047 — Claude connects directly.
   //
   // Up to 1.1.30 ModelDeck could point a Claude profile at the local proxy: an
@@ -6980,8 +5764,8 @@ export class ModelDeckService {
   // any more; what follows takes them out again.
   //
   // `metadata.clientKeyHelper` is 1.1.30's record of the exact helper string
-  // it wrote. It proves which helper is ModelDeck's and names the Keychain
-  // item a still-waiting profile's shell reads. This version never writes it.
+  // it wrote. It proves which key setting is ModelDeck's, and when an older
+  // version last wrote one. This version never writes it.
   claudeClientKeyRecord(account) {
     const record = account?.metadata?.clientKeyHelper;
     return record && typeof record === 'object' && !Array.isArray(record) ? record : null;
@@ -6989,8 +5773,7 @@ export class ModelDeckService {
 
   /// The Claude account owning this profile directory. Callers pass either the
   /// managed profile path or its resolved target, so both sides are
-  /// realpath'd. No owning account (a directory ModelDeck does not track)
-  /// keeps the legacy shared service.
+  /// realpath'd. Null for a directory ModelDeck does not track.
   async claudeAccountForProfile(profileRef) {
     let target;
     try { target = await this.realpath(profileRef); }
@@ -7003,10 +5786,6 @@ export class ModelDeckService {
       if (candidate === target) return account;
     }
     return null;
-  }
-
-  async claudeClientKeyServiceFor(profileRef) {
-    return clientKeyServiceForRecord(this.claudeClientKeyRecord(await this.claudeAccountForProfile(profileRef)));
   }
 
   claudeRouteOf(account, settings) {
@@ -7034,8 +5813,7 @@ export class ModelDeckService {
   }
 
   /// What the app shows about the move, from the settings file as it is now.
-  /// `signin`, `wrong-login` and `unreadable` come from the last pass, so a
-  /// subscription is never asked to sign in before that was checked.
+  /// `waiting`, `wrong-login` and `unreadable` come from the last pass.
   /// Nothing where ModelDeck does not manage Claude: it changes no settings
   /// there, so there is nothing to report or to offer.
   claudeMoveStateFor(account, { settings, readable }) {
@@ -7061,8 +5839,12 @@ export class ModelDeckService {
     const helper = settings?.apiKeyHelper;
     return [
       ...(address != null && address !== ANTHROPIC_DIRECT_URL && !isLoopbackUrl(address) ? ['env.ANTHROPIC_BASE_URL'] : []),
-      ...(helper != null && !isOwnClaudeHelper(account, helper) ? ['apiKeyHelper'] : []),
+      ...(isPersonsClaudeHelper(account, helper) ? ['apiKeyHelper'] : []),
       ...claudeCredentialKeys(settings).map((key) => `env.${key}`),
+      // Can be meant for the program at that address. Claude Code would send
+      // them to Anthropic, or go on using them instead of the sign-in.
+      ...(isLoopbackUrl(address) && this.claudeRouteOf(account, settings) !== 'ours'
+        ? OTHER_CREDENTIAL_KEYS.filter((key) => settings.env[key]).map((key) => `env.${key}`) : []),
     ];
   }
 
@@ -7094,17 +5876,8 @@ export class ModelDeckService {
   async moveClaudeOffProxy() {
     let moved = 0;
     let waiting = 0;
-    let keyInShells = false;
+    let stillLocal = false;
     const targets = await this.claudeMoveTargets();
-    // Two subscriptions on one sign-in show only once both have read their
-    // usage, so every one that may move reads it before the first one does.
-    for (const { account, profileRef } of targets) {
-      if (!this.autoRefreshStarted) return;
-      const { route } = await this.readClaudeRoute(account, profileRef).catch(() => ({}));
-      if (route === 'ours' && !this.claudeRouteIsPersons(account) && this.claudeUsageMayBeRead(account, profileRef)) {
-        await this.claudeUsageForMove(account);
-      }
-    }
     for (const { account, profileRef } of targets) {
       if (!this.autoRefreshStarted) return;
       let outcome;
@@ -7113,20 +5886,21 @@ export class ModelDeckService {
         // Busy or timed out: the next pass tries again. Anything else is a
         // settings file or folder ModelDeck cannot safely change.
         const busy = error?.statusCode && error.statusCode !== 400;
-        if (!busy) this.claudeMoveStates.set(profileRef, { proxyMove: 'unreadable' });
+        if (busy) this.holdClaudeMove(profileRef);
+        else this.claudeMoveStates.set(profileRef, { proxyMove: 'unreadable' });
         outcome = busy ? 'waiting' : 'staying';
       }
       if (outcome === 'moved') moved += 1;
       if (outcome === 'waiting') waiting += 1;
       // While a profile that is or can become the active one still names an
-      // address on this Mac, new terminals can carry the proxy key, and the
-      // empty values keep it out of the profiles already moved.
+      // address on this Mac, its reopened editor terminals keep the proxy key,
+      // and the empty values keep that out of the profiles already moved.
       if (outcome === 'waiting' || outcome === 'staying') {
-        keyInShells ||= Boolean(account) || await this.claudeProfileIsActive(profileRef).catch(() => true);
+        stillLocal ||= Boolean(account) || await this.claudeProfileIsActive(profileRef).catch(() => true);
       }
     }
     await this.pinMovedClaudeProfile();
-    if (!keyInShells && !(await this.claudeShellFileGivesKey()) && !(await this.claudeMovedSinceRestart())) {
+    if (!stillLocal && !(await this.claudeShellFileGivesKey()) && !(await this.claudeMovedSinceRestart())) {
       for (const { account, profileRef } of targets) {
         if (!this.autoRefreshStarted) return;
         try { await this.tidyClaudeProfile(account, profileRef); } catch { /* the next pass tries again */ }
@@ -7195,8 +5969,18 @@ export class ModelDeckService {
 
   /// One profile: 'moved', 'waiting', 'staying' (the person's own address on
   /// this Mac), or null when nothing here points at this Mac.
-  /// `asked` skips the sign-in check, for a person's own request.
+  /// `asked` skips the question whose sign-in it holds, for a person's own
+  /// request. So does a folder no account names: there is no email to compare.
+  /// And so does a turned-off subscription: nobody can sign in to it.
   async moveClaudeProfile(account, profileRef, { asked = false, queueTimeoutMs } = {}) {
+    if (account) {
+      // The pass may have waited since it listed this one.
+      account = this.store.getAccount(account.id);
+      if (account?.profileRef !== profileRef) {
+        this.claudeMoveStates.delete(profileRef);
+        return account ? 'waiting' : null;
+      }
+    }
     const { route, raw, settings } = await this.readClaudeRoute(account, profileRef);
     if (route === 'direct') await this.finishClaudeMove(account, profileRef);
     let persons = false;
@@ -7208,12 +5992,10 @@ export class ModelDeckService {
       this.claudeMoveStates.delete(profileRef);
       return persons || route === 'local' ? 'staying' : null;
     }
-    if (!asked) {
-      const blocked = await this.claudeMoveBlockedBy(account, profileRef);
-      if (blocked) {
-        if (blocked.proxyMove) this.claudeMoveStates.set(profileRef, blocked);
-        return 'waiting';
-      }
+    const held = asked || !account?.enabled ? null : await this.claudeMoveHeldBy(account, profileRef);
+    if (held) {
+      this.holdClaudeMove(profileRef, held);
+      return 'waiting';
     }
     await this.connectClaudeProfile(account, profileRef, raw, settings, { queueTimeoutMs });
     return 'moved';
@@ -7231,8 +6013,8 @@ export class ModelDeckService {
     return moves.some((at) => this.bootedAt() <= at);
   }
 
-  /// Whether new terminals still get the proxy key: the active folder can be
-  /// one ModelDeck does not know, or the file could not be rewritten.
+  /// Whether new terminals still get the proxy key: an older ModelDeck wrote
+  /// the file and it could not be rewritten.
   async claudeShellFileGivesKey() {
     try { return (await fs.promises.readFile(this.claudeShellEnvFile, 'utf8')).includes('export ANTHROPIC_API_KEY'); }
     catch (error) { return error.code !== 'ENOENT'; }
@@ -7246,118 +6028,42 @@ export class ModelDeckService {
   /// and the values it wrote can go. Once per move, and only where ModelDeck
   /// wrote them: the same values put there by the person stay.
   async tidyClaudeProfile(account, profileRef) {
+    if (account) {
+      account = this.store.getAccount(account.id);
+      if (account?.profileRef !== profileRef) return;
+    }
     const { route, raw, settings } = await this.readClaudeRoute(account, profileRef);
     if (route !== 'direct' || !(await this.claudeWasMoved(account, profileRef))) return;
-    if (account && this.store.getAccount(account.id)?.metadata?.claudeDirect?.tidiedAt) return;
+    if (account?.metadata?.claudeDirect?.tidiedAt) return;
     await this.rewriteClaudeSettings(account, profileRef, raw, withoutDirectClaudeSettings(settings));
     if (account) this.recordClaudeMove(account.id, 'tidiedAt');
   }
 
-  claudeUsageMayBeRead(account, profileRef) {
-    return Boolean(account?.enabled) && this.providerUsageReadsAllowed() && this.isInClaudeProfilesDir(profileRef);
+  /// Still on the old address, and tried again by the next pass. A sign-in
+  /// already known to be somebody else's says more, so that one stays.
+  holdClaudeMove(profileRef, state = { proxyMove: 'waiting' }) {
+    const known = state.proxyMove === 'waiting' && this.claudeMoveStates.get(profileRef)?.proxyMove === 'wrong-login';
+    if (!known) this.claudeMoveStates.set(profileRef, state);
   }
 
-  /// What this folder's stored sign-in read, moments ago or now.
-  claudeUsageForMove(account) {
-    const recent = this.accountReadResults.get(account.id);
-    return recent?.profileRef === account.profileRef && this.now() - recent.at < CLAUDE_MOVE_READ_FRESH_MS
-      ? recent : this.refreshClaudeAccount(account.id);
-  }
-
-  /// Null when this profile's own sign-in works. `claude auth status` is not
-  /// enough for that: it names the right person for a revoked sign-in too. So
-  /// the stored sign-in has to read its own usage first, which spends nothing.
-  /// `{}` means "could not tell, try again".
-  async claudeMoveBlockedBy(account, profileRef) {
-    // A folder no account names, a subscription turned off here, a Mac set not
-    // to read stored sign-ins, or a folder the usage reader does not open: all
-    // ModelDeck can ask is whether a sign-in exists, and whose it is. Unless
-    // it is the active one: `claude` runs on that, so a saved sign-in that no
-    // longer works must not end what works through the proxy.
-    if (!this.claudeUsageMayBeRead(account, profileRef)) {
-      return await this.claudeActiveSignInFails(account, profileRef) ?? this.claudeSavedSignInMissing(account, profileRef);
-    }
-    if (account.metadata?.claudeHomeNeedsVerification) return { proxyMove: 'signin' };
-    const read = await this.claudeUsageForMove(account);
-    const error = read?.ok ? '' : read?.error ?? '';
-    if (!read?.ok && !USAGE_WITHOUT_WINDOWS_ERROR_PATTERN.test(error)) {
-      const signedOut = SIGN_IN_REQUIRED_ERROR_PATTERN.test(error) || KEYCHAIN_DENIED_ERROR_PATTERN.test(error);
-      // A scheduled renewal may still bring an expired one back by itself, at
-      // once or after the pause that follows a failed one.
-      const { autoRefreshEnabled, autoRenewEnabled } = this.store.getSettings();
-      const latest = this.store.getAccount(account.id);
-      const renewing = SIGN_IN_EXPIRED_ERROR_PATTERN.test(error) && autoRefreshEnabled && autoRenewEnabled
-        && this.renewalAttemptHistory(latest).length < CLAUDE_RENEWAL_DAILY_LIMIT
-        && latest?.metadata?.claudeRenewal?.lastAttempt?.cause !== 'auth';
-      if (renewing) this.claudeMoveStates.delete(profileRef);
-      return signedOut && !renewing ? { proxyMove: 'signin' } : {};
-    }
-    // Two subscriptions on one sign-in: moving both would run one of them on
-    // the other's account. The deck already asks for that to be put right.
-    if (this.duplicateClaudeTokenAccountIds.has(account.id)) return {};
-    const answer = await this.claudeAuthStatusForMove(profileRef);
-    return answer ? this.claudeAnswerAgainstMove(account, answer) : {};
-  }
-
-  /// Null when this is not the active folder, its sign-in reads its own usage,
-  /// or a read cannot tell: not allowed here or by macOS, or the short-lived
-  /// token ran out in a folder no account names. `claude` renews that one by
-  /// itself, and nobody else would. The reading is not kept.
-  async claudeActiveSignInFails(account, profileRef) {
-    if (!this.providerUsageReadsAllowed() || !(await this.claudeProfileIsActive(profileRef).catch(() => true))) return null;
-    let profilesDir;
-    try { profilesDir = path.dirname(this.managedClaudeProfilePath(profileRef)); } catch { return null; }
-    try { await this.fetchClaude({ claudeConfigDir: profileRef, profilesDir }); }
-    catch ({ message }) {
-      const cannotTell = KEYCHAIN_DENIED_ERROR_PATTERN.test(message) || (!account && SIGN_IN_EXPIRED_ERROR_PATTERN.test(message));
-      if (!cannotTell && !USAGE_WITHOUT_WINDOWS_ERROR_PATTERN.test(message)) {
-        return account && SIGN_IN_REQUIRED_ERROR_PATTERN.test(message) ? { proxyMove: 'signin' } : {};
-      }
-    }
-    return null;
-  }
-
-  /// Null when `claude auth status` does not speak against this move. It does
-  /// when it says nobody is signed in, or names somebody else.
-  claudeAnswerAgainstMove(account, answer) {
-    if (claudeSaysSignedIn(answer.invocation?.stdout) === false) return { proxyMove: 'signin' };
-    const reported = answer.reportedIdentity;
-    const emails = reported && !reported.malformed ? [...reported.emails] : [];
-    if (!account || emails.length !== 1) return null;
-    const expected = account.identity?.trim().toLowerCase() || null;
+  /// Only a clearly different email holds a move back, or no answer about it.
+  /// `claude auth status` spends nothing and does not see the profile's own
+  /// settings. It is not asked on a Mac set not to read stored sign-ins, or
+  /// where `claude` is missing or too old to answer for one folder.
+  async claudeMoveHeldBy(account, profileRef) {
+    const supported = this.providerUsageReadsAllowed() ? await this.claudeScopingSupported() : false;
+    if (supported === false) return null;
+    const { invocation, reportedIdentity } = supported
+      ? await this.withClaudeActivationLock(() => this.readScopedClaudeAuthStatus(profileRef)) : {};
+    const signedIn = claudeSaysSignedIn(invocation?.stdout);
+    if (signedIn === null) return { proxyMove: 'waiting' };
+    const emails = signedIn && reportedIdentity && !reportedIdentity.malformed ? [...reportedIdentity.emails] : [];
+    if (emails.length !== 1) return null;
+    // The saved email may have changed while `claude` was asked.
+    const expected = (this.store.getAccount(account.id) ?? account).identity?.trim().toLowerCase() || null;
     const wrong = expected ? expected !== emails[0] : this.store.listAccounts().some((other) => other.provider === 'claude'
       && other.id !== account.id && other.identity?.trim().toLowerCase() === emails[0]);
     return wrong ? { proxyMove: 'wrong-login', proxyMoveSignedInAs: emails[0] } : null;
-  }
-
-  /// Null when the command failed without an answer, so nobody can tell. A
-  /// `claude` that is missing or too old to ask gives an empty one.
-  async claudeAuthStatusForMove(profileRef) {
-    const supported = await this.claudeScopingSupported();
-    if (!supported) return supported === false ? {} : null;
-    const answer = await this.withClaudeActivationLock(() => this.readScopedClaudeAuthStatus(profileRef));
-    return answer.failed && claudeSaysSignedIn(answer.invocation?.stdout) === null ? null : answer;
-  }
-
-  isInClaudeProfilesDir(profileRef) {
-    try { return Boolean(managedClaudeProfile(profileRef, this.claudeProfilesDir)); } catch { return false; }
-  }
-
-  /// Null when a Claude sign-in is saved for this profile. A credentials file
-  /// alone does not say so: it can hold nothing but tool connections (#767).
-  async claudeSavedSignInMissing(account, profileRef) {
-    const missing = { proxyMove: 'signin' };
-    try {
-      if (await this.claudeProfileAuthState(profileRef) !== 'ok') return missing;
-      if (!this.providerUsageReadsAllowed()) {
-        // Even `claude auth status` opens the sign-in. On macOS a real one is
-        // in the Keychain, and finding the item there does not read it.
-        return this.platform !== 'darwin'
-          || (await this.claudeCredentialKeychainSlotState({ claudeConfigDir: profileRef, platform: this.platform })).profileScoped ? null : missing;
-      }
-      const answer = await this.claudeAuthStatusForMove(profileRef);
-      return answer ? this.claudeAnswerAgainstMove(account, answer) : {};
-    } catch { return {}; }
   }
 
   recordClaudeMove(accountId, event = 'movedAt') {
@@ -7439,8 +6145,10 @@ export class ModelDeckService {
       if (account) this.assertClaudeProxyRoutingIdle(account.id);
     };
     const assertUnchanged = () => {
+      const latest = account && this.store.getAccount(account.id);
       const changed = !fs.readFileSync(settingsPath).equals(Buffer.from(raw))
-        || (account && this.store.getAccount(account.id)?.profileRef !== account.profileRef);
+        || (account && (latest?.profileRef !== account.profileRef || latest.identity !== account.identity
+          || latest.metadata?.claudeDirect?.movedAt !== account.metadata?.claudeDirect?.movedAt));
       if (changed) throw serviceError('this subscription changed while ModelDeck was moving it; it will try again', 409);
     };
     assertFree();
@@ -7506,8 +6214,7 @@ export class ModelDeckService {
     if (isLoopbackUrl(settings?.env?.ANTHROPIC_BASE_URL) || settings?.apiKeyHelper != null) {
       await this.connectClaudeProfile(account, account.profileRef, raw, settings);
     }
-    const { proxyRouted, cliproxyRouted, helperRouted } = await this.claudeAuthOverrideState(account.profileRef);
-    return { accountId: account.id, provider: 'claude', proxyRouted, cliproxyRouted, helperRouted };
+    return { accountId: account.id, provider: 'claude' };
   }
 
   async claudeProfileIsActive(profileRef) {
@@ -7527,15 +6234,6 @@ export class ModelDeckService {
   }
 
   async accountsWithAuthState(accounts = this.store.listAccounts()) {
-    // Issue #396: health and repair-availability are resolved ONCE per state
-    // read, never per account. Both answer "unknown" (null / false) without a
-    // management key, which is exactly the state a fixture — and a fresh
-    // managed install awaiting #431 — is in.
-    const [proxyWeights, proxyHealth, proxyManagementKeyPresent] = this.proxyRoleRemote() ? [null, null, false] : await Promise.all([
-      this.readProxyWeights(),
-      this.proxyCredentialHealth(),
-      this.proxyReloginDriver.managementKeyPresent(),
-    ]);
     return Promise.all(accounts.map(async (account) => {
       // Issue #89: surface the per-account refresh failure refreshAll used
       // to drop, so the deck and Settings can render honest staleness.
@@ -7551,18 +6249,10 @@ export class ModelDeckService {
         ? { installed: await this.claudeStatuslineInstalled(account.profileRef) }
         : null;
       let renew = null;
-      let claudeRouting = null;
+      let claudeMove = null;
       if (account.provider === 'claude') {
         const override = await this.claudeAuthOverrideState(account.profileRef);
-        claudeRouting = {
-          ...this.claudeMoveStateFor(account, override),
-          proxyRouted: override.proxyRouted,
-          // #282 review, major 4 (UI half): loopback-verified, so the app
-          // can gate its "Stop routing" offer on ModelDeck's OWN routing
-          // rather than any base URL's mere presence.
-          cliproxyRouted: override.cliproxyRouted,
-          helperRouted: override.helperRouted,
-        };
+        claudeMove = this.claudeMoveStateFor(account, override);
         const storedAttempt = account.metadata?.claudeRenewal?.lastAttempt;
         const lastAttempt = storedAttempt?.at && storedAttempt?.outcome
           ? {
@@ -7598,29 +6288,13 @@ export class ModelDeckService {
           ...(storedAttempt?.restoreFailed ? { error: storedAttempt.detail } : {}),
         };
       }
-      // Additive (the #149/#174 discipline): accounts the proxy doesn't
-      // have emit `absent` only when at least one parseable auth object made
-      // pool state knowable. A machine without the proxy omits the key.
-      const proxyRouting = this.proxyWeightFor(account, proxyWeights);
-      const proxyPool = this.proxyPoolFor(account, proxyWeights);
       // Additive Codex identity evidence: the #108 remembered
       // `tokens.account_id` IDENTIFIER (never a token value). Codex daemon
       // identities are empty, so external tools joining accounts to their
-      // own records (the CLIProxyAPI rebalance job) need this or must read
-      // profile files themselves. Absent until the first refresh remembers
-      // it — evidence, never a guess.
+      // own records need this or must read profile files themselves. Absent
+      // until the first refresh remembers it — evidence, never a guess.
       const codexAccountId = account.provider === 'codex'
         ? this.codexAccountIdentifiers.get(account.id)
-        : null;
-      // Issue #396, additive and gated on a real pool existing here (the
-      // #149/#174 discipline): the proxy's verdict on this member's
-      // credential, and whether the in-app repair can run — with the reason
-      // when it cannot, so "unavailable" is never silent.
-      const proxyCredentialRecord = proxyPool === 'member'
-        ? this.proxyCredentialFor(account, proxyHealth)
-        : null;
-      const proxyRelogin = proxyPool
-        ? this.proxyReloginAvailabilityFor(account, proxyManagementKeyPresent)
         : null;
       const publicAccount = this.accountForPublicResponse(account);
       const transcripts = account.provider === 'claude'
@@ -7635,20 +6309,8 @@ export class ModelDeckService {
         ...(lastRefreshError ? { lastRefreshError } : {}),
         ...(claudeStatusline ? { claudeStatusline } : {}),
         ...(renew ? { renew } : {}),
-        ...(claudeRouting || {}),
-        ...(proxyPool ? { proxyPool } : {}),
-        ...(proxyRouting != null ? { proxyWeight: proxyRouting.weight } : {}),
+        ...claudeMove,
         ...(codexAccountId ? { codexAccountId } : {}),
-        ...(proxyCredentialRecord ? { proxyCredential: proxyCredentialRecord.health } : {}),
-        ...(proxyCredentialRecord?.detail ? { proxyCredentialDetail: proxyCredentialRecord.detail } : {}),
-        ...(proxyRelogin
-          ? {
-            proxyRelogin: {
-              available: proxyRelogin.available,
-              ...(proxyRelogin.reason ? { reason: proxyRelogin.reason } : {}),
-            },
-          }
-          : {}),
       };
     }));
   }
@@ -7758,245 +6420,6 @@ export class ModelDeckService {
     return { execPath: this.daemonExecPath, binaryPresent, sea: this.daemonSea, MDGitCommit: this.daemonGitCommit };
   }
 
-  // Issue #421/#432 — the managed-proxy block. Base fields remain facts the
-  // daemon observes directly about the shared ~/.config/cliproxyapi state
-  // dir (#398). App-owned process facts appear only after an explicit report:
-  // never inferred, never persisted, and never assigned daemon-side freshness.
-  // Beside two presence checks, managedProxyNeed says whether the app should
-  // still start its proxy; it reads which sign-ins are Claude's, never a
-  // token. A block without `needed` (a remote pool) tells the app nothing,
-  // which it takes as needed. No network, no timer, no polling.
-  async managedProxyStatus() {
-    const need = this.proxyRoleRemote() || !this.cliproxyConfigDir ? {} : await managedProxyNeed(this);
-    const configDir = this.proxyRoleRemote() ? null : this.cliproxyConfigDir;
-    if (!configDir) {
-      return {
-        baseUrl: this.cliproxyBaseUrl,
-        configDir: null,
-        configPresent: null,
-        authDirPresent: null,
-        lastQueueContactAt: this.usageQueueLastPull?.at ?? null,
-        ...(this.managedProxyAppReport ? { appReport: this.managedProxyAppReport } : {}),
-      };
-    }
-    const exists = (target) => {
-      try {
-        return Boolean(this.cliproxyPathExists(target));
-      } catch {
-        return false;
-      }
-    };
-    return {
-      baseUrl: this.cliproxyBaseUrl,
-      configDir,
-      configPresent: exists(path.join(configDir, 'config.yaml')),
-      authDirPresent: exists(path.join(configDir, 'auth')),
-      lastQueueContactAt: this.usageQueueLastPull?.at ?? null,
-      ...need,
-      ...(this.managedProxyAppReport ? { appReport: this.managedProxyAppReport } : {}),
-    };
-  }
-
-  // Issue #520 — the app's hash→profile client-key mapping (design §2.1,
-  // decision 0036 D1). Full-state and idempotent: the app re-reports the
-  // complete mapping on every launch/handshake and the store applies it in
-  // one transaction as a replacement, so a rebuilt daemon DB or a report lost
-  // in flight self-heals instead of leaving requests unattributed.
-  //
-  // Everything crossing this boundary is treated as untrusted input even
-  // though the channel is token-gated: hashes must be 64 lowercase hex, and
-  // the hash of the empty string is refused outright because a keyless
-  // request's usage record carries `api_key: ""` (recon V1) and would
-  // otherwise attribute every unauthenticated request to a real profile.
-  reportClientKeys(input) {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
-      throw serviceError('client key report must be a JSON object', 400);
-    }
-    const generation = input.generation;
-    if (!Number.isSafeInteger(generation) || generation < 1) {
-      throw serviceError('client key report generation must be a positive integer', 400);
-    }
-    // Bounded ABOVE as well as below (CodeRabbit, PR #529). The generation is
-    // a one-way ratchet, so a single report claiming MAX_SAFE_INTEGER would
-    // persist a value no honest successor can exceed — every later report
-    // rejected as stale, forever, and the app's resync would adopt the
-    // poisoned number and make it permanent. A mutation-token holder can do
-    // worse things, but a buggy caller must not be able to brick attribution.
-    if (generation > CLIENT_KEY_REPORT_MAX_GENERATION) {
-      throw serviceError(`client key report generation exceeds ${CLIENT_KEY_REPORT_MAX_GENERATION}`, 400);
-    }
-    const rawEntries = input.entries;
-    if (!Array.isArray(rawEntries)) throw serviceError('client key report entries must be an array', 400);
-    if (rawEntries.length > CLIENT_KEY_REPORT_MAX_ENTRIES) {
-      throw serviceError(`client key report carries more than ${CLIENT_KEY_REPORT_MAX_ENTRIES} entries`, 400);
-    }
-    const entries = [];
-    const seenHashes = new Set();
-    const seenLabels = new Set();
-    for (const raw of rawEntries) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        throw serviceError('each client key entry must be a JSON object', 400);
-      }
-      const keySha256 = String(raw.key_sha256 ?? '');
-      if (!/^[0-9a-f]{64}$/.test(keySha256)) {
-        throw serviceError('client key entry hash must be 64 lowercase hex characters', 400);
-      }
-      if (keySha256 === SHA256_OF_EMPTY_STRING) {
-        throw serviceError('client key entry hash is the empty-key hash', 400);
-      }
-      if (seenHashes.has(keySha256)) throw serviceError('client key report repeats a hash', 400);
-      seenHashes.add(keySha256);
-      const rawProfileId = String(raw.profile_id ?? '');
-      const profileId = rawProfileId.trim();
-      if (!profileId || rawProfileId.length > 128 || /\p{Cc}/u.test(rawProfileId)) {
-        throw serviceError('client key entry profile_id must be a non-empty string of at most 128 characters, free of control characters', 400);
-      }
-      const profileLabel = raw.profile_label == null ? null : String(raw.profile_label);
-      if (profileLabel != null && (profileLabel.length > 128 || /\p{Cc}/u.test(profileLabel))) {
-        throw serviceError('client key entry profile_label must be at most 128 characters and free of control characters', 400);
-      }
-      // Design §2.2: receipts store the label only, so two key-enabled
-      // profiles sharing one would be indistinguishable. The app refuses this
-      // at provisioning; the daemon refuses it again rather than trusting a
-      // client to have done so.
-      //
-      // Blank labels are NOT exempt (CodeRabbit, PR #529). Two rows both
-      // labelled "" are exactly as indistinguishable on a receipt as two
-      // labelled "Work", and the app-side gate already collides them — it
-      // inserts the normalized label unconditionally. Exempting them here
-      // would have let a report the app would never build slip through the
-      // check this comment claims to make. One blank label is fine; a second
-      // is a collision.
-      const normalizedLabel = (profileLabel ?? '').trim().toLowerCase();
-      if (seenLabels.has(normalizedLabel)) {
-        throw serviceError('client key report repeats a profile label', 400);
-      }
-      seenLabels.add(normalizedLabel);
-      entries.push({ keySha256, profileId, profileLabel });
-    }
-    return this.store.replaceClientKeyMap({
-      generation,
-      entries,
-      maximumGenerationJump: CLIENT_KEY_REPORT_MAX_GENERATION_JUMP,
-    });
-  }
-
-  listPoolClientKeys() {
-    const remote = this.proxyRoleRemote();
-    if (remote) throw Object.assign(serviceError(remote.reason, 409), { code: remote.code });
-    return this.store.poolClientKeys().map(({ keySha256, ...entry }) => {
-      const provider = entry.profileSlug && this.store.getAccount(entry.profileSlug)?.provider;
-      return { ...entry, hashPrefix: keySha256.slice(0, 8), ...(provider ? { provider } : {}) };
-    });
-  }
-
-  updatePoolClientKeys(input) {
-    this.listPoolClientKeys(); // Host-only, including before validation or a write.
-    if (!isJsonObject(input) || ['add', 'revoke', 'revokeWhere'].filter((key) => Object.hasOwn(input, key)).length !== 1) {
-      throw serviceError('supply exactly one of add, revoke or revokeWhere', 400);
-    }
-    if (Object.hasOwn(input, 'revokeWhere')) {
-      const where = poolKeySelection(input.revokeWhere);
-      if (where.keySha256s.length + where.hashPrefixes.length > CLIENT_KEY_REPORT_MAX_ENTRIES) {
-        throw serviceError('pool client keys must be a bounded array', 400);
-      }
-      const candidates = this.store.poolClientKeys().filter((row) => row.machine === where.machine
-        && (!Object.hasOwn(where, 'profileSlug') || row.profileSlug === where.profileSlug));
-      const hashes = new Set(where.keySha256s);
-      const prefixes = new Set(where.hashPrefixes);
-      const seen = new Set();
-      // Check all rows, including revoked ones, before any mutation. A stale
-      // prefix must still identify exactly one row in this selection.
-      for (const row of candidates) {
-        const prefix = row.keySha256.slice(0, 8);
-        if (!prefixes.has(prefix)) continue;
-        if (seen.has(prefix)) throw serviceError(`ambiguous hash prefix ${prefix}; no rows revoked`, 409);
-        seen.add(prefix);
-      }
-      const selected = candidates.filter((row) => !row.revokedAt
-        && (hashes.has(row.keySha256) || prefixes.has(row.keySha256.slice(0, 8))));
-      const at = new Date(this.now()).toISOString();
-      for (const row of selected) this.store.revokePoolClientKey(row.keySha256, at);
-      return { keys: this.listPoolClientKeys(), revokedPrefixes: selected.map((row) => row.keySha256.slice(0, 8)) };
-    }
-    const adding = Object.hasOwn(input, 'add');
-    const items = adding ? input.add : input.revoke;
-    if (!Array.isArray(items) || items.length > CLIENT_KEY_REPORT_MAX_ENTRIES) {
-      throw serviceError('pool client keys must be a bounded array', 400);
-    }
-    // Validate the entire batch before any row changes. Neither operation
-    // admits raw keys or copies arbitrary caller fields into the store.
-    const entries = items.map(adding
-      ? (item) => poolKeyEntry(item, (id) => this.store.getAccount(id)?.provider)
-      : assertPoolKeyHash);
-    const at = new Date(this.now()).toISOString();
-    for (const entry of entries) {
-      if (adding) this.store.addPoolClientKey(entry, at);
-      else this.store.revokePoolClientKey(entry, at);
-    }
-    return { keys: this.listPoolClientKeys() };
-  }
-
-  reportManagedProxy(input) {
-    const report = managedProxyAppReport(input);
-    this.managedProxyAppReport = {
-      ...report,
-      receivedAt: new Date(this.now()).toISOString(),
-    };
-    return this.managedProxyAppReport;
-  }
-
-  // Issue #395: the queue consumer already persists per-request member,
-  // outcome, status, and time facts. Derive the live alert from that archive
-  // so daemon restarts and out-of-order archive replays cannot reset or inflate
-  // a streak. An explicitly absent/zero-weight or disabled member is benched,
-  // so a historical failure tail must not alarm for it. CodeRabbit (PR #434):
-  // membership must be CONFIRMED, not merely un-contradicted — when proxy
-  // state is unknowable (no parseable auth files) `proxyPool` is omitted and
-  // the account is benched; the alert's recorded scope is pool members only.
-  memberBlackoutStatus(accounts) {
-    const alerts = [];
-    // Issue #827: a remote Mac's request archive stopped when it went
-    // remote; its old streaks say nothing about the hub's pool now.
-    if (this.proxyRoleRemote()) return { threshold: MEMBER_BLACKOUT_FAILURE_THRESHOLD, alerts };
-    for (const account of accounts) {
-      if (!account.enabled || account.proxyPool !== 'member' || account.proxyWeight === 0) continue;
-      if (account.provider !== 'codex' || !account.codexAccountId) continue;
-      const streak = this.store.requestFailureStreak({ provider: 'codex', source: account.codexAccountId });
-      if (streak.consecutiveFailures < MEMBER_BLACKOUT_FAILURE_THRESHOLD) continue;
-      // Issue #539, additive (the #149/#174 discipline — an older daemon
-      // simply omits it): the credential this streak blames has since been
-      // signed in again, and no request has been through to prove it either
-      // way. The streak above is untouched. A NEW measured failure moves
-      // lastFailureAt past the repair and the mark disappears by arithmetic;
-      // a measured success clears the whole alert, as it always did. No
-      // timer ever changes it.
-      const repairedAt = account.proxyCredential === 'ok'
-        ? this.proxyCredentialRepairedAt(account)
-        : null;
-      const repairedPending = isLaterInstant(repairedAt, streak.lastFailureAt);
-      // Issue #572, additive (the #149/#174 discipline — an older app simply
-      // keeps the red state): overload-class failures get the honest remedy
-      // and a marker the app renders in the #539 quiet style. Evidence
-      // clearing is untouched — no timer, a routed success still clears it.
-      const transient = memberBlackoutTransientStatus(streak.statusCode);
-      alerts.push({
-        accountId: account.id,
-        provider: account.provider,
-        label: account.label,
-        ...streak,
-        ...(repairedPending ? { repairedPending: true, repairedAt } : {}),
-        ...(transient ? { transient: true } : {}),
-        remedy: transient ? MEMBER_BLACKOUT_TRANSIENT_REMEDY : MEMBER_BLACKOUT_REMEDY,
-      });
-    }
-    alerts.sort((left, right) => (
-      right.consecutiveFailures - left.consecutiveFailures
-      || left.label.localeCompare(right.label)
-    ));
-    return { threshold: MEMBER_BLACKOUT_FAILURE_THRESHOLD, alerts };
-  }
-
   providerManagementBlocked() {
     const reasons = {};
     for (const provider of ['claude', 'codex']) {
@@ -8031,17 +6454,6 @@ export class ModelDeckService {
       this.providerActivationState('claude', this.claudeActiveLink, value.accounts),
       this.providerActivationState('codex', this.codexActiveLink, value.accounts),
     ]);
-    const managedProxy = await this.managedProxyStatus();
-    // A role PUT can finish while account/activation reads are in flight.
-    // Never publish old local pool evidence as part of a remote response.
-    if (this.proxyRoleRemote()) {
-      for (const account of accounts) {
-        for (const key of ['proxyPool', 'proxyWeight', 'proxyCredential', 'proxyCredentialDetail', 'proxyRelogin']) {
-          delete account[key];
-        }
-      }
-      this.applyPoolHubFields(accounts);
-    }
     const claudeSecureStorage = this.claudeSecureStorage.value == null && claudeActivation.resolvedProfileRef
       ? { ...this.claudeSecureStorage, value: claudeActivation.resolvedProfileRef }
       : this.claudeSecureStorage;
@@ -8056,13 +6468,10 @@ export class ModelDeckService {
       managementBlocked: this.providerManagementBlocked(),
       claudeSecureStorage,
       scheduler: this.refreshSchedulerStatus(),
-      usageQueue: this.usageQueueStatus(),
       proxy: this.poolHubState(),
       warehouseIngest: this.warehouseIngestStatus(),
       daemon: this.daemonRuntimeStatus(),
       ...(this.codexProfilesMigration ? { codexProfilesMigration: this.codexProfilesMigration } : {}),
-      managedProxy,
-      memberBlackout: this.memberBlackoutStatus(accounts),
       modelDrop: this.modelDropStatus(accounts, value.usage),
       sharedScope: this.sharedScope.status(),
     };
@@ -8327,29 +6736,8 @@ export class ModelDeckService {
 
     if (provider === 'claude') {
       const profileRef = this.providerProfileRef(account);
-      // Adversarial review of #278, blocker 1: the MAPPED account decides
-      // the credential, not the shell the launch happens from. A proxied
-      // shell launching a direct account must not carry ModelDeck's proxy
-      // key into it (the key would override that profile's stored OAuth);
-      // a clean shell launching a cliproxy-routed account needs the #277
-      // key pointer or its headless children can't authenticate. The spec
-      // carries a DIRECTIVE — never a credential value: `resolve` prints
-      // specs as JSON, and the launcher resolves the pointer at spawn.
-      const { cliproxyRouted } = await this.claudeAuthOverrideState(profileRef);
-      const credential = cliproxyRouted ? 'cliproxy-pointer' : 'clear-managed';
       const pins = `CLAUDE_CONFIG_DIR=${shellQuote(profileRef)} CLAUDE_SECURESTORAGE_CONFIG_DIR=${shellQuote(profileRef)}`;
       const invocation = `${shellQuote(this.claudePath)}${extraArgs.length ? ` ${extraArgs.map(shellQuote).join(' ')}` : ''}`;
-      // The routed preview reuses the env file's exact guarded fragment
-      // (CodeRabbit, PR #301): a pasted preview run under `zsh -x` must be
-      // as trace-safe as the generated shell env, and must resolve
-      // `security` the same way.
-      // Issue #522: the preview points at the MAPPED account's own Keychain
-      // item — the same record the shell env writer reads — so a pasted
-      // preview and a fresh terminal fetch the identical key.
-      const previewService = clientKeyServiceForRecord(this.claudeClientKeyRecord(account));
-      const preview = cliproxyRouted
-        ? `cd ${shellQuote(cwd)} && ${claudeProxyPointerShellSnippet(previewService)}; ${pins} ${invocation}`
-        : `cd ${shellQuote(cwd)} && ${CLAUDE_MANAGED_KEY_UNSET_FRAGMENT}; ${pins} ${invocation}`;
       return {
         provider,
         account,
@@ -8360,12 +6748,7 @@ export class ModelDeckService {
         // Issue #66: pinned pair — see loginSpec. Resumes re-apply the same
         // env so `claude -r` finds the transcript under the same pin.
         env: { CLAUDE_CONFIG_DIR: profileRef, CLAUDE_SECURESTORAGE_CONFIG_DIR: profileRef },
-        credential,
-        // Issue #522: the launcher resolves the pointer itself at spawn, so
-        // it needs the SAME item the preview names — a directive, never a
-        // credential value. Null when the account is not cliproxy-routed.
-        keychainService: cliproxyRouted ? previewService : null,
-        preview,
+        preview: `cd ${shellQuote(cwd)} && ${CLAUDE_MANAGED_KEY_UNSET_FRAGMENT}; ${pins} ${invocation}`,
       };
     }
 

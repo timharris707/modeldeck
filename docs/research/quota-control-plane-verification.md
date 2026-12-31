@@ -1,5 +1,8 @@
 # Quota control plane — capability verification & pain-point findings
 
+_History: this describes the proxy ModelDeck had up to 1.1.31. Scripts and
+files it names may be gone; see [After the proxy](../after-the-proxy.md)._
+
 > **Dispositioned 2026-08-17:** every §6 question was ruled at the control-plane
 > grilling — see [docs/control-plane-grilling-2026-08-17.md](../control-plane-grilling-2026-08-17.md)
 > and decisions 0032–0034. This doc remains the evidence base.
@@ -45,7 +48,7 @@ identity on the safe side of the M1 state-DB-contention line.
   `input_cache_write`, `output_total`, `output_reasoning`, `total`, `machine`
   ([db.mjs:675-701](../../src/db.mjs)).
 - Queue: `GET /v0/management/usage-queue?count=500`, destructive, every 5 min,
-  daemon sole consumer (decision 0007; [usage-queue-consumer.mjs:4-45](../../src/usage-queue-consumer.mjs)).
+  daemon sole consumer (decision 0007; usage-queue-consumer.mjs:4-45).
 - Quota %: measured per provider (Claude OAuth probe; Codex app-server rate-limit
   buckets). `usage_snapshots` retained 90 days.
 - Context signal ships today over the session corpus: `avgInputTokens` +

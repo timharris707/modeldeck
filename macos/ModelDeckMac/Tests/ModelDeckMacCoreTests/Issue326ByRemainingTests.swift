@@ -332,10 +332,10 @@ struct Issue326ByRemainingTests {
 
     @Test func remainingThresholdOptionsLabelsDefaultAndPersistence() {
         #expect(DeckPopoverModel.DeckHideMode.allCases == [
-            .byAccount, .byRemaining, .byZeroWeightings,
+            .byAccount, .byRemaining,
         ])
         #expect(DeckPopoverModel.DeckHideMode.allCases.map(\.displayName) == [
-            "By subscription", "By remaining", "By zero weightings",
+            "By subscription", "By remaining",
         ])
         #expect(DeckPopoverModel.DeckRemainingThreshold.allCases == [
             .one, .five, .ten, .twentyFive, .fifty,

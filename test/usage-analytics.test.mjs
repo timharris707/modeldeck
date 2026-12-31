@@ -109,6 +109,7 @@ function normalizedRecord({
 }
 
 test('proxy pull parser maps the archive token breakdown and drops every secret-shaped field', () => {
+  assert.throws(() => parseUsagePull('[]'), /must be a JSON object/);
   const pull = parseUsagePull(JSON.stringify({
     pulled_at: '2026-08-01T17:01:00.000Z',
     usage: [proxyRecord()],
@@ -164,24 +165,6 @@ test('proxy pull parser maps the archive token breakdown and drops every secret-
   assert.equal(suppliedRawClass.userAgentClass, 'other');
   assert.equal(JSON.stringify(suppliedRawClass).includes('raw-client-detail-placeholder'), false);
   assert.throws(() => parseUsageRecord(proxyRecord({ provider: 'unsupported-placeholder' })), /provider must be claude or codex/);
-});
-
-/*
- * TRIPWIRE usage-pull-bare-array (0.4.6 go-live field find): the LIVE
- * CLIProxyAPI management endpoint answers with a bare JSON array — the
- * {usage: [...]} envelope exists only in archive files. The daemon's first
- * production pull counted malformedBodies on every tick and consumed nothing.
- * Both shapes must parse to the same batch, and an empty array is 'empty',
- * never an error.
- */
-test('TRIPWIRE usage-pull-bare-array — the live endpoint bare-array shape parses like the envelope', () => {
-  const enveloped = parseUsagePull(JSON.stringify({ usage: [proxyRecord()] }));
-  const bare = parseUsagePull(JSON.stringify([proxyRecord()]));
-  assert.equal(bare.kind, 'usage');
-  assert.deepEqual(bare.records, enveloped.records);
-  assert.deepEqual(bare.malformedRecords, []);
-
-  assert.deepEqual(parseUsagePull('[]'), { kind: 'empty', records: [] });
 });
 
 test('archive ingest counts skipped envelopes, resolves Claude accounts, and is replay-idempotent', (t) => {

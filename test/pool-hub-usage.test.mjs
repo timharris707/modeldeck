@@ -10,12 +10,13 @@
 // first test fails.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService, POOL_HUB_FRESH_MS } from '../src/service.mjs';
-import { claudeUsageTags } from '../src/pool-member-tag.mjs';
+import { claudeUsageTags, planCardTag } from '../src/pool-member-tag.mjs';
 import { buildDeck, createDeckReader, handle } from '../tools/phone-deck/server.mjs';
 
 const HUB = 'http://100.72.124.113:3871';
@@ -57,7 +58,6 @@ async function pageStatusBody(state = pageDaemonState()) {
     },
     readDirectLocal: () => directReading(),
     execFile: () => { throw new Error('a local-only page must not SSH'); },
-    readdir: async () => { throw new Error('the page must not list pool files'); },
   });
   const res = { writeHead(status) { this.status = status; }, end(body) { this.body = body; } };
   await handle({ method: 'GET', url: '/api/status', headers: { host: '100.72.124.113:3871' } }, res, reader);
@@ -87,19 +87,14 @@ function fixture(t) {
     dataDir: root, claudeProfilesDir: path.join(root, 'profiles'), codexProfilesDir: path.join(root, 'profiles'),
     claudeActiveLink: path.join(root, 'active-claude'), codexActiveLink: path.join(root, 'active-codex'),
     claudeShellEnvFile: path.join(root, 'env.sh'), zshenvPath: path.join(root, '.zshenv'),
-    cliproxyAuthDir: path.join(root, 'proxy', 'auth'), cliproxyManagementKeyPath: path.join(root, 'proxy', '.mgmt-key'),
     cliproxyBaseUrl: 'http://127.0.0.1:43279',
-    platform: 'linux', exec: unexpected('exec'), spawn: unexpected('spawn'),
+    platform: 'linux', exec: unexpected('exec'),
     fetchClaude: unexpected('fetchClaude'), fetchCodex: unexpected('fetchCodex'), fetchGrok: unexpected('fetchGrok'),
     fetcher: unexpected('fetcher'), registryFetch: unexpected('registryFetch'),
-    usageQueueFetch: unexpected('usageQueueFetch'), proxyReloginFetch: unexpected('proxyReloginFetch'),
-    usageQueueReadFile: unexpected('usageQueueReadFile'), proxyReloginReadFile: unexpected('proxyReloginReadFile'),
-    proxyAuthOpen: unexpected('proxyAuthOpen'),
     poolHubFetch: async (...args) => reply(...args),
     logPoolHub: () => {},
     listProviderProcesses: async () => [],
     now: () => now,
-    proxyReloginNow: () => now,
     setTimeout: (callback, delay) => {
       const timer = { callback, due: now + delay, unref() {} };
       timers.set(timer, timer);
@@ -127,6 +122,9 @@ function fixture(t) {
   }
   return {
     store, service, accounts, weekly, advance,
+    // Time passes with no timer firing: a sleeping Mac.
+    jump: (ms) => { now += ms; },
+    clock: () => now,
     nextRead: () => service.poolHubTimer.due - now,
     setReply: (fn) => { reply = fn; },
     goRemote: async () => { store.saveSettings({ proxyRole: 'remote', poolHubUrl: HUB }); service.startAutoRefresh(); await flush(); },
@@ -209,6 +207,127 @@ test('page numbers go away when the page is 10 minutes old, stops answering, or 
   d.setReply(async () => new Promise(() => {}));
   await d.advance(POOL_HUB_FRESH_MS);
   assert.equal((await d.weekly()).click.used, 5, 'a page silent for 10 minutes shows nothing');
+});
+
+// Pages up to 1.1.31 also send a `pool` block. This Mac no longer looks at it,
+// so nothing in it, or missing from it, may cost the page's usage numbers.
+test('TRIPWIRE old-pool-block-ignored: a page with an old, missing or malformed pool block still gives its usage', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  // A Codex account that 1.1.31 would have paired with this member.
+  const codex = d.store.saveAccount({ provider: 'codex', label: 'Codex', profileRef: path.join(os.tmpdir(), 'modeldeck-no-such-codex') });
+  d.service.codexAccountIdentifiers.set(codex.id, 'acct-1');
+  const match = createHash('sha256').update('modeldeck-pool-member-v1\ncodex\nacct-1').digest('hex').slice(0, 24);
+  const member = { provider: 'codex', match, weight: 9, fableExcluded: false, credential: 'ok', credentialDetail: null };
+  const pool = { readAt: ago(0), members: [member] };
+  let reply = status;
+  d.setReply(async () => new Response(JSON.stringify(reply)));
+  await d.goRemote();
+  const plain = await d.weekly();
+  assert.equal(plain.click.used, 40);
+  for (const old of [pool, undefined, null, 'gone', [], 7, { ...pool, readAt: 'yesterday' }, { ...pool, readAt: ago(24 * 3_600_000) },
+    { ...pool, members: null }, { ...pool, members: [{ ...member, weight: -1 }] }, { ...pool, members: [member, member] }]) {
+    // Clear the last answer first, so the numbers below can only be this one's.
+    reply = 'broken';
+    await d.advance(60_000);
+    assert.equal((await d.weekly()).click.used, 5);
+    reply = { ...status, usage: { ...status.usage, readAt: new Date(d.clock()).toISOString() }, pool: old };
+    await d.advance(60_000);
+    assert.deepEqual(await d.weekly(), plain, JSON.stringify(old));
+    assert.equal(d.service.poolHubState().hub.lastReadOk, true);
+    const { accounts } = await d.service.state();
+    assert.ok(accounts.every((account) => !Object.keys(account).some((key) => /^proxy(?:Pool|Weight|Credential|Relogin)/.test(key))));
+  }
+});
+
+test('a usage block with a bad time, too many cards or windows, or an email as a name is refused whole', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  const [card] = status.usage.accounts;
+  let usage = status.usage;
+  d.setReply(async () => new Response(JSON.stringify({ ...status, usage })));
+  await d.goRemote();
+  for (const [name, change] of [
+    ['a bad time', { readAt: 'yesterday' }],
+    ['201 cards', { accounts: Array.from({ length: 201 }, (_, i) => ({ ...card, matches: [i.toString(16).padStart(24, '0')] })) }],
+    ['13 windows', { accounts: [{ ...card, windows: Array.from({ length: 13 }, (_, i) => ({ ...card.windows[0], scope: `window ${i}` })) }] }],
+    ['an email as a name', { accounts: [{ ...card, label: 'boss@example.invalid' }] }],
+  ]) {
+    usage = status.usage;
+    await d.advance(60_000);
+    assert.equal((await d.weekly()).click.used, 40, `before ${name}`);
+    usage = { ...status.usage, ...change };
+    await d.advance(60_000);
+    assert.equal(d.service.poolHubStatus.lastFailedAt, new Date(d.clock()).toISOString(), name);
+    assert.equal(d.service.poolHubUsage, null, name);
+    assert.equal((await d.weekly()).click.used, 5, name);
+  }
+});
+
+test('a page reading more than 5 minutes ahead never replaces this Mac\'s own row', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  let ahead;
+  d.setReply(async () => new Response(JSON.stringify({ ...status, usage: { ...status.usage, accounts: status.usage.accounts.map((card) => ({
+    ...card, windows: card.windows.map((w) => ({ ...w, observedAt: new Date(d.clock() + ahead).toISOString() })) })) } })));
+  ahead = 5 * 60_000;
+  await d.goRemote();
+  assert.equal((await d.weekly()).click.used, 40, '5 minutes ahead is a clock difference');
+  ahead += 1;
+  await d.advance(60_000);
+  assert.equal(d.service.poolHubState().hub.lastReadOk, true);
+  assert.equal((await d.weekly()).click.used, 5);
+});
+
+// TRIPWIRE page-tags-never-change: a page and a daemon of different versions
+// must hash alike. The values were computed with 1.1.31, not with this code.
+test('TRIPWIRE page-tags-never-change: the tags are the ones 1.1.31 computes', () => {
+  assert.deepEqual(claudeUsageTags('a@example.invalid', 'u-1'), ['1558af94031bc2f3f671e272', 'd7fc0ffe1b97e6ce36ea3e13']);
+  assert.deepEqual(claudeUsageTags('a@example.invalid', 'u-1', 'o-1'), ['a78d2928518da1c9d0c9da6f']);
+  assert.equal(planCardTag('codex', 'x'), 'c234d56f8c5c33712d65343d');
+});
+
+test('page numbers go away when the page could not read its own machines', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  await d.goRemote();
+  assert.equal((await d.weekly()).click.used, 40);
+  d.setReply(async () => new Response(JSON.stringify({ ...status, sources: status.sources.map((source) => ({ ...source, ok: false })) })));
+  await d.advance(60_000);
+  assert.equal(d.service.poolHubState().hub.lastReadOk, false);
+  assert.equal((await d.weekly()).click.used, 5);
+});
+
+test('the page\'s own record counts for 10 minutes by its time, and never longer than 10 minutes from arrival', async (t) => {
+  const d = fixture(t);
+  const status = JSON.parse(await pageStatusBody());
+  let age = 0;
+  d.setReply(async () => new Response(JSON.stringify({ ...status, usage: { ...status.usage, readAt: new Date(d.clock() - age).toISOString() } })));
+  await d.goRemote();
+  for (const [next, used] of [[POOL_HUB_FRESH_MS - 1, 40], [POOL_HUB_FRESH_MS, 5], [0, 40]]) {
+    age = next;
+    await d.advance(60_000);
+    assert.equal((await d.weekly()).click.used, used, `a record ${next} ms old`);
+  }
+  // A page clock a day ahead: shown now, but not kept alive by it.
+  age = -24 * 3_600_000;
+  await d.advance(60_000);
+  assert.equal((await d.weekly()).click.used, 40);
+  // Asleep: no timer fires, and the read a state call starts never answers.
+  d.setReply(() => new Promise(() => {}));
+  d.jump(POOL_HUB_FRESH_MS - 1);
+  assert.equal((await d.weekly()).click.used, 40);
+  d.jump(1);
+  assert.equal((await d.weekly()).click.used, 5);
+});
+
+test('a Mac switched back to its own numbers never shows a page record left over', async (t) => {
+  const d = fixture(t);
+  await d.goRemote();
+  assert.equal((await d.weekly()).click.used, 40);
+  d.store.saveSettings({ proxyRole: 'host' });
+  assert.equal((await d.weekly()).click.used, 5);
+  assert.deepEqual((await d.service.state()).pageCards, []);
 });
 
 test('a page without a usage block, a malformed one, or a tag two cards share pairs nothing', async (t) => {

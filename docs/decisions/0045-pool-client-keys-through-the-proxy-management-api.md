@@ -3,7 +3,7 @@
 - Date: 2026-10-30
 - Links: issue #786, #783, decision 0036, docs/keys-with-riders-design.md §2.1, §2.6
 - Status: recorded by the implementing session; Tim may overrule
-- Replaced in part by 0047 (2026-12-29): keys are for Codex only; no Claude, T3 or per-machine keys are added
+- Ended by 0048 (2026-12-29): ModelDeck makes no proxy keys, and the script named here is gone. [After the proxy](../after-the-proxy.md) says how to take old ones back
 
 Once one Mac hosts the only CLIProxyAPI pool (#783), every other machine's Claude
 profiles need a client key that pool accepts. Decision 0036 has the app mint

@@ -12,14 +12,13 @@ import {
 } from './model.js';
 import { cacheHealth, movers, formatMultiple } from './detectors.js';
 import {
-  formatDayShort, formatHourShort, formatMoney, formatPercent, formatSubs,
-  formatTokens, formatClock, formatCount, moneyPlaces, plural,
+  formatDayShort, formatHourShort, formatPercent, formatSubs,
+  formatTokens, formatClock, formatCount, plural, SUBS_PLACES,
 } from './format.js';
 
 const SERIES_MODES = [
   { value: 'provider', label: 'Provider' },
   { value: 'project', label: 'Project' },
-  { value: 'model', label: 'Model' },
 ];
 
 /*
@@ -87,8 +86,8 @@ const BLOCK_DIMENSION_VALUES = BLOCK_DIMENSIONS.map((entry) => entry.value);
 const DIMENSION_NOUN = { projects: 'project', accounts: 'subscription', providers: 'provider' };
 const DIMENSION_WHY = {
   projects: 'Blocks are sized by the figure shown on them. Project figures are the pool\'s measured burn apportioned by weighted token flow — they always sum to the measured total, including the untraceable remainder. Anything too small to draw at label size folds into one block rather than rendering half a label.',
-  accounts: 'Blocks are sized by the figure shown on them. A subscription\'s burn is measured directly on that subscription\'s own usage levels; its $-equivalent is its provider\'s measured cost in the share of that provider\'s measured tokens the subscription sent. Either way the blocks sum to the same section total the other dimensions do.',
-  providers: 'Blocks are sized by the figure shown on them. Provider figures are measured directly — the pool\'s burn on that provider\'s subscriptions, or the warehouse\'s priced tokens on that provider — and every provider the data carries gets a block. They sum to the same section total the other dimensions do.',
+  accounts: 'Blocks are sized by the figure shown on them. A subscription\'s burn is measured directly on that subscription\'s own usage levels. The blocks sum to the same section total the other dimensions do.',
+  providers: 'Blocks are sized by the figure shown on them. Provider figures are measured directly — the pool\'s burn on that provider\'s subscriptions — and every provider the data carries gets a block. They sum to the same section total the other dimensions do.',
 };
 // No drill exists below these two yet, so their blocks are INERT and say why
 // rather than opening something that is not the level they name (#409).
@@ -209,7 +208,7 @@ function ExhaustionForecast({ report }) {
   );
 }
 
-export default function Overview({ model, lens, selection, onSelect, onOpenProject }) {
+export default function Overview({ model, selection, onSelect, onOpenProject }) {
   const [mode, setMode] = useState('provider');
   const [chartStyle, setChartStyle] = usePersisted(STYLE_KEY, 'bars', ['bars', 'area']);
   const [expandMore, setExpandMore] = useState(false);
@@ -220,17 +219,16 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
   );
   const [mapRef, mapSize] = useElementSize({ width: 1040, height: TREEMAP_HEIGHT });
 
-  useEffect(() => { setExpandMore(false); }, [model.rangeKey, model.scope, selection, lens, dimension]);
+  useEffect(() => { setExpandMore(false); }, [model.rangeKey, model.scope, selection, dimension]);
 
-  const isCost = lens === 'cost';
   const buckets = model.buckets;
 
-  // ---- project values, in the current lens unit, per bucket -----------------
+  // ---- project values, per bucket --------------------------------------------
   // Chart and treemap read the SAME derivation, so the number under the cursor
   // is by construction the number the block is sized by — and the DRILL reads it
   // too (model.js projectValueSeries), so opening a block cannot change its
   // figure.
-  const projectValues = useMemo(() => projectValueSeries(model, isCost), [model, isCost]);
+  const projectValues = useMemo(() => projectValueSeries(model), [model]);
 
   // ---- treemap items, rescoped live by the chart selection ------------------
   const scoped = useMemo(() => {
@@ -262,13 +260,6 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
     return Math.round(total * 100) / 100;
   }, [projectValues]);
 
-  // Display precision is chosen once for the whole set, then every member is
-  // re-rounded with largest-remainder AT that precision — so the labels a
-  // reader adds up sum to the label on the total, not just the maths behind it.
-  const places = isCost ? moneyPlaces(scoped.total) : 2;
-  const money = (value) => formatMoney(value, places);
-  const heroPlaces = isCost ? moneyPlaces(heroValue) : 2;
-
   // ---- cache health, per project, over the whole range ----------------------
   // The rate is a property of how the project's requests are shaped, not of the
   // slice, so it is computed on the range totals and does not move when the
@@ -281,8 +272,8 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
 
   // The non-project dimensions, partitioning the SAME per-bucket totals.
   const alternate = useMemo(
-    () => (dimension === 'projects' ? null : dimensionSeries(model, isCost, dimension)),
-    [model, isCost, dimension],
+    () => (dimension === 'projects' ? null : dimensionSeries(model, dimension)),
+    [model, dimension],
   );
 
   // ---- the treemap: fold anything that cannot be drawn legibly --------------
@@ -342,8 +333,8 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
     const values = folded.kept.map((item) => item.value);
     const hiddenValue = folded.hidden.reduce((sum, item) => sum + item.value, 0);
     if (hiddenValue > 0) values.push(hiddenValue);
-    return allocateRounded(values, scoped.total, places);
-  }, [folded, scoped.total, places]);
+    return allocateRounded(values, scoped.total, SUBS_PLACES);
+  }, [folded, scoped.total]);
 
   const totalShown = mapShown.reduce((sum, value) => sum + value, 0);
   const morePrinted = folded.hidden.length ? mapShown[mapShown.length - 1] : 0;
@@ -352,7 +343,7 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
     const health = item.entry ? cacheByKey.get(item.entry.key) : null;
     return {
       ...item,
-      valueLabel: isCost ? money(printed) : formatSubs(printed),
+      valueLabel: formatSubs(printed),
       subLabel: (item.tokens ? formatTokens(item.tokens) + ' tokens · ' : '')
         + formatPercent(printed, totalShown),
       marks: item.marks || (item.entry ? <ProviderMarksFor entry={item.entry} /> : null),
@@ -377,7 +368,7 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
         key: '__more',
         name: '+' + folded.hidden.length + ' more',
         value: folded.hidden.reduce((sum, item) => sum + item.value, 0),
-        valueLabel: isCost ? money(morePrinted) : formatSubs(morePrinted),
+        valueLabel: formatSubs(morePrinted),
         subLabel: formatPercent(morePrinted, totalShown) + ' · click to open',
         color: NEUTRAL,
         more: true,
@@ -385,7 +376,7 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
       });
     }
     return items;
-  }, [folded, mapShown, morePrinted, totalShown, isCost, places, cacheByKey]);
+  }, [folded, mapShown, morePrinted, totalShown, cacheByKey]);
 
   // The folded set, opened.
   //
@@ -397,9 +388,9 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
   // against the whole map so the two views are directly comparable.
   const moreItems = useMemo(() => {
     if (!folded.hidden.length) return [];
-    const shown = allocateRounded(folded.hidden.map((item) => item.value), morePrinted, places);
+    const shown = allocateRounded(folded.hidden.map((item) => item.value), morePrinted, SUBS_PLACES);
     return folded.hidden.map((item, index) => decorate(item, shown[index]));
-  }, [folded, morePrinted, places, isCost, totalShown, cacheByKey]);
+  }, [folded, morePrinted, totalShown, cacheByKey]);
 
   // ---- movers ---------------------------------------------------------------
   const sliceDays = useMemo(() => {
@@ -415,81 +406,44 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
   const chart = useMemo(() => {
     if (mode === 'provider') {
       const names = model.scope ? [model.scope] : PROVIDER_STACK_ORDER;
-      const source = isCost ? model.cost.byProviderBucket : model.pool.byProviderBucket;
       const series = names.map((name) => ({
         key: name,
         label: PROVIDER_LABEL[name] || name,
         color: providerColor(name),
         mark: <ProviderMark provider={name} size={12} />,
       }));
-      const values = new Map(names.map((name) => [name, source.get(name) || new Map()]));
+      const values = new Map(names.map((name) => [name, model.pool.byProviderBucket.get(name) || new Map()]));
       return { series, values };
     }
-    if (mode === 'project') {
-      const top = scoped.rows.slice(0, TOP_PROJECTS);
-      const rest = scoped.rows.slice(TOP_PROJECTS);
-      const series = top.map((row) => ({
-        key: row.entry.key, label: row.entry.name, color: colorFor(row.entry),
-        mark: <ProviderMarksFor entry={row.entry} size={11} />,
-      }));
-      const values = new Map(top.map((row) => [row.entry.key, projectValues.get(row.entry.key)]));
-      if (rest.length) {
-        const merged = new Map();
-        for (const row of rest) {
-          for (const [bucket, value] of projectValues.get(row.entry.key) || []) {
-            merged.set(bucket, (merged.get(bucket) || 0) + value);
-          }
-        }
-        series.push({ key: '__other', label: 'Other (' + rest.length + ')', color: NEUTRAL });
-        values.set('__other', merged);
-      }
-      const untracedMap = new Map();
-      for (const key of ['__untraced', UNATTRIBUTED]) {
-        for (const [bucket, value] of projectValues.get(key) || []) {
-          untracedMap.set(bucket, (untracedMap.get(bucket) || 0) + value);
+    const top = scoped.rows.slice(0, TOP_PROJECTS);
+    const rest = scoped.rows.slice(TOP_PROJECTS);
+    const series = top.map((row) => ({
+      key: row.entry.key, label: row.entry.name, color: colorFor(row.entry),
+      mark: <ProviderMarksFor entry={row.entry} size={11} />,
+    }));
+    const values = new Map(top.map((row) => [row.entry.key, projectValues.get(row.entry.key)]));
+    if (rest.length) {
+      const merged = new Map();
+      for (const row of rest) {
+        for (const [bucket, value] of projectValues.get(row.entry.key) || []) {
+          merged.set(bucket, (merged.get(bucket) || 0) + value);
         }
       }
-      if (untracedMap.size) {
-        series.push({ key: '__untr', label: 'Not traceable', color: NEUTRAL });
-        values.set('__untr', untracedMap);
-      }
-      return { series, values };
+      series.push({ key: '__other', label: 'Other (' + rest.length + ')', color: NEUTRAL });
+      values.set('__other', merged);
     }
-    // by model — straight off the measured per-model-per-bucket table.
-    //
-    // The table holds one row per PROVIDER × model (loadCost asks each provider
-    // for its own model list), and the same id can appear under both — an
-    // unnamed model, or a model served through either surface. So the series key
-    // is provider-qualified: keyed on the id alone, the second row would
-    // overwrite the first one's values and draw an empty band under a duplicate
-    // React key. The label stays the model's own name; the provider mark beside
-    // it is what tells the two apart.
-    const series = [];
-    const values = new Map();
-    model.cost.models.slice(0, 8).forEach((row, index) => {
-      const key = row.provider + ':' + row.model;
-      const map = new Map();
-      for (const bucket of buckets) {
-        if (isCost) {
-          const value = row.byBucket.get(bucket) || 0;
-          if (value > 0) map.set(bucket, value);
-        } else {
-          // Subscription burn is measured on the pool, not per model — the
-          // model's measured token share of the bucket apportions it.
-          const tokens = row.tokensByBucket.get(bucket) || 0;
-          const measured = model.cost.tokensByBucket.get(bucket) || 0;
-          const poolBurn = model.pool.byBucket.get(bucket) || 0;
-          if (tokens > 0 && measured > 0) map.set(bucket, poolBurn * (tokens / measured));
-        }
+    const untracedMap = new Map();
+    for (const key of ['__untraced', UNATTRIBUTED]) {
+      for (const [bucket, value] of projectValues.get(key) || []) {
+        untracedMap.set(bucket, (untracedMap.get(bucket) || 0) + value);
       }
-      series.push({
-        key, label: row.model, color: slotColor(index),
-        mark: <ProviderMark provider={row.provider} size={11} />,
-      });
-      values.set(key, map);
-    });
+    }
+    if (untracedMap.size) {
+      series.push({ key: '__untr', label: 'Not traceable', color: NEUTRAL });
+      values.set('__untr', untracedMap);
+    }
     return { series, values };
-  }, [mode, model, isCost, scoped, projectValues, buckets]);
+  }, [mode, model, scoped, projectValues, buckets]);
 
   // ---- headline -------------------------------------------------------------
   const windows = model.pool.windows.filter((entry) => entry.binding);
@@ -507,11 +461,11 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
   const peak = useMemo(() => {
     let best = null;
     for (const bucket of buckets) {
-      const value = isCost ? (model.cost.byBucket.get(bucket) || 0) : (model.pool.byBucket.get(bucket) || 0);
+      const value = model.pool.byBucket.get(bucket) || 0;
       if (!best || value > best.value) best = { bucket, value };
     }
     return best;
-  }, [buckets, model, isCost]);
+  }, [buckets, model]);
 
   const label = model.resolution === 'hour' ? formatHourShort : formatDayShort;
   const sliceLabel = selection
@@ -522,18 +476,14 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
     <>
       <section className="hero">
         <div className="hero-main">
-          <div className="hero-label">{isCost ? 'API-$ equivalent' : 'Burned this range'}</div>
+          <div className="hero-label">Burned this range</div>
           <div className="hero-figure">
-            {isCost ? formatMoney(heroValue, heroPlaces) + '*' : formatSubs(heroValue)}
-            {!isCost ? <span className="hero-unit">weekly subscriptions</span> : null}
+            {formatSubs(heroValue)}
+            <span className="hero-unit">weekly subscriptions</span>
           </div>
           <div className="hero-sub">
-            {isCost
-              ? '* if billed at full API rate'
-              : formatSubs(heroValue / rangeDays) + ' per day'}
-            <Why text={isCost
-              ? 'Priced from measured provider-truth tokens only, at the pinned LiteLLM API rate list. You are not billed this — it is what the same tokens would cost on the API.'
-              : 'Measured on the provider\'s own usage levels across the pool: the sum of the rises in percent-used, so a reset counts the fresh burn after it rather than a negative.'} />
+            {formatSubs(heroValue / rangeDays)} per day
+            <Why text="Measured on the provider's own usage levels across the pool: the sum of the rises in percent-used, so a reset counts the fresh burn after it rather than a negative." />
           </div>
         </div>
 
@@ -554,12 +504,12 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
         <div className="stats">
           <div className="stat">
             <div className="stat-label">Peak {model.resolution === 'hour' ? 'hour' : 'day'}</div>
-            <div className="stat-value">{peak ? (isCost ? money(peak.value) : formatSubs(peak.value)) : '—'}</div>
+            <div className="stat-value">{peak ? formatSubs(peak.value) : '—'}</div>
             <div className="stat-detail">{peak ? label(peak.bucket) : ''}</div>
           </div>
           <div className="stat">
             <div className="stat-label">Not traceable</div>
-            <div className="stat-value">{isCost ? money(scoped.untraced) : formatSubs(scoped.untraced)}</div>
+            <div className="stat-value">{formatSubs(scoped.untraced)}</div>
             <div className="stat-detail">
               {model.pool.untracedHours} {model.pool.untracedHours === 1 ? 'hour' : 'hours'} with no session
               <Why text="Burn measured on the pool during hours when no ingested session was running anywhere — other machines, or surfaces that write no local transcript." />
@@ -581,7 +531,7 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
       <section className="card">
         <div className="card-head">
           <h2 className="card-title">
-            {model.resolution === 'hour' ? 'Hourly' : 'Daily'} {isCost ? 'API-$ equivalent' : 'subscription burn'}
+            {model.resolution === 'hour' ? 'Hourly' : 'Daily'} subscription burn
           </h2>
           <Segmented options={SERIES_MODES} value={mode} onChange={setMode} label="Chart series" />
           <Segmented
@@ -596,9 +546,9 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
             <span className="card-note">
               {sliceLabel}
               {' · '}
-              {isCost ? money(scoped.total) : formatSubs(scoped.total)}
+              {formatSubs(scoped.total)}
               {' of '}
-              {isCost ? formatMoney(heroValue, heroPlaces) : formatSubs(heroValue)}
+              {formatSubs(heroValue)}
             </span>
           ) : null}
         </div>
@@ -607,7 +557,6 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
           buckets={buckets}
           series={chart.series}
           values={chart.values}
-          unit={isCost ? 'cost' : 'subs'}
           resolution={model.resolution}
           selection={selection}
           onSelect={onSelect}
@@ -630,7 +579,7 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
           <span className="card-note">
             {selection ? 'scoped to ' + sliceLabel : 'full range'}
             {' · '}
-            {isCost ? money(scoped.total) : formatSubs(scoped.total) + ' subscriptions'}
+            {formatSubs(scoped.total)} subscriptions
           </span>
           <span className="spacer" />
           {expandMore ? (
@@ -645,7 +594,7 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
               style={{ cursor: 'pointer', background: 'none' }}
               onClick={() => setExpandMore(true)}
             >
-              +{folded.hidden.length} more · {isCost ? money(morePrinted) : formatSubs(morePrinted)}
+              +{folded.hidden.length} more · {formatSubs(morePrinted)}
               {' · '}{formatPercent(morePrinted, totalShown)}
             </button>
           ) : null}
@@ -659,7 +608,6 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
           <FoldedList
             items={moreItems}
             total={morePrinted}
-            isCost={isCost}
             noun={DIMENSION_NOUN[dimension]}
             onOpen={(item) => item.entry && onOpenProject(item.entry.key)}
           />
@@ -681,7 +629,6 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
       {/* Charter decision 2: per-account headroom is NOT on the landing. The
           availability verdict above carries the pool question, and which
           account is nearly out is a detail page (Detail views → Headroom). */}
-      {isCost ? <ModelTable model={model} selection={selection} /> : null}
     </>
   );
 }
@@ -691,13 +638,13 @@ export default function Overview({ model, lens, selection, onSelect, onOpenProje
  * which is the whole reason these rows were not blocks — and the values are the
  * ones re-rounded to the "+N more" figure, so the list sums to it exactly.
  */
-export function FoldedList({ items, total, isCost, onOpen, noun = 'project' }) {
+export function FoldedList({ items, total, onOpen, noun = 'project' }) {
   const max = items.reduce((peak, item) => Math.max(peak, item.value), 0);
   return (
     <div className="bars folded">
       <div className="card-note" style={{ marginBottom: 4 }}>
         {plural(items.length, noun)} too small to draw at label size ·{' '}
-        {isCost ? formatMoney(total, moneyPlaces(total)) : formatSubs(total)} together
+        {formatSubs(total)} together
       </div>
       {items.map((item) => (
         <button
@@ -788,7 +735,7 @@ function MoversStrip({ rows, baseline, onOpen }) {
       <Why text={'Token pace in the selected slice against the same project\'s token pace over the '
         + baseline.days + ' days before it (' + window + '), averaged over every elapsed day in that '
         + 'window — not only the days it ran. Projects below 1% of the slice are left out. '
-        + 'This is a ratio of like to like; it is not a subscriptions or dollar figure.'
+        + 'This is a ratio of like to like; it is not a subscriptions figure.'
         + (baseline.clamped
           ? ' The window asked for ' + baseline.windowDays + ' days from ' + formatDayShort(baseline.windowFirstDay)
             + ', but continuous ingestion only starts ' + formatDayShort(baseline.firstDay)
@@ -796,75 +743,5 @@ function MoversStrip({ rows, baseline, onOpen }) {
             + ' measured against days nothing was recorded.'
           : '')} />
     </div>
-  );
-}
-
-/** Per-model $-equivalents, T3-style: cost, share, tokens, provider. */
-function ModelTable({ model, selection }) {
-  const pending = false;
-  // No refetch: the table is a sum of the same per-model-per-bucket table the
-  // chart and the blocks read, restricted to the selected buckets. That is what
-  // makes a selected day's model rows add up to the selected day's blocks.
-  const rows = useMemo(() => model.cost.models
-    .map((row) => {
-      let usd = 0;
-      let tokens = 0;
-      for (const [bucket, value] of row.byBucket) {
-        if (selection && (bucket < selection.from || bucket > selection.to)) continue;
-        usd += value;
-        tokens += row.tokensByBucket.get(bucket) || 0;
-      }
-      return { ...row, usd, tokens };
-    })
-    .filter((row) => row.usd > 0 || row.tokens > 0)
-    .sort((a, b) => b.usd - a.usd || b.tokens - a.tokens), [model, selection]);
-
-  const exact = rows.reduce((sum, row) => sum + row.usd, 0);
-  // Same rule as the blocks: pick the precision once, then round every row to
-  // it with largest remainder so the column adds up to the printed total.
-  const places = moneyPlaces(exact);
-  const shown = allocateRounded(rows.map((row) => row.usd), Math.round(exact * Math.pow(10, places)) / Math.pow(10, places), places);
-  const total = shown.reduce((sum, value) => sum + value, 0);
-  return (
-    <section className={'card' + (pending ? ' loading' : '')}>
-      <div className="card-head">
-        <h2 className="card-title">
-          By model
-          <Why text="Priced from measured provider-truth tokens at the pinned LiteLLM rate list. Rows marked ≈ are priced through the nearest sibling model because the exact id is not in the rate list." />
-        </h2>
-        <span className="card-note">{formatMoney(total, places)}* total</span>
-      </div>
-      <table className="data">
-        <thead>
-          <tr>
-            <th>Model</th>
-            <th className="num">$ equivalent</th>
-            <th className="num">Share</th>
-            <th className="num">Tokens</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.length === 0 ? (
-            <tr><td colSpan={4} className="empty">No measured activity in this slice.</td></tr>
-          ) : rows.map((row, index) => (
-            <tr key={row.provider + ':' + row.model}>
-              <td>
-                <span className="cell-key">
-                  <span className="cell-swatch" style={{ background: slotColor(index < 8 ? index : -1) }} aria-hidden />
-                  <span className="pmark-slot" style={{ color: providerColor(row.provider) }}>
-                    <ProviderMark provider={row.provider} size={12} title={row.provider === 'codex' ? 'OpenAI' : 'Anthropic'} />
-                  </span>
-                  {row.model}
-                  {row.via ? <span className="chip" title={'priced as ' + row.via}>≈</span> : null}
-                </span>
-              </td>
-              <td className="num">{formatMoney(shown[index], places)}</td>
-              <td className="num muted">{formatPercent(shown[index], total)}</td>
-              <td className="num muted">{formatTokens(row.tokens)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </section>
   );
 }

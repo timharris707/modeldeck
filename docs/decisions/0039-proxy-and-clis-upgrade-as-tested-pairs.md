@@ -3,7 +3,7 @@
 - Date: 2026-09-01
 - Status: ratified — Tim approved all five measures in session
 - Links: docs/live-proxy-ops.md, docs/RELEASE.md (upstream watch), scripts/version-skew-check.mjs
-- Replaced in part by 0047 (2026-12-29): Claude Code no longer depends on the proxy; the pairing stays for Codex
+- Ended by 0048 (2026-12-29): there is no proxy to pair the CLIs with. The runbook and scripts named here are gone
 
 On 2026-09-01 two failures landed at once: Codex broke because the Homebrew
 Codex CLI moved to 0.147.0 while the live CLIProxyAPI binary stood still, and

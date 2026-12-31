@@ -8,8 +8,8 @@ import {
   allocateRounded, boundsForSelection, bucketsIn, foldCwd, projectValueSeries, sumOver,
 } from './model.js';
 import {
-  formatClock, formatDayShort, formatHourShort, formatMoney, formatPercent,
-  formatSubs, formatTokens, moneyPlaces, plural,
+  formatClock, formatDayShort, formatHourShort, formatPercent,
+  formatSubs, formatTokens, plural, SUBS_PLACES,
 } from './format.js';
 
 /*
@@ -34,8 +34,7 @@ import {
  *                 question ("which session anywhere burned most") and it hands
  *                 the reader back to the project path on click.
  *
- * FILTERS CARRY (#371). Range, provider scope and the unit lens are App state
- * and survive every navigation untouched. The two positional filters — the
+ * FILTERS CARRY (#371). Range and provider scope are App state and survive every navigation untouched. The two positional filters — the
  * chart's time selection and the project — ride the route, so they arrive here
  * from the landing or the drill and go back out with the browser's own back
  * button. Changing the project here changes the route, which is why the drill
@@ -94,12 +93,11 @@ export function detailLabel(value) {
   return entry ? entry.label : DETAIL_VIEWS[0].label;
 }
 
-export default function Detail({ model, route, go, lens }) {
+export default function Detail({ model, route, go }) {
   const view = DETAIL_VIEWS.some((entry) => entry.value === route.detail)
     ? route.detail : DEFAULT_DETAIL;
   const selection = route.selection || null;
   const projectKey = route.projectKey || '';
-  const isCost = lens === 'cost';
 
   const setView = (next) => go({ ...route, detail: next }, { push: false });
   const setProject = (key) => {
@@ -151,7 +149,6 @@ export default function Detail({ model, route, go, lens }) {
           model={model}
           selection={selection}
           projectKey={projectKey}
-          isCost={isCost}
         />
       ) : null}
       {view === 'sessions' ? (
@@ -607,16 +604,15 @@ function Timeline({ model, selection }) {
 /**
  * MODEL × EFFORT (issue #371), with the project filter the view was missing.
  *
- * The matrix reads the SESSION corpus (/api/usage/model-effort), not the proxy
- * warehouse's model_effort grouping — the warehouse records no project, so a
- * project filter cannot be honoured there at all. Reading the corpus is also
+ * The matrix reads the SESSION corpus (/api/usage/model-effort), which records
+ * the project, so the project filter can be honoured. Reading the corpus is also
  * what lets the cells partition the SAME figure the level above printed: the
  * project's subscriptions, or the pool's, apportioned by each cell's measured
  * token share in one largest-remainder pass over the whole matrix. Row totals
  * and column totals are then sums of printed cells, so every direction a reader
  * adds them up in agrees.
  */
-function ModelEffort({ model, selection, projectKey, isCost }) {
+function ModelEffort({ model, selection, projectKey }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const bounds = useMemo(() => boundsForSelection(model, selection), [model, selection]);
@@ -633,7 +629,7 @@ function ModelEffort({ model, selection, projectKey, isCost }) {
     return () => { cancelled = true; };
   }, [bounds, model.scope, projectKey]);
 
-  const projectValues = useMemo(() => projectValueSeries(model, isCost), [model, isCost]);
+  const projectValues = useMemo(() => projectValueSeries(model), [model]);
   const target = useMemo(() => {
     if (projectKey) return sumOver(projectValues.get(projectKey), model.buckets, selection);
     let sum = 0;
@@ -641,10 +637,7 @@ function ModelEffort({ model, selection, projectKey, isCost }) {
     return sum;
   }, [projectValues, model.buckets, selection, projectKey]);
 
-  const places = isCost ? moneyPlaces(target) : 2;
-  const factor = Math.pow(10, places);
-  const printed = Math.round(target * factor) / factor;
-  const show = (value) => (isCost ? formatMoney(value, places) : formatSubs(value));
+  const printed = Math.round(target * 100) / 100;
 
   const cells = (data && data.cells) || [];
   const tokenTotal = cells.reduce((sum, cell) => sum + cell.totalTokens, 0);
@@ -652,8 +645,8 @@ function ModelEffort({ model, selection, projectKey, isCost }) {
   const values = useMemo(() => allocateRounded(
     cells.map((cell) => (tokenTotal ? printed * (cell.totalTokens / tokenTotal) : 0)),
     printed,
-    places,
-  ), [cells, tokenTotal, printed, places]);
+    SUBS_PLACES,
+  ), [cells, tokenTotal, printed]);
 
   const efforts = useMemo(() => {
     const names = new Set(cells.map((cell) => cell.effort || NO_EFFORT));
@@ -718,8 +711,7 @@ function ModelEffort({ model, selection, projectKey, isCost }) {
             + 'such rather than folded into a bucket no request was made under.'} />
         </h2>
         <span className="card-note">
-          {show(grand)}
-          {isCost ? '*' : ' subscriptions'}
+          {formatSubs(grand)} subscriptions
           {' · '}
           {formatTokens(tokenTotal)} tokens
           {projectKey ? ' · one project' : ' · all projects'}
@@ -755,10 +747,10 @@ function ModelEffort({ model, selection, projectKey, isCost }) {
               </td>
               {efforts.map((effort) => (
                 <td key={effort} className="num">
-                  {row.byEffort.has(effort) ? show(row.byEffort.get(effort)) : <span className="muted">—</span>}
+                  {row.byEffort.has(effort) ? formatSubs(row.byEffort.get(effort)) : <span className="muted">—</span>}
                 </td>
               ))}
-              <td className="num">{show(row.value)}</td>
+              <td className="num">{formatSubs(row.value)}</td>
               <td className="num muted">{formatTokens(row.tokens)}</td>
             </tr>
           ))}
@@ -768,9 +760,9 @@ function ModelEffort({ model, selection, projectKey, isCost }) {
             <tr>
               <th scope="row">All models</th>
               {columnTotals.map((value, index) => (
-                <td key={efforts[index]} className="num">{show(value)}</td>
+                <td key={efforts[index]} className="num">{formatSubs(value)}</td>
               ))}
-              <td className="num">{show(grand)}</td>
+              <td className="num">{formatSubs(grand)}</td>
               <td className="num muted">{formatTokens(tokenTotal)}</td>
             </tr>
           </tfoot>

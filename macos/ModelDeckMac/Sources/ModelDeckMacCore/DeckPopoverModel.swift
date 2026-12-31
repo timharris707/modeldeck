@@ -502,56 +502,15 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// two-position switch Tim asked for while a fresh install's default
     /// headline is untouched.
     ///
-    /// Motivation: the proxy's Fable/non-Fable split routing keeps accounts
-    /// serving Sonnet/Opus on their general weekly quota after their Fable
-    /// weekly is spent — capacity the all-Fable deck rendered invisible.
+    /// Motivation: an account whose Fable weekly is spent still serves
+    /// Sonnet/Opus on its general weekly quota — capacity the all-Fable deck
+    /// rendered invisible.
     /// Same guard rails as the model-window preference: Claude only, and a
     /// row with no measurable general weekly keeps today's pick, because no
     /// view preference may hide the only data a card has.
     public var prefersGeneralWeeklyHeadline: Bool
 
     public var id: String { account.id }
-
-    /// The ⑂ badge: the proxy's routing weight for this account.
-    public struct ProxyWeightPresentation: Equatable, Sendable {
-        /// The number the badge renders.
-        public var weight: Int
-        /// Issue #279: true when a real pool exists on this machine and the
-        /// daemon says this account is NOT in it (`proxyPool: "absent"`).
-        /// The badge then renders the branch glyph with no number and the
-        /// "Not in the proxy pool" tooltip — quiet ambient context; the
-        /// join action lives in Settings → Accounts, never on the deck.
-        public var absentFromPool: Bool
-
-        public init(weight: Int, absentFromPool: Bool = false) {
-            self.weight = weight
-            self.absentFromPool = absentFromPool
-        }
-    }
-
-    /// Decision 0047: set by the deck while ModelDeck's own proxy is not running
-    /// and won't be started (`ManagedProxyModel.Phase.notNeeded`). There is then
-    /// no pool to be outside of, so neither the badge nor VoiceOver says so.
-    public var proxyNotNeeded = false
-
-    public func with(proxyNotNeeded: Bool) -> DeckAccountRow {
-        var row = self
-        row.proxyNotNeeded = proxyNotNeeded
-        return row
-    }
-
-    public var proxyWeightPresentation: ProxyWeightPresentation? {
-        if let weight = account.proxyWeight { return ProxyWeightPresentation(weight: weight) }
-        // Issue #279: a machine WITH a pool renders the absent state; a
-        // machine without one (no proxyPool key at all) renders nothing —
-        // the #149/#174 discipline, unchanged. Membership without a weight
-        // yet (fresh join, rebalance pending) also renders nothing: the
-        // number arrives within one rebalance tick.
-        if account.proxyPool?.lowercased() == "absent", !proxyNotNeeded {
-            return ProxyWeightPresentation(weight: 0, absentFromPool: true)
-        }
-        return nil
-    }
 
     /// Issue #89: this card's staleness marker, or nil while its data is
     /// fresh. Pure derivation so the threshold math is unit-testable; the
@@ -565,9 +524,11 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// Issue #149 (Tim directive): the calm idle tone suppresses it the
     /// same way — the split changes wording/tone/color on the ONE notice
     /// line, never the card's footprint or notice count.
+    /// A notice about the settings does not say the numbers are old, so there
+    /// the age stays, and the column total leaves the card out.
     public func staleness(now: Date, autoRefreshInterval: TimeInterval) -> DeckFreshness.CardStaleness? {
-        guard keychainRecovery == nil, signInRecovery == nil,
-              !DeckFreshness.usesRemotePool(for: account, proxy: proxy) else { return nil }
+        guard keychainRecovery == nil, signInRecovery?.explainsOldNumbers != true,
+              !DeckFreshness.usagePageCovers(account, proxy: proxy) else { return nil }
         return DeckFreshness.cardStaleness(
             newestObservedAt: newestObservedAt,
             lastRefreshError: account.lastRefreshError,
@@ -585,19 +546,14 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
         DeckFreshness.keychainRecovery(for: account)
     }
 
-    /// The pool hub, rather than a local sign-in, explains these accounts (#832).
-    public func remotePoolNotice(now: Date) -> (text: String, isWarning: Bool)? {
-        guard DeckFreshness.usesRemotePool(for: account, proxy: proxy) else { return nil }
-        let host = proxy?.hub.flatMap { ProxyRoleCopy.hubPage($0.url)?.host }
-        let location = host.map { " on \($0)" } ?? " on another machine"
-        if let hub = proxy?.hub {
-            let freshness = ProxyRoleCopy.hubFreshness(hub, now: now)
-            if freshness == ProxyRoleCopy.hubNotAnswering {
-                return ("Pool hub\(location) is not answering", true)
-            }
-            if freshness == ProxyRoleCopy.hubNoFreshData {
-                return ("Pool hub\(location) has no fresh data", true)
-            }
+    /// The usage page, rather than a local sign-in, explains these cards (#832).
+    public func usagePageNotice(now: Date) -> (text: String, isWarning: Bool)? {
+        guard let hub = proxy?.hub, DeckFreshness.usagePageCovers(account, proxy: proxy) else { return nil }
+        let computer = UsagePage.url(hub.url)?.host ?? "another computer"
+        switch UsagePage.freshness(hub, now: now) {
+        case UsagePage.notAnswering: return ("Usage page on \(computer) is not answering", true)
+        case UsagePage.noFreshData: return ("Usage page on \(computer) has no fresh data", true)
+        default: break
         }
         // #836: numbers from the usage page say how old they are and where
         // the page got them, as the page itself does.
@@ -605,8 +561,7 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
             let age = DeckFreshness.ageText(observedAt: hubReading.observedAt, now: now)
             return (["Read \(age)", hubReading.source].compactMap { $0 }.joined(separator: " · "), false)
         }
-        // Decision 0047: no pool holds Claude any more.
-        return (account.provider == "claude" ? "Not signed in on this Mac" : "Uses the pool\(location)", false)
+        return ("Not signed in on this Mac", false)
     }
 
     /// Issue #114: non-nil when the daemon reported `signin-required` — the
@@ -796,18 +751,6 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
         }
         if account.hasDuplicateToken {
             label += ", \(DuplicateTokenMarker.accessibilityLabel)"
-        }
-        // Issue #272 (CodeRabbit, PR #273): this explicit parent label
-        // suppresses the badge's own element (the #65/#113 pattern), so the
-        // weight must be folded in here or VoiceOver never hears it.
-        if let weight = proxyWeightPresentation {
-            // Issue #279: the absent state must be SPOKEN here too — same
-            // suppression trap as the weight itself.
-            if weight.absentFromPool {
-                label += ", not in the proxy pool"
-            } else {
-                label += ", proxy routing weight \(weight.weight)"
-            }
         }
         return label
     }
@@ -1685,7 +1628,6 @@ public final class DeckPopoverModel: ObservableObject {
     static let leadWindowOverridesDefaultsKey = "modeldeck.popover.leadWindowOverrides"
     static let focusGeneralWeeklyDefaultsKey = "modeldeck.popover.focusGeneralWeekly"
     static let glassDefaultsKey = "modeldeck.popover.glass"
-    static let hideZeroWeightDefaultsKey = "modeldeck.popover.hideZeroWeight"
     static let dismissedHeaderNoticesDefaultsKey = "modeldeck.popover.dismissedHeaderNotices"
     static let dismissedClaudeMovesDefaultsKey = "modeldeck.popover.dismissedClaudeMoves"
 
@@ -1813,8 +1755,7 @@ public final class DeckPopoverModel: ObservableObject {
         staleness: (DeckAccountRow) -> DeckFreshness.CardStaleness?,
         cadenceNoticeVisible: Bool,
         healthChipProviders: [DeckProvider] = [],
-        updateBadgeVisible: Bool = false,
-        proxyCredentialBroken: (DeckAccountRow) -> Bool = { _ in false }
+        updateBadgeVisible: Bool = false
     ) {
         guard let presented = presentedWarning,
               !Self.liveWarningIDs(
@@ -1823,7 +1764,6 @@ public final class DeckPopoverModel: ObservableObject {
                   cadenceNoticeVisible: cadenceNoticeVisible,
                   healthChipProviders: healthChipProviders,
                   updateBadgeVisible: updateBadgeVisible,
-                  proxyCredentialBroken: proxyCredentialBroken,
                   weeklyGraphsOffered: usageAnalyticsDashboardURL != nil
               ).contains(presented)
         else { return }
@@ -1848,10 +1788,6 @@ public final class DeckPopoverModel: ObservableObject {
     /// staged-update badge (the dismissed restart prompt), so its Restart
     /// popover is released when the badge goes — restart clicked, or the
     /// staged phase cleared.
-    /// Issue #542: `proxyCredentialBroken` mirrors the card's new
-    /// credential indicator. It rides a closure for the same reason
-    /// `staleness` does — the verdict needs the repair model and the deck's
-    /// routed-failure alerts, neither of which this model holds.
     /// Issue #771: a card's "This week" graph is live while the card offers
     /// one (`weeklyGraphOffer(for:isExpanded:)`): a weekly to draw, and
     /// `weeklyGraphsOffered` (the analytics flag the daemon's history route
@@ -1862,7 +1798,6 @@ public final class DeckPopoverModel: ObservableObject {
         cadenceNoticeVisible: Bool,
         healthChipProviders: [DeckProvider] = [],
         updateBadgeVisible: Bool = false,
-        proxyCredentialBroken: (DeckAccountRow) -> Bool = { _ in false },
         weeklyGraphsOffered: Bool = true
     ) -> Set<DeckWarningID> {
         var live: Set<DeckWarningID> = [DeckWarningID(topic: .footerFreshness)]
@@ -1887,9 +1822,6 @@ public final class DeckPopoverModel: ObservableObject {
             }
             if staleness(row) != nil {
                 live.insert(DeckWarningID(topic: .staleData, elementID: row.id))
-            }
-            if proxyCredentialBroken(row) {
-                live.insert(DeckWarningID(topic: .proxyCredential, elementID: row.id))
             }
             if weeklyGraphsOffered, WeeklyUsageGraph.window(for: row) != nil {
                 live.insert(DeckWarningID(topic: .weeklyGraph, elementID: row.id))
@@ -2132,6 +2064,19 @@ public final class DeckPopoverModel: ObservableObject {
         )
     }
 
+    /// Fired by `requestConnectDirectly(for:)` with the target account's id.
+    public var onConnectDirectly: ((String) -> Void)?
+
+    /// "Connect directly" in a waiting card's explanation: the anatomy of
+    /// `requestSignInAgain`, with the progress and any refusal on the
+    /// subscription's Settings row.
+    public func requestConnectDirectly(for row: DeckAccountRow) {
+        presentedWarning = nil
+        guard ProxyPool.offersConnectDirectly(for: row.account) else { return }
+        settingsPane = .accounts
+        onConnectDirectly?(row.id)
+    }
+
     /// The #118 one-click path: the "Sign in again…" button inside the
     /// sign-in-needed explanation popover. Dismisses whatever explanation is
     /// up (the button IS inside it), routes Settings to the Accounts pane,
@@ -2265,9 +2210,8 @@ public final class DeckPopoverModel: ObservableObject {
     /// menu-bar health dot evaluate for Claude — the question the deck is
     /// currently showing. The Fable pool only while the deck leads with the
     /// model window and the header toggle is off; otherwise the all-models
-    /// weekly, which is also what the proxy routing weights drive on since
-    /// 2026-10-08 (decision 0044). Per-card overrides don't move it: the
-    /// chip is a column-level verdict.
+    /// weekly (decision 0044). Per-card overrides don't move it: the chip is
+    /// a column-level verdict.
     public var healthUsesGeneralWeekly: Bool {
         focusGeneralWeeklyHeadline || leadWindow != .modelWeekly
     }
@@ -2290,17 +2234,16 @@ public final class DeckPopoverModel: ObservableObject {
         focusGeneralWeeklyHeadline.toggle()
     }
 
-    // MARK: Hide/Show Accounts (issues #319/#326, generalizing #315/#317)
+    // MARK: Hide/Show Accounts (issues #319/#326, generalizing #315)
 
-    /// Issue #319 (Tim, 2026-08-08): the zero-weight filter grows into a
-    /// general Hide/Show system — a master switch (DEFAULT ON) plus three
-    /// mutually exclusive modes. Everything here keeps the #315/#316/#317
-    /// contract: a PURE presentation filter applied only in `columns(for:)`
+    /// Issue #319 (Tim, 2026-08-08): the Hide/Show system — a master switch
+    /// (DEFAULT ON) plus two mutually exclusive modes: a manual list, or by
+    /// remaining. It is a PURE presentation filter applied only in `columns(for:)`
     /// / `interleavedRows(for:)` — the deck's render path. Every functional
     /// consumer (menu-bar %, Availability Health, notifications,
     /// /api/capacity, refresh, renewal) reads `DeckState`/snapshots directly
     /// and never consults any of this, so a hidden account still counts
-    /// everywhere non-visual (pinned by the #315/#317/#319 suites).
+    /// everywhere non-visual (pinned by the #319 suite).
     /// App-local (UserDefaults, the #73 pattern), never synced to the
     /// daemon.
     ///
@@ -2323,14 +2266,11 @@ public final class DeckPopoverModel: ObservableObject {
         /// back to By account. Keeping it turns the old selection into By
         /// remaining in place while #330 migrates the criterion flags.
         case byRemaining = "by-resets"
-        /// Exactly the shipped #317 behavior: rows displaying ⑂ 0 hide.
-        case byZeroWeightings = "by-zero-weightings"
 
         public var displayName: String {
             switch self {
             case .byAccount: return "By subscription"
             case .byRemaining: return "By remaining"
-            case .byZeroWeightings: return "By zero weightings"
             }
         }
     }
@@ -2432,7 +2372,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// when the mode's automatic rule would show it; `.shown` pins it
     /// visible even when the rule would hide it (By remaining: an account
     /// that fails any enabled criterion). Absent means the automatic rule
-    /// decides. Ignored entirely in By zero weightings.
+    /// decides.
     public enum ManualVisibility: Sendable, Equatable {
         case hidden
         case shown
@@ -2462,7 +2402,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// The selected mode — a single enum value, so mutual exclusivity is
     /// structural, not policed.
     @Published public var hideMode: DeckHideMode {
-        didSet { defaults.set(hideMode.rawValue, forKey: Self.hideShowModeDefaultsKey) }
+        didSet { saveHideChoices() }
     }
 
     /// The By-remaining percentage threshold. Default 5%; comparison is
@@ -2531,6 +2471,13 @@ public final class DeckPopoverModel: ObservableObject {
         case .shown: manuallyShownAccountIDs.insert(accountID)
         case nil: break
         }
+        saveHideChoices()
+    }
+
+    /// The mode and the manual list are saved together, so a choice made after
+    /// an older version's zero-weight mode replaces all of it (see `init`).
+    private func saveHideChoices() {
+        defaults.set(hideMode.rawValue, forKey: Self.hideShowModeDefaultsKey)
         defaults.set(manuallyHiddenAccountIDs.sorted(), forKey: Self.hideShowManualHiddenDefaultsKey)
         defaults.set(manuallyShownAccountIDs.sorted(), forKey: Self.hideShowManualShownDefaultsKey)
     }
@@ -2594,17 +2541,6 @@ public final class DeckPopoverModel: ObservableObject {
     /// renewal settings, and the manual list all survive an off/on round trip.
     public func toggleHideShowSystem() {
         hideShowEnabled.toggle()
-    }
-
-    /// Issue #319/#326: the deck row context menu's Hide/Show line is
-    /// enabled in By-account and By-remaining modes and DISABLED (visible,
-    /// grayed) in By-zero-weightings — that mode's hiding is automatic,
-    /// and a manual line there would suggest an override that doesn't
-    /// exist. Keyed on the MODE, not the master switch: with the switch
-    /// off, toggling membership while everything is visible is how a stranded
-    /// manual hide gets undone.
-    public var contextMenuHideShowEnabled: Bool {
-        hideMode != .byZeroWeightings
     }
 
     /// Issue #330 Settings copy. Kept beside the persisted selections so
@@ -2672,20 +2608,6 @@ public final class DeckPopoverModel: ObservableObject {
         return passesThreshold && passesRenewal
     }
 
-    /// Issue #315, repredicated by #317: which rows the filter hides —
-    /// exactly the accounts whose row DISPLAYS ⑂ 0, read from the same
-    /// `proxyWeightPresentation` derivation the badge renders. The glyph and
-    /// the toggle must never disagree (#317). Still visible, matching what
-    /// they display:
-    /// - nil presentation (every Claude account, no proxy on this machine, an
-    ///   unrouted account) — the row shows no ⑂ at all;
-    /// - absent-from-pool rows — glyph-only badge, no number (#279), so
-    ///   there is no displayed 0 for the filter to agree with.
-    nonisolated public static func isHiddenByZeroWeightFilter(_ row: DeckAccountRow) -> Bool {
-        guard let presentation = row.proxyWeightPresentation else { return false }
-        return !presentation.absentFromPool && presentation.weight == 0
-    }
-
     /// Issue #319: whether the CURRENT mode's rules would hide this row,
     /// master switch aside (the context menu needs the mode's verdict even
     /// while the eye has everything visible):
@@ -2694,9 +2616,6 @@ public final class DeckPopoverModel: ObservableObject {
     ///   an account even when every enabled criterion passes, an explicit
     ///   `.shown` pins it visible even when an enabled criterion fails; only
     ///   override-free rows fall to the independent-criteria rule.
-    /// - By zero weightings: exactly `isHiddenByZeroWeightFilter` (#317's
-    ///   predicate, not a fork); manual overrides are ignored, matching
-    ///   the disabled context-menu line.
     public func hiddenUnderCurrentMode(_ row: DeckAccountRow, now: Date) -> Bool {
         switch hideMode {
         case .byAccount:
@@ -2714,8 +2633,6 @@ public final class DeckPopoverModel: ObservableObject {
                     horizon: hideResetsHorizon,
                     now: now)
             }
-        case .byZeroWeightings:
-            return Self.isHiddenByZeroWeightFilter(row)
         }
     }
 
@@ -2782,8 +2699,6 @@ public final class DeckPopoverModel: ObservableObject {
             case (false, false):
                 return "No filters are active."
             }
-        case .byZeroWeightings:
-            return "No subscriptions are at zero weight right now. Claude has no weights, so it never hides this way."
         }
     }
 
@@ -2905,8 +2820,8 @@ public final class DeckPopoverModel: ObservableObject {
     public enum DeckHeaderNotice: String, CaseIterable, Sendable {
         /// The #249 "Menu bar 36% — Studio · 5-hour limit" source caption.
         case menuBarSource
-        /// Decision 0047: the built-in proxy goes away in the next version.
-        case builtInProxyEnding
+        /// The proxy older versions ran is gone (`BuiltInProxyRemovedNotice`).
+        case builtInProxyRemoved
     }
 
     /// The dismissed kinds. App-local (UserDefaults, the #73 pattern),
@@ -2923,10 +2838,19 @@ public final class DeckPopoverModel: ObservableObject {
     public func dismissHeaderNotice(_ notice: DeckHeaderNotice) {
         guard !dismissedHeaderNotices.contains(notice) else { return }
         dismissedHeaderNotices.insert(notice)
+        // Names this build does not know stay, for a return to an older version.
+        let saved = defaults.stringArray(forKey: Self.dismissedHeaderNoticesDefaultsKey) ?? []
         defaults.set(
-            dismissedHeaderNotices.map(\.rawValue).sorted(),
+            Set(saved).union([notice.rawValue]).sorted(),
             forKey: Self.dismissedHeaderNoticesDefaultsKey
         )
+    }
+
+    /// Waits for a state, because only that says whether this Mac shows a usage
+    /// page. There the proxy ran on the other computer.
+    public func showsBuiltInProxyRemoved(for state: DeckState?) -> Bool {
+        guard let state, state.proxy?.hub == nil else { return false }
+        return !isHeaderNoticeDismissed(.builtInProxyRemoved) && BuiltInProxyRemovedNotice.applies(defaults: defaults)
     }
 
     /// The Claude subscriptions whose move off the proxy was already read.
@@ -2945,6 +2869,15 @@ public final class DeckPopoverModel: ObservableObject {
     public func dismissClaudeMoves(_ accountIDs: Set<String>) {
         dismissedClaudeMoves.formUnion(accountIDs)
         defaults.set(dismissedClaudeMoves.sorted(), forKey: Self.dismissedClaudeMovesDefaultsKey)
+    }
+
+    /// A move that is quiet beside a usage page counts as read, so a sign-in
+    /// there later does not announce it.
+    public func noteQuietClaudeMoves(in state: DeckState) {
+        let quiet = Set(state.accounts.filter {
+            $0.proxyMove == .moved && DeckFreshness.usagePageCovers($0, proxy: state.proxy)
+        }.map(\.id))
+        if !quiet.isSubset(of: dismissedClaudeMoves) { dismissClaudeMoves(quiet) }
     }
 
     // MARK: GitHub star prompt (Tim, 2026-11-01)
@@ -3164,17 +3097,15 @@ public final class DeckPopoverModel: ObservableObject {
         self.hideShowEnabled = defaults.object(forKey: Self.hideShowEnabledDefaultsKey) == nil
             ? true
             : defaults.bool(forKey: Self.hideShowEnabledDefaultsKey)
-        // Issue #319 migration: a 0.4.1 user who turned the eye toggle ON
-        // was hiding zero-weight rows — the new system reproduces exactly
-        // that as mode "By zero weightings" (master ON is the new default
-        // anyway). The legacy key is read once here and never written
-        // again; everyone else lands on the By-account default.
+        // A saved "by-zero-weightings" (older versions hid cards by proxy
+        // weight) reads as By subscription, like any value this build does
+        // not know. That mode ignored the manual list, so the list is left out
+        // too, or the update would hide a card that was showing. Both stay
+        // stored until the user picks a mode or hides a card.
         let storedHideModeRawValue = defaults.string(forKey: Self.hideShowModeDefaultsKey)
-        self.hideMode = storedHideModeRawValue
-            .flatMap(DeckHideMode.init(rawValue:))
-            ?? (defaults.bool(forKey: Self.hideZeroWeightDefaultsKey)
-                ? .byZeroWeightings
-                : .byAccount)
+        self.hideMode = storedHideModeRawValue.flatMap(DeckHideMode.init(rawValue:)) ?? .byAccount
+        let hidByZeroWeight = storedHideModeRawValue.map { $0 == "by-zero-weightings" }
+            ?? defaults.bool(forKey: "modeldeck.popover.hideZeroWeight")
         // Issue #326: absent (including an upgrade from the old By-resets
         // mode) reads 5%. Unknown/hand-edited values also fall back safely.
         self.hideRemainingThreshold = DeckRemainingThreshold(rawValue: defaults.integer(
@@ -3217,10 +3148,10 @@ public final class DeckPopoverModel: ObservableObject {
         // other row. Hidden wins if a hand-edited plist lists an id in
         // both sets (`manualVisibility` checks hidden first).
         self.manuallyHiddenAccountIDs = Set(
-            defaults.stringArray(forKey: Self.hideShowManualHiddenDefaultsKey) ?? []
+            hidByZeroWeight ? [] : defaults.stringArray(forKey: Self.hideShowManualHiddenDefaultsKey) ?? []
         )
         self.manuallyShownAccountIDs = Set(
-            defaults.stringArray(forKey: Self.hideShowManualShownDefaultsKey) ?? []
+            hidByZeroWeight ? [] : defaults.stringArray(forKey: Self.hideShowManualShownDefaultsKey) ?? []
         )
         // Issue #302: absent key reads empty — nothing starts dismissed.
         // Unrecognized raw values (a downgrade, a removed kind) are dropped

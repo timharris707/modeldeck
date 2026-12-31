@@ -63,10 +63,6 @@ function schedulerFixture({ store = new Store(':memory:'), ...overrides } = {}) 
       calls.push({ name: 'diagnostician', options });
       return { detectors: 1, findings: 0 };
     },
-    refitUsageEstimates: (receivedStore) => {
-      calls.push({ name: 'usageEstimateRefit', store: receivedStore });
-      return { pools: 1, fitted: 0, unavailable: 2 };
-    },
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
     ...overrides,
@@ -88,10 +84,8 @@ test('TRIPWIRE: daemon lifecycle starts and stops the recurring warehouse schedu
   const service = {
     projectsRoot: '/tmp/modeldeck-warehouse-lifecycle-placeholder',
     startUsageSnapshotRetention() {},
-    startUsageQueueConsumer() {},
     startWarehouseIngest: async () => { calls.push('startWarehouseIngest'); },
     stopUsageSnapshotRetention() {},
-    stopUsageQueueConsumer() {},
     stopWarehouseIngest: async () => { calls.push('stopWarehouseIngest'); },
     startAutoRefresh() {},
     stopAutoRefresh() {},
@@ -128,7 +122,6 @@ test('TRIPWIRE: settings API immediately reschedules warehouse ingest when analy
     updateSettings: async (input) => store.saveSettings(input),
     applySharedScopeSettings: async () => {},
     rescheduleAutoRefresh() {},
-    rescheduleUsageQueueConsumer: async () => {},
     rescheduleWarehouseIngest: async (settings) => { reschedules.push(settings); },
   };
   const port = 43211;
@@ -167,7 +160,7 @@ test('TRIPWIRE: settings API immediately reschedules warehouse ingest when analy
   }
 });
 
-test('TRIPWIRE: every warehouse pass ingests all three corpora, scans findings, and refits usage estimates', async () => {
+test('TRIPWIRE: every warehouse pass ingests all three corpora and scans findings, and nothing else', async () => {
   const data = schedulerFixture();
   const extraScanRoot = { path: '/tmp/modeldeck-warehouse-extra-placeholder', profileSlug: 'profile-placeholder' };
   data.store.saveSettings({ extraClaudeScanRoots: [extraScanRoot] });
@@ -181,7 +174,6 @@ test('TRIPWIRE: every warehouse pass ingests all three corpora, scans findings, 
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
     ]);
     assert.equal(data.calls[0].options.store, data.store);
     assert.equal(data.calls[0].options.directory, '/tmp/modeldeck-warehouse-claude-placeholder');
@@ -194,7 +186,6 @@ test('TRIPWIRE: every warehouse pass ingests all three corpora, scans findings, 
     assert.equal(data.calls[3].options.store, data.store);
     assert.equal(typeof data.calls[3].options.logger, 'function');
     assert.equal(data.calls[3].options.yieldToServeLoop, data.service.yieldToServeLoop);
-    assert.equal(data.calls[4].store, data.store);
     assert.equal(data.timers.timers.size, 1);
 
     const status = data.service.warehouseIngestStatus();
@@ -207,7 +198,6 @@ test('TRIPWIRE: every warehouse pass ingests all three corpora, scans findings, 
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
     ]);
     assert.deepEqual((await data.service.state()).warehouseIngest, status,
       'daemon state exposes the recurring-pass record used by go-live verification');
@@ -218,12 +208,10 @@ test('TRIPWIRE: every warehouse pass ingests all three corpora, scans findings, 
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
       'transcriptArchive',
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
     ]);
     assert.equal(data.timers.timers.size, 1, 'the recurring pass re-arms one timer');
   } finally {
@@ -243,7 +231,6 @@ test('TRIPWIRE: an unconfigured Grok root cannot escape an isolated service fixt
     ingestCodexRollouts: async () => ({ warnings: {} }),
     ingestGrokSessions: async () => { grokCalls += 1; return { warnings: {} }; },
     runDiagnostician: async () => ({ detectors: 0, findings: 0 }),
-    refitUsageEstimates: () => ({ pools: 0 }),
   });
 
   const outcomes = await service.runWarehouseIngestPass();
@@ -267,7 +254,7 @@ test('analytics kill switch disarms warehouse ingest and rejects a stale generat
     );
     await awaitCurrentPass(data.service, data.timers);
     await enabling;
-    assert.equal(data.calls.length, 5);
+    assert.equal(data.calls.length, 4);
     assert.equal(data.timers.timers.size, 1);
     const staleTick = data.timers.timers.values().next().value.callback;
 
@@ -277,7 +264,7 @@ test('analytics kill switch disarms warehouse ingest and rejects a stale generat
     assert.equal(data.timers.timers.size, 0);
     staleTick();
     await data.timers.flush();
-    assert.equal(data.calls.length, 5, 'a cleared timer from the old generation cannot run');
+    assert.equal(data.calls.length, 4, 'a cleared timer from the old generation cannot run');
     assert.equal(data.timers.timers.size, 0);
   } finally {
     await data.service.stopWarehouseIngest();
@@ -294,7 +281,6 @@ test('disabling warehouse ingest waits for an in-flight pass before completing',
     ingestTranscriptArchive: () => transcriptGate,
     ingestCodexRollouts: async () => ({ warnings: {} }),
     ingestGrokSessions: async () => ({ warnings: {} }),
-    refitUsageEstimates: () => ({ pools: 1 }),
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
   });
@@ -333,7 +319,7 @@ test('demo fixture daemon never schedules warehouse ingest', async () => {
   }
 });
 
-test('failed warehouse ingest job logs and the daemon reschedules all five paths', async () => {
+test('failed warehouse ingest job logs and the daemon reschedules all four paths', async () => {
   let transcriptAttempts = 0;
   const logs = [];
   const data = schedulerFixture({
@@ -355,7 +341,6 @@ test('failed warehouse ingest job logs and the daemon reschedules all five paths
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
     ], 'one failed job does not skip the remaining paths');
     assert.equal(first.transcriptArchive.ok, false);
     assert.deepEqual(logs, [
@@ -370,12 +355,10 @@ test('failed warehouse ingest job logs and the daemon reschedules all five paths
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
       'transcriptArchive',
       'codexRollouts',
       'grokSessions',
       'diagnostician',
-      'usageEstimateRefit',
     ]);
     assert.equal(data.timers.timers.size, 1, 'the successful retry keeps the loop recurring');
   } finally {

@@ -23,7 +23,6 @@ Confirmed by Tim, 2026-08-14. "Verified" in this repo means:
 
 ```bash
 npm test                              # node --test suite (repo root)
-npm run test:cliproxyapi-pin          # pin-compat suite + live-evidence verify
 swift test                            # run from macos/ModelDeckMac
 npm run release:check                 # release stacks only
 ```
@@ -146,15 +145,15 @@ Bound 2026-08-14 (full-binding re-run).
   approved via in-session decision prompt): agent sessions may cut and publish
   releases on their own judgment whenever merged work is user-visible — the
   full `docs/RELEASE.md` runbook every time (both-sources bump PR through its
-  gates, pristine-worktree build, suites green on the exact head, pin check
-  recorded, notarize+staple both layers, all three assets on the public
-  mirror, source-mirror sync). This authorizes the release DECISION and the
+  gates, pristine-worktree build, suites green on the exact head,
+  notarize+staple both layers, public source sync, then all four assets on
+  the public mirror). This authorizes the release DECISION and the
   publish; it lowers no gate. Tim's only touchpoint is "vX.Y.Z is live, hit
   Update Now". Revocable by Tim's explicit say-so.
 
 ## Glossary & non-negotiables (dispositions)
 
-- **Never-compromise list**: accepted, all four harvested items (Tim, 2026-08-14) — written into the repo `CLAUDE.md` (no quota spend · destructive usage-queue read · auth always substantial · regression tripwire).
+- **Never-compromise list**: accepted, all four harvested items (Tim, 2026-08-14) — written into the repo `CLAUDE.md` (no quota spend · tests stay off live ports, which up to decision 0048 also covered the proxy's usage queue · auth always substantial · regression tripwire).
 - **Domain glossary**: declined for now (Tim, 2026-08-14) — revisit at next setup re-run; when taken up it routes through the domain-memory terms file, with a pointer (not a second glossary) in `CLAUDE.md`.
 - **Session-scope conduct pointer**: accepted (Tim, 2026-08-14) — written into the repo `CLAUDE.md` (read the pack's pr-writing reference before writing any PR description or comment).
 

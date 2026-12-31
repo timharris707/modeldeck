@@ -298,9 +298,9 @@ test('TRIPWIRE focus-survives-rerender (a) — a data re-render keeps the focuse
   assert.equal(range.isConnected, true, 'and it is the same node, reconciled rather than rebuilt');
 
   // The same must hold for an in-view toggle that only changes local state.
-  const lens = segment('Unit lens', 'Cost');
-  await press(lens, () => lens.getAttribute('aria-pressed') === 'true', 'the lens to move');
-  assert.equal(document.activeElement, lens, 'the lens button kept focus, not ' + focused());
+  const series = segment('Chart series', 'Project');
+  await press(series, () => series.getAttribute('aria-pressed') === 'true', 'the chart series to move');
+  assert.equal(document.activeElement, series, 'the series button kept focus, not ' + focused());
 
   // …and for a control inside the redrawn card itself.
   const table = buttonNamed('Table');

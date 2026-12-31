@@ -2,6 +2,7 @@
 
 - Date: 2026-08-12
 - Links: #400
+- Ended by 0048 (2026-12-29): there is no queue to read. Past records stay
 
 The daemon is CLIProxyAPI's one and only usage-queue consumer (the queue drains
 destructively on read; a second reader silently steals half the records), retiring the

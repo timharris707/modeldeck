@@ -20,8 +20,7 @@ private func iso(_ offset: TimeInterval) -> String {
 private func account(
     _ id: String,
     provider: String = "claude",
-    label: String,
-    proxyWeight: Int? = nil,
+    label: String
 ) -> DeckAccount {
     DeckAccount(
         id: id,
@@ -29,8 +28,7 @@ private func account(
         label: label,
         identity: "\(id)@example.com",
         enabled: true,
-        isDefault: false,
-        proxyWeight: proxyWeight,
+        isDefault: false
     )
 }
 
@@ -70,35 +68,6 @@ private func resetsFixture() -> DeckState {
     )
 }
 
-/// Pool with one parked row (z2, live weight 0): By zero weightings hides it.
-private func poolWithParkedRow() -> DeckState {
-    DeckState(
-        accounts: [
-            account("z1", label: "Studio", proxyWeight: 5),
-            account("z2", label: "Client", proxyWeight: 0),
-        ],
-        usage: [
-            snapshot("z1", scope: "5h", remaining: 40, resetsAt: iso(3_600)),
-            snapshot("z2", scope: "5h", remaining: 5, resetsAt: iso(3_600)),
-        ]
-    )
-}
-
-/// Pool where every routed row carries a positive weight: By zero
-/// weightings has nothing to hide.
-private func poolAllRouted() -> DeckState {
-    DeckState(
-        accounts: [
-            account("z1", label: "Studio", proxyWeight: 5),
-            account("z3", label: "Personal", proxyWeight: 3),
-        ],
-        usage: [
-            snapshot("z1", scope: "5h", remaining: 40, resetsAt: iso(3_600)),
-            snapshot("z3", scope: "5h", remaining: 80, resetsAt: iso(3_600)),
-        ]
-    )
-}
-
 @Suite("Issue #321 no-op eye callout")
 @MainActor
 struct Issue321NoOpCalloutTests {
@@ -113,8 +82,6 @@ struct Issue321NoOpCalloutTests {
             == "Right-click any subscription to hide it.")
         #expect(DeckPopoverModel.eyeNoOpCalloutCopy(for: .byRemaining)
             == "No subscriptions are hidden by your 5% remaining and 24-hour renewal filters.")
-        #expect(DeckPopoverModel.eyeNoOpCalloutCopy(for: .byZeroWeightings)
-            == "No subscriptions are at zero weight right now. Claude has no weights, so it never hides this way.")
     }
 
     // MARK: The no-op predicate, per mode
@@ -150,17 +117,6 @@ struct Issue321NoOpCalloutTests {
         // render from — manual wins both ways, so the no-op is gone.
         model.setManualVisibility(.hidden, for: "r1")
         #expect(!model.eyeToggleChangesNothingVisible(state: state, now: now))
-    }
-
-    @Test func byZeroWeightingsPredicateFollowsTheSharedFilter() {
-        let model = DeckPopoverModel(defaults: freshDefaults())
-        model.hideMode = .byZeroWeightings
-        // No routed row at zero — nothing hides, the click is a no-op.
-        #expect(model.eyeToggleChangesNothingVisible(state: poolAllRouted(), now: now))
-        // A parked ⑂ 0 row hides — not a no-op.
-        #expect(!model.eyeToggleChangesNothingVisible(state: poolWithParkedRow(), now: now))
-        // No proxy on this machine at all: no row displays ⑂ 0 — no-op.
-        #expect(model.eyeToggleChangesNothingVisible(state: resetsFixture(), now: now))
     }
 
     @Test func predicateIsSymmetricAcrossTheMasterSwitch() {
@@ -224,10 +180,6 @@ struct Issue321NoOpCalloutTests {
         model.toggleHideShowSystemFromEye(state: resetsFixture(), now: now)
         #expect(model.eyeCalloutText
             == "No subscriptions are hidden by your 1% remaining and 7-day renewal filters.")
-        let zeroModel = DeckPopoverModel(defaults: freshDefaults())
-        zeroModel.hideMode = .byZeroWeightings
-        zeroModel.toggleHideShowSystemFromEye(state: poolAllRouted(), now: now)
-        #expect(zeroModel.eyeCalloutText == "No subscriptions are at zero weight right now. Claude has no weights, so it never hides this way.")
     }
 
     @Test func aClickThatChangesRowsNeverShowsTheCallout() {
@@ -294,29 +246,6 @@ struct Issue321NoOpCalloutTests {
         model.dismissEyeCallout(ifGeneration: model.eyeCalloutGeneration)
         #expect(model.eyeCalloutText == nil,
                 "the CURRENT presentation's timeout still dismisses")
-    }
-
-    @Test func settingsCaptionRendersExactlyWhileTheGestureIsEnabled() {
-        // Issue #321 decision 4, narrowed by the PR #322 adversarial
-        // review: the Settings caption teaching the right-click gesture
-        // renders on EXACTLY the condition the deck's context-menu Hide
-        // line is enabled on — `contextMenuHideShowEnabled`, referenced by
-        // the view, never a forked predicate. In By zero weightings the
-        // gesture is off (the dynamic caption says so), and an instruction
-        // beside its own contradiction must not render.
-        let model = DeckPopoverModel(defaults: freshDefaults())
-        model.hideMode = .byAccount
-        #expect(model.contextMenuHideShowEnabled, "caption renders in By subscription")
-        model.hideMode = .byRemaining
-        #expect(model.contextMenuHideShowEnabled, "caption renders in By remaining")
-        model.hideMode = .byZeroWeightings
-        #expect(!model.contextMenuHideShowEnabled,
-                "caption hidden in By zero weightings — the gesture is off there")
-        // The master switch doesn't gate the caption: right-click Hide
-        // still works while peeking with the eye off.
-        model.hideMode = .byAccount
-        model.hideShowEnabled = false
-        #expect(model.contextMenuHideShowEnabled)
     }
 
     @Test func missingStateShowsNoCallout() {

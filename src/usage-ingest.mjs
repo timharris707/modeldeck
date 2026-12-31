@@ -400,13 +400,8 @@ export function parseUsagePull(input, options = {}) {
     try { document = JSON.parse(document); }
     catch { throw new Error('usage pull is not valid JSON'); }
   }
-  // The live CLIProxyAPI management endpoint answers with a BARE ARRAY of
-  // records; the {usage: [...]} envelope exists only in archive files. Both
-  // are one queue batch (0.4.6 go-live field find — the daemon's first real
-  // pull counted malformedBodies on every tick and consumed nothing).
-  if (Array.isArray(document)) document = { usage: document };
-  if (!document || typeof document !== 'object') {
-    throw new Error('usage pull must be a JSON object or array');
+  if (!document || typeof document !== 'object' || Array.isArray(document)) {
+    throw new Error('usage pull must be a JSON object');
   }
   if (!Object.hasOwn(document, 'usage') && Object.hasOwn(document, 'instances')) {
     return { kind: 'instances', records: [] };

@@ -7,10 +7,10 @@ Properties no change may trade away without Tim's explicit sign-off:
 1. **No provider-quota spend.** No test, probe, or review runs `claude -p` or
    anything else that spends provider quota; never touch the live Keychain or a
    running session; placeholder identities only.
-2. **The usage-queue read is destructive** (count=1, always). Suites and tools
-   talk only to their own spawned CLIProxyAPI instance; the live ports
-   8317/3867 are banned (enforced at parse and config level in the compat
-   suite — keep it that way).
+2. **Tests and tools never talk to a live ModelDeck, its usage page or a
+   proxy:** ports 3867, 3871 and 8317 are banned. `npm test` enforces it in its
+   own process, not in programs a test starts, in tools or in the Swift tests:
+   those keep to it themselves.
 3. **Auth is always substantial.** Changes touching auth, renewal, routing, or
    the shell-env writer always get the security lens and a full review — never
    a lightweight pass.

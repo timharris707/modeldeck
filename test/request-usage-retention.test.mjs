@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  REQUEST_USAGE_PRUNE_BATCH_SIZE,
-  REQUEST_USAGE_RETENTION_DAYS,
-  Store,
-} from '../src/db.mjs';
+import { Store } from '../src/db.mjs';
 import {
   ModelDeckService,
   USAGE_SNAPSHOT_PRUNE_INTERVAL_MS,
@@ -41,67 +37,8 @@ function requestIds(store) {
   `).all().map((row) => row.request_id);
 }
 
-test('request_usage retention tripwire deletes only rows older than 400 days and preserves boundary and clock-skew evidence', () => {
-  const store = new Store(':memory:');
-  try {
-    assert.equal(REQUEST_USAGE_RETENTION_DAYS, 400);
-    store.ingestRequestUsage([
-      requestUsage('expired-by-one-ms', '2025-06-28T23:59:59.999Z'),
-      requestUsage('exact-boundary', '2025-06-29T00:00:00.000Z'),
-      requestUsage('newer-evidence', '2025-06-29T00:00:00.001Z'),
-      requestUsage('future-clock-skew', '2026-08-03T00:05:00.000Z'),
-    ]);
-
-    assert.equal(store.pruneRequestUsageBatch({
-      cutoff: '2025-06-29T00:00:00.000Z',
-    }), 1);
-    assert.deepEqual(requestIds(store), [
-      'exact-boundary',
-      'newer-evidence',
-      'future-clock-skew',
-    ]);
-    assert.equal(store.pruneRequestUsageBatch({
-      cutoff: '2025-06-29T00:00:00.000Z',
-    }), 0, 'repeating the same prune is idempotent');
-  } finally { store.close(); }
-});
-
-test('request_usage retention is safe on an empty fresh database', () => {
-  const store = new Store(':memory:');
-  try {
-    assert.equal(store.pruneRequestUsageBatch({
-      cutoff: '2025-06-29T00:00:00.000Z',
-    }), 0);
-  } finally { store.close(); }
-});
-
-test('request_usage retention logs committed deletions when a later batch fails', async () => {
-  const store = new Store(':memory:');
-  const records = Array.from({ length: REQUEST_USAGE_PRUNE_BATCH_SIZE + 1 }, (_, index) => (
-    requestUsage(`partial-failure-${index}`, new Date(Date.parse('2025-01-01T00:00:00.000Z') + index).toISOString())
-  ));
-  store.ingestRequestUsage(records);
-  const originalBatch = store.pruneRequestUsageBatch.bind(store);
-  let calls = 0;
-  store.pruneRequestUsageBatch = (options) => {
-    calls += 1;
-    if (calls === 2) throw new Error('forced second-batch failure');
-    return originalBatch(options);
-  };
-  const logs = [];
-  const service = new ModelDeckService(store, {
-    now: () => Date.parse('2026-08-03T00:00:00.000Z'),
-    yieldToServeLoop: async () => {},
-    logRequestUsagePrune: (count) => logs.push(count),
-  });
-  try {
-    await assert.rejects(service.pruneRequestUsage(), /forced second-batch failure/);
-    assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM request_usage').get().count, 1);
-    assert.deepEqual(logs, [REQUEST_USAGE_PRUNE_BATCH_SIZE]);
-  } finally { store.close(); }
-});
-
-test('the existing daily retention schedule prunes request_usage and logs every row count', async () => {
+// Nothing writes this table any more, so the history in it is kept for good.
+test('TRIPWIRE request-usage-is-kept: the daily clean-up deletes no request row, however old', async () => {
   class FakeClock {
     time = Date.parse('2026-08-03T00:00:00.000Z');
     nextId = 1;
@@ -134,29 +71,24 @@ test('the existing daily retention schedule prunes request_usage and logs every 
 
   const store = new Store(':memory:');
   store.ingestRequestUsage([
-    requestUsage('scheduled-expired', '2025-06-28T23:59:59.999Z'),
-    requestUsage('scheduled-current', '2026-08-02T00:00:00.000Z'),
+    requestUsage('years-old', '2020-01-01T00:00:00.000Z'),
+    requestUsage('over-400-days-old', '2025-06-28T23:59:59.999Z'),
+    requestUsage('current', '2026-08-02T00:00:00.000Z'),
   ]);
   const clock = new FakeClock();
-  const logs = [];
+  let passes = 0;
   const service = new ModelDeckService(store, {
     now: clock.now,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
-    logUsageSnapshotPrune: () => {},
-    logRequestUsagePrune: (count) => logs.push(count),
+    logUsageSnapshotPrune: () => { passes += 1; },
   });
   try {
     service.startUsageSnapshotRetention();
     await clock.advance(30_000); // first pass waits for state or the startup deadline
-    assert.deepEqual(logs, [1]);
-    assert.deepEqual(requestIds(store), ['scheduled-current']);
-    assert.equal(clock.timers.size, 1, 'request_usage shares the existing retention timer');
-
     await clock.advance(USAGE_SNAPSHOT_PRUNE_INTERVAL_MS);
-    assert.deepEqual(logs, [1, 0], 'a zero-row prune result is still logged');
-    assert.deepEqual(requestIds(store), ['scheduled-current']);
-    assert.equal(clock.timers.size, 1);
+    assert.equal(passes, 2, 'the clean-up ran twice');
+    assert.deepEqual(requestIds(store), ['years-old', 'over-400-days-old', 'current']);
   } finally {
     await service.stopUsageSnapshotRetention();
     store.close();

@@ -13,7 +13,7 @@ import { getJSON, query } from './api.js';
 import { allocateRounded } from './model.js';
 import { cacheFlagged, cacheHealth, whyTerm, CACHE_AMBER, CACHE_RED } from './detectors.js';
 import {
-  formatClock, formatCount, formatMoney, formatPercent, formatSubs, formatTokens, plural,
+  formatClock, formatCount, formatPercent, formatSubs, formatTokens, plural, SUBS_PLACES,
 } from './format.js';
 
 /*
@@ -35,8 +35,8 @@ import {
  *            diagnostics against the project level's thresholds.
  *   5. Then, and only then, text.
  *
- * SUM EXACTNESS. Every picture partitions ONE figure: the subscriptions (or
- * API-$) the drill printed for this session. The timeline buckets and the
+ * SUM EXACTNESS. Every picture partitions ONE figure: the subscriptions
+ * the drill printed for this session. The timeline buckets and the
  * composition blocks are each largest-remainder-rounded to that same figure at
  * the same precision, so both add up to it and to each other.
  *
@@ -88,7 +88,7 @@ function bucketLabel(ms) {
   return (ms / 1000) + '-second';
 }
 
-export default function SessionAnatomy({ session, value, places, isCost, project }) {
+export default function SessionAnatomy({ session, value, project }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [chartStyle] = usePersisted(STYLE_KEY, 'bars', ['bars', 'area']);
@@ -107,8 +107,6 @@ export default function SessionAnatomy({ session, value, places, isCost, project
     return () => { cancelled = true; };
   }, [session.sessionId, session.profileSlug, session.provider]);
 
-  const money = (amount) => formatMoney(amount, places);
-  const show = (amount) => (isCost ? money(amount) : formatSubs(amount));
   const mainColor = providerColor(session.provider);
 
   const totals = data && data.totals;
@@ -128,8 +126,8 @@ export default function SessionAnatomy({ session, value, places, isCost, project
     // columns add up to the headline rather than to a second total.
     const exact = rows.map((row) => (tokens ? value * (row.tokens / tokens) : 0));
     const main = rows.map((row) => (tokens ? value * (row.mainTokens / tokens) : 0));
-    const shown = allocateRounded(exact, value, places);
-    const mainShown = allocateRounded(main, main.reduce((sum, entry) => sum + entry, 0), places);
+    const shown = allocateRounded(exact, value, SUBS_PLACES);
+    const mainShown = allocateRounded(main, main.reduce((sum, entry) => sum + entry, 0), SUBS_PLACES);
     const mainMap = new Map();
     const laneMap = new Map();
     rows.forEach((row, index) => {
@@ -137,8 +135,7 @@ export default function SessionAnatomy({ session, value, places, isCost, project
       if (mainValue > 0) mainMap.set(row.key, mainValue);
       // The lane band is the REMAINDER of the column, never its own rounding —
       // that is what keeps main + lane equal to the column the reader adds up.
-      const laneValue = Math.round((shown[index] - mainValue) * Math.pow(10, places))
-        / Math.pow(10, places);
+      const laneValue = Math.round((shown[index] - mainValue) * 100) / 100;
       if (laneValue > 0) laneMap.set(row.key, laneValue);
     });
     return {
@@ -146,7 +143,7 @@ export default function SessionAnatomy({ session, value, places, isCost, project
       buckets: rows.map((row) => row.key),
       values: new Map([['main', mainMap], ['lane', laneMap]]),
     };
-  }, [data, value, places]);
+  }, [data, value]);
 
   // ---- the WHAT blocks ------------------------------------------------------
   const composition = useMemo(() => {
@@ -181,12 +178,11 @@ export default function SessionAnatomy({ session, value, places, isCost, project
   // A lane whose share ROUNDS TO ZERO at the page's precision still ran, so it
   // is folded rather than dropped: it joins the "+N more" count and its list,
   // adding nothing to the total but never vanishing from it.
-  const factor = Math.pow(10, places);
   const drawable = useMemo(
-    () => composition.filter((item) => Math.round(item.value * factor) > 0), [composition, factor],
+    () => composition.filter((item) => Math.round(item.value * 100) > 0), [composition],
   );
   const zeroed = useMemo(
-    () => composition.filter((item) => Math.round(item.value * factor) === 0), [composition, factor],
+    () => composition.filter((item) => Math.round(item.value * 100) === 0), [composition],
   );
   const folded = useMemo(() => {
     const collapsed = collapseSmall(drawable, { width: mapSize.width, height: TREEMAP_HEIGHT });
@@ -195,14 +191,14 @@ export default function SessionAnatomy({ session, value, places, isCost, project
   const mapShown = useMemo(() => {
     const values = folded.kept.map((item) => item.value);
     if (folded.hidden.length) values.push(folded.hidden.reduce((sum, item) => sum + item.value, 0));
-    return allocateRounded(values, value, places);
-  }, [folded, value, places]);
+    return allocateRounded(values, value, SUBS_PLACES);
+  }, [folded, value]);
   const totalShown = mapShown.reduce((sum, entry) => sum + entry, 0);
   const morePrinted = folded.hidden.length ? mapShown[mapShown.length - 1] : 0;
 
   const decorate = (item, printed) => ({
     ...item,
-    valueLabel: show(printed),
+    valueLabel: formatSubs(printed),
     subLabel: formatTokens(item.part.tokens) + ' · ' + plural(item.part.requests, unit)
       + (item.part.model ? ' · ' + item.part.model : ''),
     disabled: true,
@@ -214,7 +210,7 @@ export default function SessionAnatomy({ session, value, places, isCost, project
         key: '__more',
         name: '+' + folded.hidden.length + ' more',
         value: folded.hidden.reduce((sum, item) => sum + item.value, 0),
-        valueLabel: show(morePrinted),
+        valueLabel: formatSubs(morePrinted),
         subLabel: formatPercent(morePrinted, totalShown) + ' · click to open',
         color: NEUTRAL,
         more: true,
@@ -222,12 +218,12 @@ export default function SessionAnatomy({ session, value, places, isCost, project
       });
     }
     return items;
-  }, [folded, mapShown, morePrinted, totalShown, isCost, places]);
+  }, [folded, mapShown, morePrinted, totalShown]);
   const moreItems = useMemo(() => {
     if (!folded.hidden.length) return [];
-    const shown = allocateRounded(folded.hidden.map((item) => item.value), morePrinted, places);
+    const shown = allocateRounded(folded.hidden.map((item) => item.value), morePrinted, SUBS_PLACES);
     return folded.hidden.map((item, index) => decorate(item, shown[index]));
-  }, [folded, morePrinted, places, isCost]);
+  }, [folded, morePrinted]);
 
   // ---- the session's own cache health ---------------------------------------
   const health = useMemo(() => (totals ? cacheHealth({
@@ -271,14 +267,13 @@ export default function SessionAnatomy({ session, value, places, isCost, project
             {session.title || session.gitBranch || String(session.sessionId).slice(0, 8)}
           </div>
           <div className="hero-figure">
-            {show(value)}
-            {isCost ? '*' : <span className="hero-unit">weekly subscriptions</span>}
+            {formatSubs(value)}
+            <span className="hero-unit">weekly subscriptions</span>
           </div>
           <div className="hero-sub">
             {formatTokens(totals.tokens)} tokens · {plural(totals.requests, unit)}
             {' · '}{formatDuration(totals.durationMs)}
             {' · '}{formatClock(totals.firstAt)}
-            {isCost ? ' · * if billed at full API rate' : ''}
             <Why text={'This session\'s share of ' + (project ? project.name : 'the project')
               + '\'s apportioned burn, split by the tokens each part of the session measured. '
               + 'Every figure on this page partitions this one. It is an estimate; the pool total '
@@ -331,7 +326,6 @@ export default function SessionAnatomy({ session, value, places, isCost, project
               ...(totals.laneTokens > 0 ? [{ key: 'lane', label: 'Subagent lanes', color: LANE_COLOR }] : []),
             ]}
             values={timeline.values}
-            unit={isCost ? 'cost' : 'subs'}
             resolution="bucket"
             selection={null}
             onSelect={null}
@@ -376,12 +370,12 @@ export default function SessionAnatomy({ session, value, places, isCost, project
               style={{ cursor: 'pointer', background: 'none' }}
               onClick={() => setExpandMore(true)}
             >
-              +{folded.hidden.length} more · {show(morePrinted)} · {formatPercent(morePrinted, totalShown)}
+              +{folded.hidden.length} more · {formatSubs(morePrinted)} · {formatPercent(morePrinted, totalShown)}
             </button>
           ) : null}
         </div>
         {expandMore ? (
-          <FoldedList items={moreItems} total={morePrinted} isCost={isCost} onOpen={() => {}} noun="part" />
+          <FoldedList items={moreItems} total={morePrinted} onOpen={() => {}} noun="part" />
         ) : (
           <div ref={mapRef} style={{ height: TREEMAP_HEIGHT }}>
             <Treemap

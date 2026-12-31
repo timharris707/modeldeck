@@ -6,8 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/db.mjs';
 import { hash } from '../src/detectors/shared.mjs';
-import { parseUsagePull, parseUsageRecord } from '../src/usage-ingest.mjs';
-import { UsageQueueConsumer, usageQueueWarningCount } from '../src/usage-queue-consumer.mjs';
+import { ingestUsageArchive, parseUsagePull, parseUsageRecord } from '../src/usage-ingest.mjs';
 
 function proxyRecord(overrides = {}) {
   return {
@@ -22,6 +21,27 @@ function proxyRecord(overrides = {}) {
     response_headers: {},
     ...overrides,
   };
+}
+
+// One usage file as an older setup's puller wrote it, read by the file import
+// (scripts/ingest-usage.mjs).
+function importUsage(t, store, records) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-usage-riders-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, 'pull-1.json'), JSON.stringify({ usage: records }));
+  const warnings = [];
+  const summary = ingestUsageArchive({ store, directory, warn: (message) => warnings.push(message) });
+  return { summary, warnings };
+}
+
+// The two key tables, as a version up to 1.1.31 left them.
+function saveClientKey(store, { keySha256, profileId, profileLabel }) {
+  store.db.prepare('INSERT INTO client_key_map(key_sha256, profile_id, profile_label, created_at) VALUES (?, ?, ?, ?)')
+    .run(keySha256, profileId, profileLabel, '2026-08-18T00:00:00.000Z');
+}
+function saveRemoteKey(store, keySha256, revokedAt = null) {
+  store.db.prepare(`INSERT INTO pool_client_keys(key_sha256, machine, profile_slug, profile_label, created_at, revoked_at)
+    VALUES (?, 'client-one', 'remote', 'Remote', ?, ?)`).run(keySha256, '2026-08-18T00:00:00.000Z', revokedAt);
 }
 
 test('Anthropic unified rider headers traverse the allowlist into nullable warehouse columns', (t) => {
@@ -240,45 +260,25 @@ test('rider rejection counts expose invalid fields without retaining their value
   assert.equal(JSON.stringify(counted.records).includes(String(outsideWindow.getTime() / 1_000)), false);
 });
 
-test('usage queue surfaces rider rejection counts without logging rejected values', async (t) => {
+test('the file import reports rider rejection counts without naming the rejected values', (t) => {
   const outsideWindow = new Date(Date.parse('2026-08-18T20:00:00.000Z') + 401 * 86_400_000);
   const rejectedValues = ['<script>', '101', 'unexpected-status', String(outsideWindow.getTime() / 1_000)];
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const warnings = [];
-  const logs = [];
-  const consumer = new UsageQueueConsumer({
-    store,
-    managementKeyPath: '/placeholder-management-key',
-    baseUrl: 'http://127.0.0.1:43210',
-    readFile: async () => 'management-key-placeholder',
-    fetcher: async () => ({
-      ok: true,
-      text: async () => JSON.stringify({ usage: [proxyRecord({
-        request_id: 'queue-rider-rejection-count',
-        response_headers: {
-          'Request-Id': [rejectedValues[0]],
-          'Anthropic-Ratelimit-Unified-Fallback-Percentage': [rejectedValues[1]],
-          'Anthropic-Ratelimit-Unified-Status': [rejectedValues[2]],
-          'Anthropic-Ratelimit-Unified-Reset': [rejectedValues[3]],
-        },
-      })] }),
-    }),
-    warn: (message) => warnings.push(message),
-    log: (message) => logs.push(message),
-  });
-
-  const result = await consumer.pull();
-  assert.equal(result.riderRejections, 4);
-  assert.equal(result.warnings.riderRejections, undefined);
-  assert.equal(usageQueueWarningCount(result), 0, 'field-level rider rejections do not dilute operational warnings');
-  assert.deepEqual(warnings, ['usage queue rejected rider fields: count=4']);
-  assert.deepEqual(logs, [
-    'usage queue ingested: records=1 inserted=1 duplicates=0 resolved=0 unresolved=1 warnings=0',
-  ]);
-  for (const value of rejectedValues) {
-    assert.equal([...warnings, ...logs].join('\n').includes(value), false);
-  }
+  const { summary, warnings } = importUsage(t, store, [proxyRecord({
+    request_id: 'queue-rider-rejection-count',
+    response_headers: {
+      'Request-Id': [rejectedValues[0]],
+      'Anthropic-Ratelimit-Unified-Fallback-Percentage': [rejectedValues[1]],
+      'Anthropic-Ratelimit-Unified-Status': [rejectedValues[2]],
+      'Anthropic-Ratelimit-Unified-Reset': [rejectedValues[3]],
+    },
+  })]);
+  assert.equal(summary.inserted, 1);
+  assert.equal(summary.riderRejections, 4);
+  assert.equal(summary.warnings.malformedRecords, 0, 'a rejected rider field does not make the record malformed');
+  assert.deepEqual(warnings, ['usage-ingest: pull-1.json: rejected rider fields: count=4']);
+  for (const value of rejectedValues) assert.equal(JSON.stringify([summary, warnings]).includes(value), false);
 });
 
 test('client-key hash-on-parse resolves exact mappings and skips keyless records', () => {
@@ -314,7 +314,7 @@ test('client-key hash-on-parse resolves exact mappings and skips keyless records
   }
 });
 
-test('TRIPWIRE ingest-attribution-discard-hardening — unresolved client identity never persists or logs', async (t) => {
+test('TRIPWIRE ingest-attribution-discard-hardening — unresolved client identity never persists or logs', (t) => {
   const mappedClientKey = 'queue-mapped-client-key-placeholder';
   const unknownClientKey = 'queue-unknown-client-key-placeholder';
   const mappedProfileLabel = 'Queue Mapped Profile Placeholder';
@@ -323,45 +323,23 @@ test('TRIPWIRE ingest-attribution-discard-hardening — unresolved client identi
   const revokedClientKey = 'queue-revoked-client-key-placeholder';
   const store = new Store(':memory:');
   t.after(() => store.close());
-  store.replaceClientKeyMap({
-    generation: 1,
-    entries: [{
-      keySha256: hash(mappedClientKey),
-      profileId: 'queue-mapped-profile-placeholder',
-      profileLabel: mappedProfileLabel,
-    }],
+  saveClientKey(store, {
+    keySha256: hash(mappedClientKey), profileId: 'queue-mapped-profile-placeholder', profileLabel: mappedProfileLabel,
   });
-  for (const key of [remoteClientKey, revokedClientKey]) {
-    store.addPoolClientKey({ keySha256: hash(key), machine: 'client-one', profileSlug: 'remote', profileLabel: 'Remote' });
-  }
-  store.revokePoolClientKey(hash(revokedClientKey));
-  const warnings = [];
-  const logs = [];
-  const consumer = new UsageQueueConsumer({
-    store,
-    managementKeyPath: '/placeholder-management-key',
-    baseUrl: 'http://127.0.0.1:43210',
-    readFile: async () => 'management-key-placeholder',
-    fetcher: async () => ({
-      ok: true,
-      text: async () => JSON.stringify({ usage: [
-        proxyRecord({ request_id: 'queue-mapped-attribution', api_key: mappedClientKey }),
-        proxyRecord({
-          request_id: 'queue-unresolved-attribution',
-          api_key: unknownClientKey,
-          profile_label: forgedUnknownLabel,
-        }),
-        proxyRecord({ request_id: 'queue-keyless-attribution', api_key: '' }),
-        proxyRecord({ request_id: 'queue-remote-attribution', api_key: remoteClientKey }),
-        proxyRecord({ request_id: 'queue-revoked-attribution', api_key: revokedClientKey }),
-      ] }),
+  saveRemoteKey(store, hash(remoteClientKey));
+  saveRemoteKey(store, hash(revokedClientKey), '2026-08-19T00:00:00.000Z');
+  const { summary, warnings } = importUsage(t, store, [
+    proxyRecord({ request_id: 'queue-mapped-attribution', api_key: mappedClientKey }),
+    proxyRecord({
+      request_id: 'queue-unresolved-attribution',
+      api_key: unknownClientKey,
+      profile_label: forgedUnknownLabel,
     }),
-    warn: (message) => warnings.push(message),
-    log: (message) => logs.push(message),
-  });
-
-  const result = await consumer.pull();
-  assert.equal(result.inserted, 5);
+    proxyRecord({ request_id: 'queue-keyless-attribution', api_key: '' }),
+    proxyRecord({ request_id: 'queue-remote-attribution', api_key: remoteClientKey }),
+    proxyRecord({ request_id: 'queue-revoked-attribution', api_key: revokedClientKey }),
+  ]);
+  assert.equal(summary.inserted, 5);
   assert.deepEqual(store.db.prepare(`
     SELECT request_id, profile_label, machine FROM request_usage ORDER BY request_id
   `).all().map((row) => ({ ...row })), [
@@ -373,7 +351,7 @@ test('TRIPWIRE ingest-attribution-discard-hardening — unresolved client identi
   ]);
 
   const persistedUsage = JSON.stringify(store.db.prepare('SELECT * FROM request_usage').all());
-  const emitted = [...warnings, ...logs].join('\n');
+  const emitted = JSON.stringify([summary, warnings]);
   assert.equal(persistedUsage.includes(mappedProfileLabel), true, 'only the resolved label is persisted');
   for (const forbidden of [
     mappedClientKey,
@@ -398,7 +376,7 @@ test('TRIPWIRE ingest-attribution-discard-hardening — unresolved client identi
   }
 });
 
-test('TRIPWIRE legacy invalid mapped labels degrade to NULL without dropping a destructive queue batch', async (t) => {
+test('TRIPWIRE legacy invalid mapped labels degrade to NULL without dropping the records', (t) => {
   const validClientKey = 'legacy-valid-label-key-placeholder';
   const overlongClientKey = 'legacy-overlong-label-key-placeholder';
   const controlClientKey = 'legacy-control-label-key-placeholder';
@@ -407,47 +385,19 @@ test('TRIPWIRE legacy invalid mapped labels degrade to NULL without dropping a d
   t.after(() => store.close());
   // Before issue #523, the report boundary admitted labels up to 256
   // characters and did not reject controls. Simulate that persisted state
-  // directly so the first post-upgrade queue pull cannot lose valid records.
-  store.replaceClientKeyMap({
-    generation: 1,
-    entries: [
-      {
-        keySha256: hash(validClientKey),
-        profileId: 'legacy-valid-profile-placeholder',
-        profileLabel: validProfileLabel,
-      },
-      {
-        keySha256: hash(overlongClientKey),
-        profileId: 'legacy-overlong-profile-placeholder',
-        profileLabel: 'x'.repeat(129),
-      },
-      {
-        keySha256: hash(controlClientKey),
-        profileId: 'legacy-control-profile-placeholder',
-        profileLabel: 'Legacy\nControl Profile Placeholder',
-      },
-    ],
-  });
-  const consumer = new UsageQueueConsumer({
-    store,
-    managementKeyPath: '/placeholder-management-key',
-    baseUrl: 'http://127.0.0.1:43210',
-    readFile: async () => 'management-key-placeholder',
-    fetcher: async () => ({
-      ok: true,
-      text: async () => JSON.stringify({ usage: [
-        proxyRecord({ request_id: 'legacy-valid-label-request', api_key: validClientKey }),
-        proxyRecord({ request_id: 'legacy-overlong-label-request', api_key: overlongClientKey }),
-        proxyRecord({ request_id: 'legacy-control-label-request', api_key: controlClientKey }),
-      ] }),
-    }),
-    warn: () => {},
-    log: () => {},
-  });
-
-  const result = await consumer.pull();
-  assert.equal(result.warnings.ingestFailures, 0);
-  assert.equal(result.inserted, 3);
+  // directly so reading a usage file later cannot lose valid records.
+  for (const [key, profileId, profileLabel] of [
+    [validClientKey, 'legacy-valid-profile-placeholder', validProfileLabel],
+    [overlongClientKey, 'legacy-overlong-profile-placeholder', 'x'.repeat(129)],
+    [controlClientKey, 'legacy-control-profile-placeholder', 'Legacy\nControl Profile Placeholder'],
+  ]) saveClientKey(store, { keySha256: hash(key), profileId, profileLabel });
+  const { summary } = importUsage(t, store, [
+    proxyRecord({ request_id: 'legacy-valid-label-request', api_key: validClientKey }),
+    proxyRecord({ request_id: 'legacy-overlong-label-request', api_key: overlongClientKey }),
+    proxyRecord({ request_id: 'legacy-control-label-request', api_key: controlClientKey }),
+  ]);
+  assert.equal(summary.warnings.malformedRecords, 0);
+  assert.equal(summary.inserted, 3);
   assert.deepEqual(store.db.prepare(`
     SELECT request_id, profile_label FROM request_usage ORDER BY request_id
   `).all().map((row) => ({ ...row })), [

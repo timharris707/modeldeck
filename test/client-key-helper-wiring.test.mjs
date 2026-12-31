@@ -1,6 +1,6 @@
-// Issue #522 — which key item a proxy-waiting profile reads, and the records
-// that prove what ModelDeck wrote. Nothing writes new routing any more
-// (decision 0047); test/claude-move-off-proxy.test.mjs covers taking it out.
+// Issue #522 — the key item names, and the records that prove what ModelDeck
+// wrote. Nothing writes new routing any more (decision 0047);
+// test/claude-move-off-proxy.test.mjs covers taking it out.
 //
 // Every fixture lives in a mkdtemp root: no shell profile outside it is
 // written, no live Keychain is read (the darwin cases inject the `exec`
@@ -20,11 +20,8 @@ import {
   clientKeyHelperCommand,
   clientKeyService,
 } from '../src/client-key-helper.mjs';
-import { claudePinnedEnvFileContent, claudeProxyPointerShellSnippet } from '../src/adapters/claude.mjs';
 
 const BASE_URL = 'http://127.0.0.1:8317';
-// Per-profile Keychain items exist only on macOS; elsewhere they are refused (#808).
-const macOnly = { skip: process.platform !== 'darwin' && 'per-profile client keys are macOS-only' };
 
 function fixture(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-522-'));
@@ -92,13 +89,7 @@ test('TRIPWIRE #522 helper-service-shape: only a derived, charset-restricted ser
   // per-profile service, and an empty slug cannot smuggle it back.
   assert.throws(() => assertClientKeyService("cli-proxy-api-client."), /\[a-z0-9-\]/);
   assert.throws(() => assertClientKeyService('other-service'), /client-key service/);
-
-  // Both generated shell surfaces validate before quoting.
-  assert.throws(() => claudeProxyPointerShellSnippet('cli-proxy-api-client.A'), /\[a-z0-9-\]/);
-  assert.throws(() => claudePinnedEnvFileContent('/profiles/one', true, 'evil; rm -rf /'), /client-key service/);
-  // …and validate even when the credential block is not emitted, so a bad
-  // resolution cannot lie dormant until the next routing change.
-  assert.throws(() => claudePinnedEnvFileContent('/profiles/one', false, 'evil'), /client-key service/);
+  assert.throws(() => clientKeyHelperCommand('evil; rm -rf /'), /client-key service/);
 });
 
 /**
@@ -160,22 +151,4 @@ test('TRIPWIRE #522 helper-record-survives-concurrent-save: a move recorded duri
     if (kind === 'save') assert.equal(after.metadata.somethingTheAppTracks, true);
     else assert.equal(after.metadata.claudePlan.rateLimitTier, 'placeholder-tier');
   }
-});
-
-test('#522 a profile still waiting on the proxy reads its OWN key item, never another profile\'s', macOnly, async (t) => {
-  const data = fixture();
-  t.after(() => data.close());
-  const first = data.store.saveAccount({ provider: 'claude', label: 'One', profileRef: data.firstHome });
-  const second = data.store.saveAccount({ provider: 'claude', label: 'Two', profileRef: data.secondHome });
-  const service = clientKeyService(first.id);
-  data.store.saveAccount({ ...first, metadata: { clientKeyHelper: { mode: 'per-profile', service, helper: clientKeyHelperCommand(service) } } });
-  for (const [home, helper] of [[data.firstHome, clientKeyHelperCommand(service)], [data.secondHome, LEGACY_CLIENT_KEY_HELPER]]) {
-    fs.writeFileSync(data.settingsOf(home), JSON.stringify({ env: { ANTHROPIC_BASE_URL: BASE_URL }, apiKeyHelper: helper }), { mode: 0o600 });
-  }
-  await data.service.activateAccount(second.id);
-  const env = fs.readFileSync(data.envFile, 'utf8');
-  assert.ok(env.includes(`find-generic-password -s ${LEGACY_CLIENT_KEY_SERVICE} -w`));
-  assert.ok(!env.includes(service));
-  await data.service.activateAccount(first.id);
-  assert.ok(fs.readFileSync(data.envFile, 'utf8').includes(service));
 });

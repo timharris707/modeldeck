@@ -32,7 +32,6 @@ function fixture(t, options = {}) {
     listProviderProcesses: async () => [],
     logWarehouseIngest: () => {},
     runDiagnostician: async () => ({}),
-    refitUsageEstimates: async () => ({}),
     ...options,
   });
   t.after(async () => {

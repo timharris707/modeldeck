@@ -2,6 +2,7 @@
 
 - Date: 2026-08-17
 - Links: control-plane grilling close record, quota-control-plane-verification.md
+- Ended in part by 0048 (2026-12-29): the two steps that need a proxy, wire grade and pool features, are gone. The rest stands
 
 The post-1.0 arc is chartered as **receipts-first**: "Your subscriptions, with
 receipts" — measurement, diagnosis, protection; never limit-evasion framing;

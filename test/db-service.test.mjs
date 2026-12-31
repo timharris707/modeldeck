@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { LEGACY_CLIENT_KEY_HELPER, LEGACY_CLIENT_KEY_SERVICE, clientKeyShellFetch } from '../src/client-key-helper.mjs';
+import { LEGACY_CLIENT_KEY_HELPER } from '../src/client-key-helper.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -61,42 +61,22 @@ test('launch specs preserve project identity with process-scoped profile homes',
   } finally { data.close(); }
 });
 
-test('the MAPPED account decides the launch credential, not the launching shell (#278 review, blocker 1)', async () => {
+test('TRIPWIRE: a launch drops the proxy key its shell may carry and never fetches one, whatever the profile\'s settings say (#278 review, blocker 1)', async () => {
   const data = fixture();
   try {
     const service = new ModelDeckService(data.store, { projectsRoot: path.dirname(data.projectPath), claudeProfilesDir: data.claudeProfilesDir, claudePath: 'claude', codexPath: 'codex' });
-    // The fixture profile has no settings.json → not cliproxy-routed: the
-    // spec must direct the launcher to clear a ModelDeck-managed key
-    // inherited from a proxied shell, and the preview must show the
-    // guarded clear so a dry-run tells the same story the spawn enacts.
-    const direct = await service.launchSpec('claude', path.join(data.projectPath, 'apps', 'web'));
-    assert.equal(direct.credential, 'clear-managed');
-    assert.match(direct.preview, /MODELDECK_MANAGED_ANTHROPIC_API_KEY.*unset ANTHROPIC_API_KEY/s);
-    assert.ok(!('ANTHROPIC_API_KEY' in direct.env), 'spec env must never carry a credential value');
-
-    // Route the profile at a loopback CLIProxy → the spec flips to the
-    // #277 pointer directive, resolved at spawn time by the launcher.
-    fs.writeFileSync(path.join(data.claudeBusinessHome, 'settings.json'), JSON.stringify({
-      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' },
-      apiKeyHelper: LEGACY_CLIENT_KEY_HELPER,
-    }));
-    const routed = await service.launchSpec('claude', path.join(data.projectPath, 'apps', 'web'));
-    assert.equal(routed.credential, 'cliproxy-pointer');
-    assert.ok(routed.preview.includes(clientKeyShellFetch(LEGACY_CLIENT_KEY_SERVICE)));
-    // CodeRabbit (PR #301): the pasted preview must be as trace-safe and
-    // path-safe as the generated env file — same guarded fragment.
-    if (process.platform === 'darwin') assert.ok(routed.preview.includes('${MODELDECK_SECURITY_BIN:-/usr/bin/security}'));
-    assert.ok(routed.preview.includes('case $- in *x*) __modeldeck_xtrace=1; set +x;; esac'));
-    assert.ok(routed.preview.includes('if [ -n "${__modeldeck_key:-}" ]; then export ANTHROPIC_API_KEY'));
-    assert.ok(!('ANTHROPIC_API_KEY' in routed.env), 'spec env must never carry a credential value');
-
-    // A NON-loopback base URL (corporate gateway) is NOT CLIProxy routing:
-    // no pointer — and the managed-key clear still applies.
-    fs.writeFileSync(path.join(data.claudeBusinessHome, 'settings.json'), JSON.stringify({
-      env: { ANTHROPIC_BASE_URL: 'https://gateway.example.com' },
-    }));
-    const gateway = await service.launchSpec('claude', path.join(data.projectPath, 'apps', 'web'));
-    assert.equal(gateway.credential, 'clear-managed');
+    for (const settings of [
+      null,
+      { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' }, apiKeyHelper: LEGACY_CLIENT_KEY_HELPER },
+      { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' } },
+      { env: { ANTHROPIC_BASE_URL: 'https://gateway.example.com' } },
+    ]) {
+      if (settings) fs.writeFileSync(path.join(data.claudeBusinessHome, 'settings.json'), JSON.stringify(settings));
+      const spec = await service.launchSpec('claude', path.join(data.projectPath, 'apps', 'web'));
+      assert.match(spec.preview, /&& if \[ "\$\{MODELDECK_MANAGED_ANTHROPIC_API_KEY:-\}" = "1" \]; then unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY; fi; CLAUDE_CONFIG_DIR=/);
+      assert.doesNotMatch(JSON.stringify(spec), /export ANTHROPIC_API_KEY|find-generic-password|pool-client-key|cli-proxy-api-client/);
+      assert.deepEqual(Object.keys(spec.env), ['CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR']);
+    }
   } finally { data.close(); }
 });
 

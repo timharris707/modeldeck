@@ -118,20 +118,6 @@ body {
 .filters { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
 .filter-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); }
 
-.member-blackout-alerts { display: grid; gap: 6px; margin-bottom: 20px; }
-.member-blackout-alert {
-  display: flex; align-items: baseline; gap: 9px;
-  border: 1px solid var(--critical); border-radius: 7px;
-  background: var(--surface); color: var(--text-primary);
-  padding: 8px 10px; font-size: 12px;
-}
-.member-blackout-badge {
-  flex: none; font-size: 10px; font-weight: 700;
-  letter-spacing: 0.06em; text-transform: uppercase;
-  border-radius: 3px; padding: 1px 5px;
-  background: var(--critical); color: #fff;
-}
-
 .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .segmented button {
   background: transparent; border: 0; padding: 5px 11px; font: inherit; font-size: 12px;
@@ -140,7 +126,6 @@ body {
 .segmented button + button { border-left: 1px solid var(--border); }
 .segmented button:hover { color: var(--text-primary); background: var(--surface-2); }
 .segmented button[aria-pressed='true'] { background: var(--surface-2); color: var(--text-primary); font-weight: 600; }
-.segmented.lens button[aria-pressed='true'] { background: var(--cat-1); color: #fff; }
 
 /* ---- hero ---- */
 
@@ -248,7 +233,6 @@ table.data .muted { color: var(--text-muted); }
 table.data tbody tr.clickable { cursor: pointer; }
 table.data tbody tr.clickable:hover { background: var(--surface-2); }
 .cell-key { display: inline-flex; align-items: center; gap: 8px; }
-.cell-swatch { width: 9px; height: 9px; border-radius: 2px; flex: none; }
 
 /* ---- misc ---- */
 

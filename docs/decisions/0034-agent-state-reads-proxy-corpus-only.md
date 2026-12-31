@@ -2,6 +2,7 @@
 
 - Date: 2026-08-17
 - Links: control-plane grilling close record, blume-sidecar-teardown §11 Q8, .claude/handoff-archive-2026-08-17-m1-provisioning.md
+- Ended in part by 0048 (2026-12-29): there is no proxy data any more. The rule stands
 
 Any ModelDeck feature that reports on **live** agent or harness activity (fleet
 pulse, the diagnostician's activity views, any watcher) reads only (a) proxy-side

@@ -2,6 +2,7 @@
 
 - Date: 2026-08-14
 - Links: #422, #401
+- Ended by 0048 (2026-12-29): ModelDeck includes no proxy and takes none over
 
 The supervising process is identified by the actual executable being run, never by
 name-matching "cliproxyapi" — the field machine ran an unrelated rebalance cron whose

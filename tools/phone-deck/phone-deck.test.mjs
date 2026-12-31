@@ -26,11 +26,10 @@ mock.method(fs, 'readFile', forbidden);
 mock.method(globalThis, 'fetch', forbidden);
 syncBuiltinESMExports();
 const {
-  createDeckReader, buildDeck, mergeAccounts, headlineOf, weightOf, windowTitle, windowRank,
-  severity, hidden, planLabel, signInOf, hostAllowed, SAFE_PATH, DOWN_AFTER, handle, isMain, hubPoolOf,
+  createDeckReader, buildDeck, mergeAccounts, headlineOf, windowTitle, windowRank,
+  severity, hidden, planLabel, signInOf, hostAllowed, SAFE_PATH, DOWN_AFTER, handle, isMain,
   withDirect, directWarning,
 } = await import('./server.mjs');
-const { poolMemberTag } = await import('../../src/pool-member-tag.mjs');
 after(() => {
   try {
     for (const fn of [http.createServer, childProcess.execFile, fs.readdir, fs.readFile, globalThis.fetch]) {
@@ -112,25 +111,24 @@ test('headline: lowest non-spend window leads without a weekly; earlier reset br
   assert.equal(headlineOf([], 'claude'), -1);
 });
 
-test('weight: member preserves number including zero, absent is null, missing M5 account is undefined', () => {
-  const codex = (extra = {}) => account('a', { provider: 'codex', ...extra });
-  assert.equal(weightOf(codex({ proxyPool: 'member', proxyWeight: 7 })), 7);
-  assert.equal(weightOf(codex({ proxyPool: 'member', proxyWeight: 0 })), 0);
-  assert.equal(weightOf(codex({ proxyPool: 'absent', proxyWeight: 7 })), null);
-  assert.equal(weightOf(codex()), null);
-  assert.equal(weightOf(undefined), undefined);
-  const states = { M5: machine('M5'), M1: machine('M1', [codex({ proxyPool: 'member', proxyWeight: 9 })]) };
-  assert.equal(buildDeck(states, NOW).accounts[0].weight, undefined);
-  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(buildDeck(states, NOW))).accounts[0], 'weight'), false);
-});
-
-test('TRIPWIRE claude-has-no-weight: a Claude card sends no weight, whatever the daemon says', () => {
-  for (const extra of [{}, { proxyPool: 'member', proxyWeight: 7 }, { proxyPool: 'absent' }]) {
-    // null would draw "Outside the proxy pool" on the page.
-    assert.equal(weightOf(account('a', extra)), undefined);
-    const deck = buildDeck({ Studio: machine('Studio', [account('a', extra)]) }, NOW);
-    assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(deck)).accounts[0], 'weight'), false);
+// TRIPWIRE no-pool-on-the-page: ModelDeck has no proxy pool any more. The page
+// may read a daemon of 1.1.31 or older, which still reports one, or a newer
+// one, which says nothing; neither may bring back a weight, a pool record or
+// the "Outside the proxy pool" mark. A page left open since 1.1.31 lists only
+// accounts that say `reads`, and draws that mark when `weight` is null.
+test('TRIPWIRE no-pool-on-the-page: no weight, pool record or pool mark, whatever the daemon says', async () => {
+  const pools = [{}, { proxyPool: 'member', proxyWeight: 7, proxyCredential: 'error' }, { proxyPool: 'absent' }];
+  const accounts = pools.flatMap((extra, i) => [account(`c${i}`, extra), account(`x${i}`, { provider: 'codex', codexAccountId: `acct-${i}`, ...extra })]);
+  for (const states of [{ Studio: machine('Studio', accounts) }, { M5: machine('M5', accounts), M1: machine('M1') },
+    { Studio: listedMachine('Studio', { accounts, usage: [] }, null) }]) {
+    const deck = buildDeck(states, NOW);
+    assert.equal(deck.accounts.length, accounts.length);
+    for (const card of deck.accounts) assert.deepEqual([Object.hasOwn(card, 'weight'), card.reads], [false, true]);
+    assert.doesNotMatch(JSON.stringify(deck), /pool|"weight"/i);
   }
+  const { reader } = fixtureReader({ SOURCES: 'local' }, { accounts, usage: [] });
+  assert.doesNotMatch((await response(reader, '/api/status')).body, /pool|"weight"/i);
+  assert.doesNotMatch(page, /proxy pool|routing weight|signed in to the pool/i);
 });
 
 test('privacy: serialized deck excludes emails, UUIDs, credentials, and identity fields', () => {
@@ -146,7 +144,7 @@ test('privacy: serialized deck excludes emails, UUIDs, credentials, and identity
     { bucketStart: '2026-10-22T11:00:00Z', lastUsedPercent: 20 },
   ] }]]);
   states.M5.forecast = { accounts: [{ accountId: uuid, scope: 'week', status: 'forecast', dryAt: '2026-10-23T12:00:00Z' }] };
-  const deck = buildDeck(states, NOW, { histories, pool: { grok: 1, antigravity: 2 } });
+  const deck = buildDeck(states, NOW, { histories });
   assert.ok(deck.accounts[0].history);
   assert.ok(deck.accounts[0].forecast);
   const json = JSON.stringify(deck);
@@ -248,6 +246,7 @@ test('sign-in state distinguishes idle expiry, repeated renewal failure, and dup
 test('a Claude card says what holds up its move off the proxy, without the email', () => {
   const email = 'other@example.invalid';
   assert.deepEqual(signInOf(account('a', { proxyMove: 'wrong-login', proxyMoveSignedInAs: email })), { state: 'needed', text: 'Signed in as someone else' });
+  assert.deepEqual(signInOf(account('a', { proxyMove: 'waiting', authState: 'ok' })), { state: 'needed', text: "Claude can't connect here" });
   const waits = { proxyMove: 'signin' };
   assert.deepEqual(signInOf(account('a', waits)), { state: 'needed', text: 'Sign in needed' });
   assert.deepEqual(signInOf(account('a', { ...waits, authState: 'signin-required', signinReason: 'expired' })), { state: 'needed', text: 'Sign in needed' });
@@ -267,11 +266,11 @@ const response = async (reader, url = '/api/deck', method = 'GET', host = 'local
 };
 const fixtureReader = (env = { SOURCES: 'local' }, state) => {
   const now = Date.now();
-  state ??= { accounts: [account('probe', { proxyPool: 'member', proxyWeight: 7 })], usage: [{
+  state ??= { accounts: [account('probe')], usage: [{
     ...usage('probe', 'week', 70), observedAt: new Date(now).toISOString(),
     resetsAt: new Date(now + 86_400_000).toISOString(),
   }] };
-  const calls = { fetch: [], exec: [], readdir: [] };
+  const calls = { fetch: [], exec: [] };
   const reader = createDeckReader(env, {
     fetch: async (url, options) => {
       calls.fetch.push([url, options]);
@@ -282,21 +281,19 @@ const fixtureReader = (env = { SOURCES: 'local' }, state) => {
       return { ok: true, json: async () => path === '/api/state' ? state : path.endsWith('history') ? { rows: [] } : { accounts: [] } };
     },
     execFile: (...args) => { calls.exec.push(args); args.at(-1)(new Error('offline fixture')); },
-    readdir: async (...args) => { calls.readdir.push(args); return ['xai-probe.json', 'antigravity-probe.json']; },
   });
   return { reader, calls };
 };
 
-test('TRIPWIRE hub mode: zero SSH or pool directory reads; only local daemon GETs', async () => {
+test('TRIPWIRE hub mode: zero SSH; only local daemon GETs', async () => {
   const { reader, calls } = fixtureReader({ SOURCES: 'local', MACHINE_LABEL: 'Pool Studio' });
   const res = await response(reader);
   assert.equal(res.status, 200);
-  assert.deepEqual({ ssh: calls.exec.length, readdir: calls.readdir.length }, { ssh: 0, readdir: 0 });
+  assert.equal(calls.exec.length, 0);
   assert.equal(calls.fetch.length, 3, 'state, forecast and weekly history');
   const deck = JSON.parse(res.body);
   assert.deepEqual(deck.sources.map((s) => s.name), ['Pool Studio']);
-  assert.equal(deck.accounts.length, 1, 'no placeholder pool cards');
-  assert.equal(Object.hasOwn(deck.accounts[0], 'weight'), false);
+  assert.equal(deck.accounts.length, 1);
   assert.deepEqual(deck.accounts[0].feeds, ['Pool Studio']);
   assert.equal(deck.accounts[0].windows[0].source, 'Pool Studio');
 });
@@ -306,8 +303,7 @@ test('status: cold build, allowlist, shared cache, HEAD, host and method guards,
   const first = await response(reader, '/api/status');
   assert.equal(first.status, 200);
   const status = JSON.parse(first.body);
-  assert.deepEqual(Object.keys(status), ['generatedAt', 'sources', 'pool']);
-  assert.deepEqual(status.pool, { readAt: status.sources[0].readAt, members: [] }, 'the probe has no identity to tag');
+  assert.deepEqual(Object.keys(status), ['generatedAt', 'sources']);
   assert.deepEqual(Object.keys(status.sources[0]), ['name', 'ok', 'reachable', 'readAt']);
   assert.deepEqual(status.sources, [{ name: 'Studio', ok: true, reachable: true, readAt: status.sources[0].readAt }]);
   assert.ok(Number.isFinite(Date.parse(status.generatedAt)));
@@ -347,50 +343,13 @@ test('MACHINE_LABEL: default, boundaries, safe characters, invalid values reject
   }
 });
 
-test('default mode retains both sources, remote reads, pool counts and output', async () => {
+test('default mode retains both sources, remote reads and output', async () => {
   const { reader, calls } = fixtureReader({});
   const deck = await reader();
   assert.deepEqual(deck.sources.map((s) => s.name), ['M5', 'M1']);
   assert.equal(calls.exec.length, 2);
   assert.equal(calls.exec[0][0], 'ssh');
-  assert.equal(calls.readdir.length, 1);
-  assert.deepEqual(deck.accounts.slice(1), [
-    { id: 'g1', provider: 'grok', label: 'Grok', reads: false, note: 'Signed in to the M1 proxy pool. ModelDeck doesn’t read its usage yet.' },
-    { id: 'ag1', provider: 'antigravity', label: 'Antigravity', reads: false, note: 'Signed in to the M1 proxy pool. ModelDeck doesn’t read its usage yet.' },
-  ]);
-  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(deck)).accounts[0], 'weight'), false);
-});
-
-test('TRIPWIRE hub pool (#827): status lists pool members by tag only; deck and two-Mac mode carry none', async () => {
-  const email = 'Pool.Member@example.invalid';
-  const codexId = 'acct-0123456789abcdef0123456789abcdef';
-  const state = { accounts: [
-    account('c1', { label: 'ClickAI Skills', identity: email, proxyPool: 'member', proxyWeight: 6,
-      proxyFableExcluded: true, proxyCredential: 'error', proxyCredentialDetail: 'token for probe@example.invalid expired' }),
-    account('c2', { label: 'Outside Pool', identity: 'lend@example.invalid', proxyPool: 'absent' }),
-    account('c3', { label: 'Disabled', identity: 'off@example.invalid', proxyPool: 'member', proxyWeight: 3, enabled: false }),
-    account('c4', { label: 'No identity', proxyPool: 'member', proxyWeight: 2 }),
-    { id: 'x1', provider: 'codex', label: 'Codex Probe', enabled: true, codexAccountId: codexId, proxyPool: 'member', proxyWeight: 0 },
-    { id: 'x2', provider: 'codex', label: 'Codex Outside', enabled: true, codexAccountId: 'acct-outside', proxyPool: 'absent' },
-    { id: 'x3', provider: 'codex', label: 'Codex Off', enabled: false, codexAccountId: 'acct-off', proxyPool: 'member', proxyWeight: 3 },
-    { id: 'x4', provider: 'codex', label: 'Codex Unknown', enabled: true, proxyPool: 'member', proxyWeight: 2 },
-  ], usage: [] };
-  const { reader } = fixtureReader({ SOURCES: 'local', MACHINE_LABEL: 'Mini' }, state);
-  const body = (await response(reader, '/api/status')).body;
-  const status = JSON.parse(body);
-  assert.deepEqual(status.pool, { readAt: status.sources[0].readAt, members: [
-    { provider: 'codex', match: poolMemberTag('codex', codexId), weight: 0, fableExcluded: false,
-      credential: null, credentialDetail: null },
-  ] }, 'members only: never Claude, nor the absent, disabled or unidentified accounts');
-  assert.equal(poolMemberTag('claude', email), poolMemberTag('claude', ' pool.member@EXAMPLE.invalid'));
-  for (const leak of [email.toLowerCase(), codexId, 'Outside Pool', 'ClickAI', 'Codex Probe', 'c1', 'x1']) {
-    assert.ok(!body.toLowerCase().includes(leak.toLowerCase()), `status leaked ${leak}`);
-  }
-  const deck = JSON.parse((await response(reader)).body);
-  assert.equal(Object.hasOwn(deck, 'pool') || Object.hasOwn(deck, 'hubPool'), false, 'the page\'s own deck is unchanged');
-  const twoMacs = { M5: machine('M5', state.accounts), M1: machine('M1', state.accounts) };
-  assert.equal(hubPoolOf(twoMacs), undefined);
-  assert.equal(Object.hasOwn(buildDeck(twoMacs, NOW), 'hubPool'), false, 'only a pool host publishes its pool');
+  assert.equal(deck.accounts.length, 1);
 });
 
 test('TRIPWIRE privacy: sensitive daemon fields cannot reach deck or status, including display text', async () => {
@@ -457,18 +416,44 @@ test('page: all three views and offline copy use the configured source label', (
   assert.doesNotMatch(page, /Reading the M5 and the M1/);
 });
 
+// index.html is read from disk for each visit, so an updated folder shows it
+// while a 1.1.31 server still runs. That one lists accounts with no windows.
+test('page: every view still draws from a 1.1.31 server that lists an account nobody reads', async () => {
+  const deck = buildDeck({ Studio: machine('Studio', [account('a')], [usage('a', 'week', 70)]) }, NOW);
+  const unread = (id) => ({ id, provider: 'grok', label: 'Old sign-in', reads: false, note: 'placeholder' });
+  deck.accounts.push(unread('g1'), unread('g2'));
+  for (const variant of ['A', 'B', 'C']) {
+    const elements = {};
+    const element = (id) => (elements[id] ??= { innerHTML: '', style: { setProperty() {} }, classList: { add() {}, remove() {} },
+      addEventListener() {}, querySelectorAll: () => [] });
+    const context = vm.createContext({
+      document: { getElementById: element, addEventListener() {}, visibilityState: 'visible' },
+      location: { href: `http://localhost/?variant=${variant}` }, history: { replaceState() {} }, URL,
+      window: { innerWidth: 390, addEventListener() {} }, matchMedia: () => ({ matches: true }),
+      localStorage: { getItem: () => null, setItem() {} }, setInterval() {}, setTimeout() {}, clearTimeout() {},
+      fetch: async () => ({ ok: true, json: async () => structuredClone(deck) }),
+    });
+    vm.runInContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], context);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(elements.app.innerHTML, /Probe/, variant);
+    assert.doesNotMatch(elements.app.innerHTML, /Old sign-in/, variant);
+  }
+});
+
 test('default projection: serialized fixture remains byte-identical to the pre-hub server', () => {
   const states = {
     M5: machine('M5', [account('remote', { metadata: { plan: 'pro' }, proxyPool: 'member', proxyWeight: 3 })],
       [usage('remote', 'week', 70), usage('remote', '5h', 40)]),
     M1: machine('M1', [account('local')], [usage('local', 'week', 80)]),
   };
-  const deck = buildDeck(states, NOW, { pool: { grok: 1, antigravity: 2 } });
+  const deck = buildDeck(states, NOW);
   for (const source of deck.sources) delete source.ok; // New status field; preserve every pre-hub field.
-  // Claude lost its weight on purpose (decision 0047); every other byte stays.
-  assert.equal(deck.accounts[0].provider, 'claude');
-  assert.equal(deck.accounts[0].weight, undefined);
-  deck.accounts[0].weight = 3;
+  // The pool left on purpose: put back the weight, in its old place, and the
+  // three cards of pool sign-ins nobody read. Every other byte stays.
+  const [{ id, provider, label, color, plan, ...rest }] = deck.accounts;
+  deck.accounts[0] = { id, provider, label, color, plan, weight: 3, ...rest };
+  const unread = (key, name, text) => ({ id: key, provider: name, label: text, reads: false, note: 'Signed in to the M1 proxy pool. ModelDeck doesn’t read its usage yet.' });
+  deck.accounts.push(unread('g1', 'grok', 'Grok'), unread('ag1', 'antigravity', 'Antigravity 1'), unread('ag2', 'antigravity', 'Antigravity 2'));
   const json = JSON.stringify(deck);
   // Captured from HEAD's server before this change, with exactly this fixture.
   assert.equal(createHash('sha256').update(json).digest('hex'), '27251b4acfd152f6462d20e528b7cfa05e82ed3a24d05a1ab978b1ac2ea4858b');
@@ -547,7 +532,6 @@ test('logs: non-JSON response bodies never appear in either mode', async (t) => 
     const reader = createDeckReader(env, {
       fetch: async () => ({ ok: true, json: async () => JSON.parse(body) }),
       execFile: (...args) => args.at(-1)(null, body),
-      readdir: async () => [],
     });
     await reader();
   }
@@ -653,7 +637,7 @@ test('installer: invalid config refuses before plist or service changes', { skip
 });
 
 test('docs: hub cutover command, Studio address, read modes and status contract', () => {
-  const hub = readme.split('## Run on the pool host (hub mode)')[1].split('## Open on')[0];
+  const hub = readme.split('## Run for one computer (hub mode)')[1].split('## Open on')[0];
   assert.match(hub, /tailscale serve --bg --tcp=3871 tcp:\/\/127\.0\.0\.1:3871/);
   assert.match(hub, /Tim.s OK at cutover/);
   assert.match(hub, /never use[\s\S]*Funnel/);
@@ -687,7 +671,6 @@ test('reader: DAEMON_PORT from its settings picks the daemon it reads', async ()
       return { ok: true, json: async () => (path === '/api/state' ? { accounts: [], usage: [] } : path.endsWith('history') ? { rows: [] } : { accounts: [] }) };
     },
     execFile: (...args) => args.at(-1)(new Error('offline fixture')),
-    readdir: async () => [],
   });
   assert.equal((await response(reader)).status, 200);
   assert.deepEqual([...origins], ['http://127.0.0.1:13867']);
@@ -778,7 +761,6 @@ test('deck: Studio labels, Linux readings; one card, no sign-in warning, source 
   const card = deck.accounts[0];
   assert.equal(card.label, 'Probe Account');
   assert.equal(card.signIn, null);
-  assert.equal(card.weight, undefined, 'no pool host is read in this mode');
   assert.deepEqual(card.windows.map((w) => [w.title, w.remaining, w.source]), [['Weekly · all models', 90, 'Linux · T3']]);
   assert.deepEqual(card.feeds, ['Linux · T3']);
   assert.equal(card.direct, true, 'the page shows this card’s age even when fresh');
@@ -833,7 +815,6 @@ test('reader: listed machines read daemons and direct sign-ins; the reader goes 
       else setImmediate(() => callback(null, JSON.stringify(directOut('probe', [[10, 0]]))));
       return { stdin };
     },
-    readdir: async () => { throw new Error('the pool directory is never listed in this mode'); },
   });
   const deck = await reader();
   const direct = execs.find((e) => !e.args.at(-1).startsWith('curl'));
@@ -856,12 +837,6 @@ test('deck: daemon and direct names for the same window merge, and the newer one
   const perModel = { accounts: [account('s1', { metadata: { claudeAccountUuid: UUID } })], usage: [usage('s1', 'Fable weekly', 70)] };
   const both = buildDeck({ Studio: listedMachine('Studio', perModel, directOut('modeldeck', [[10, 60_000]])) }, NOW).accounts[0];
   assert.deepEqual(both.windows.map((w) => w.title), ['Weekly · all models', 'Weekly · Fable'], 'per-model weeklies stay separate');
-});
-
-test('pool: a single local machine listed with MACHINES sends no hubPool; SOURCES=local still does (#834 review)', () => {
-  const state = { accounts: [account('p', { proxyPool: 'member', proxyWeight: 3, identity: 'probe@example.test' })], usage: [] };
-  assert.equal('hubPool' in buildDeck({ Studio: listedMachine('Studio', state, null) }, NOW), false);
-  assert.equal(hubPoolOf({ Studio: { ...machine('Studio', state.accounts), remote: false } }) !== undefined, true);
 });
 
 test('installer: choosing MACHINES drops saved hub settings, and choosing the hub drops saved MACHINES (#834 review)', { skip: MACOS_ONLY }, async () => {
@@ -943,7 +918,6 @@ test('TRIPWIRE a direct-only machine is never asked for a daemon state', async (
       else setImmediate(() => callback(null, JSON.stringify(agentsDirect)));
       return { stdin };
     },
-    readdir: async () => { throw new Error('no pool listing in this mode'); },
   });
   const deck = await reader();
   assert.equal(remoteCommands.filter((c) => c.startsWith('curl')).length, 0, 'no daemon read on the direct-only machine');

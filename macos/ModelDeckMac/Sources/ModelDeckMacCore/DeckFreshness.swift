@@ -278,7 +278,7 @@ public enum DeckFreshness {
         var hasCurrent = false
         for id in ids {
             let account = accountsByID[id]
-            if let account, usesRemotePool(for: account, proxy: state.proxy) { continue }
+            if let account, usagePageCovers(account, proxy: state.proxy) { continue }
             let observedAt = newestByAccount[id]
             let ageStale = observedAt.map {
                 isStale(observedAt: $0, now: now, autoRefreshInterval: autoRefreshInterval)
@@ -293,7 +293,7 @@ public enum DeckFreshness {
                     reason = .keychainAccess
                 } else if account.proxyMove == .wrongLogin {
                     reason = .wrongLogin
-                } else if let recovery = signInRecovery(for: account) {
+                } else if let recovery = signInRecovery(for: account), recovery.explainsOldNumbers {
                     reason = recovery.tone == .idle ? .idle : .signedOut
                 } else {
                     reason = .unexplained(errorMessage: account.lastRefreshError?.message)
@@ -414,13 +414,28 @@ public enum DeckFreshness {
         public var tooltip: String
         public var accessibilityLabel: String
         public var tone: Tone
+        public var wayOut: WayOut
+
+        /// What the person can do about it.
+        public enum WayOut: Equatable, Sendable {
+            case signIn
+            case connectDirectly
+            /// Only editing the settings file by hand helps, so no button.
+            case editSettings
+        }
+
+        /// A sign-in says why the numbers are old. An address in the settings
+        /// does not, so such a card shows their age as well.
+        public var explainsOldNumbers: Bool { wayOut == .signIn }
 
         public init(
             text: String,
             tooltip: String,
             accessibilityLabel: String,
-            tone: Tone = .signedOut
+            tone: Tone = .signedOut,
+            wayOut: WayOut = .signIn
         ) {
+            self.wayOut = wayOut
             self.text = text
             self.tooltip = tooltip
             self.accessibilityLabel = accessibilityLabel
@@ -451,12 +466,11 @@ public enum DeckFreshness {
     /// multi-account deck decays into sign-in failures with no visible cause.
     static let signInRecoveryClaudeDetail = "Claude keeps only the active subscription's sign-in fresh, so other subscriptions' sign-ins expire until they are next signed in. Activating this subscription and running Claude Code once may also renew it."
 
-    /// A remote Mac deliberately has no local sign-in for pool accounts (#832).
-    /// A Claude one whose own sessions use its sign-in does need it: still on
-    /// the old proxy, or moved off it and signed out since.
-    public static func usesRemotePool(for account: DeckAccount, proxy: DeckProxyStatus?) -> Bool {
-        proxy?.role == .remote && !account.needsSignInToLeaveProxy && account.proxyMove != .moved
-            && account.authState == "signin-required"
+    /// On a Mac that shows another computer's usage page, a subscription
+    /// with no sign-in here is quiet: its numbers come from the page (#832). Not
+    /// the active one, because `claude` or `codex` runs on it.
+    public static func usagePageCovers(_ account: DeckAccount, proxy: DeckProxyStatus?) -> Bool {
+        proxy?.hub != nil && !account.isDefault && account.authState == "signin-required"
             && account.signinReason?.lowercased() == "missing"
     }
 
@@ -464,7 +478,9 @@ public enum DeckFreshness {
     /// account (issue #89's authState) — pure derivation, no clock. The
     /// keychain-denied notice never coexists with this one: `authState` is
     /// single-valued, and the row model gives #98's notice precedence.
-    /// Remote pool accounts missing a local sign-in need no recovery (#832).
+    /// One the usage page covers needs no recovery (#832). A Claude one whose
+    /// settings still name an address ModelDeck could not take out has a notice
+    /// in the same slot, also while it is signed in.
     ///
     /// Issue #149: the notice splits by tone on `signinReason`. "expired"
     /// (idle-decay) renders the calm neutral idle text; "missing" — or an
@@ -473,8 +489,25 @@ public enum DeckFreshness {
     /// story for Claude and the last-refresh-error line; both occupy the
     /// same single notice slot and drive the same #118 one-click path.
     public static func signInRecovery(for account: DeckAccount, proxy: DeckProxyStatus? = nil) -> SignInRecovery? {
-        guard !usesRemotePool(for: account, proxy: proxy) else { return nil }
+        guard !usagePageCovers(account, proxy: proxy) else { return nil }
         if account.needsSignInToLeaveProxy { return leaveProxyRecovery(for: account) }
+        if account.proxyMove == .waiting, !account.keychainAccessDenied {
+            let text = ProxyPool.waitingTitle
+            let detail = "This subscription still points at the proxy ModelDeck used to have. Connect it directly and "
+                + "it uses its own Claude sign-in. If Claude asks, sign in once."
+            return SignInRecovery(
+                text: text, tooltip: detail, accessibilityLabel: "\(text). \(detail)",
+                wayOut: .connectDirectly
+            )
+        }
+        if account.proxyMove == .unreadable, !account.keychainAccessDenied, account.healthChip != .signInAgain {
+            let text = ProxyPool.unreadableTitle
+            let detail = ProxyPool.unreadableText(for: account)
+            return SignInRecovery(
+                text: text, tooltip: detail, accessibilityLabel: "\(text). \(detail)",
+                wayOut: .editSettings
+            )
+        }
         let renewalFailures = account.provider == "claude"
             ? (account.renew?.consecutiveFailures ?? 0)
             : 0
@@ -524,26 +557,29 @@ public enum DeckFreshness {
         )
     }
 
-    /// The card for a Claude subscription ModelDeck could not take off the old
-    /// proxy without a person: it has no working sign-in of its own, or it is
-    /// signed in as someone else.
+    /// The card for a Claude subscription only a person can finish moving: it is
+    /// signed in as someone else, or, from a 1.1.31 daemon, has no working
+    /// sign-in of its own.
     private static func leaveProxyRecovery(for account: DeckAccount) -> SignInRecovery {
         let text: String
         let detail: String
         if account.proxyMove == .wrongLogin {
-            text = "Signed in as \(account.proxyMoveSignedInAs ?? "someone else")"
-            if let expected = account.identity, !expected.isEmpty {
-                detail = "This subscription belongs to \(expected), so ModelDeck left it on the old proxy. "
-                    + "Sign in as \(expected) and it moves to a direct connection by itself."
+            let current = account.proxyMoveSignedInAs ?? "someone else"
+            let expected = account.identity.flatMap { $0.isEmpty ? nil : $0 }
+            text = "Signed in as \(current)"
+            if let expected {
+                detail = "This subscription still points at the old proxy, because it is signed in as \(current). "
+                    + "Sign in as \(expected) and it connects directly."
             } else {
                 // No saved email (the daemon sends ""): another subscription has this one.
-                detail = "This sign-in is also the email of another subscription here. "
-                    + "Sign in with the email this subscription is for."
+                detail = "This subscription still points at the old proxy, because its sign-in is also the email "
+                    + "of another subscription here. Sign in with the email this subscription is for and it "
+                    + "connects directly."
             }
         } else {
             text = "Sign in to keep using this subscription"
-            detail = "This subscription still goes through the old proxy, which ModelDeck no longer uses for Claude. "
-                + "Sign in once and it moves to a direct connection by itself."
+            detail = "ModelDeck no longer sends Claude through a proxy, so this subscription needs its own sign-in. "
+                + "Sign in once and it connects directly."
         }
         return SignInRecovery(text: text, tooltip: detail, accessibilityLabel: "\(text). \(detail)")
     }

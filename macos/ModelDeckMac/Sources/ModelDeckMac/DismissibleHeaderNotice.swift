@@ -66,3 +66,42 @@ struct DismissibleHeaderNotice<Content: View>: View {
         .animation(.easeInOut(duration: 0.12), value: isHovering)
     }
 }
+
+/// A dismissible notice with a title and a sentence or two, set in a box so it
+/// reads as one message above the cards.
+struct DismissibleHeaderMessage: View {
+    let title: String
+    let message: String
+    var link: (title: String, url: URL)?
+    let dismissHelp: String
+    let dismissAccessibilityLabel: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        DismissibleHeaderNotice(
+            dismissHelp: dismissHelp,
+            dismissAccessibilityLabel: dismissAccessibilityLabel,
+            onDismiss: onDismiss
+        ) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let link {
+                    Link(link.title, destination: link.url)
+                        .font(.caption)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(nsColor: .quaternarySystemFill))
+        )
+    }
+}

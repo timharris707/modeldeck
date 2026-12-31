@@ -6,8 +6,6 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const releaseScript = new URL('../scripts/release-dmg.sh', import.meta.url);
-const cliProxyPin = new URL('../scripts/cliproxyapi-pin.json', import.meta.url);
-const cliProxyPinHelper = new URL('../scripts/cliproxyapi-pin.mjs', import.meta.url);
 
 function git(cwd, ...args) {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -30,8 +28,6 @@ function releaseRepository(t) {
   fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
   fs.mkdirSync(path.join(root, 'dist'));
   fs.copyFileSync(releaseScript, path.join(root, 'scripts', 'release-dmg.sh'));
-  fs.copyFileSync(cliProxyPin, path.join(root, 'scripts', 'cliproxyapi-pin.json'));
-  fs.copyFileSync(cliProxyPinHelper, path.join(root, 'scripts', 'cliproxyapi-pin.mjs'));
   fs.writeFileSync(path.join(root, 'scripts', 'release-checks.mjs'), '#!/usr/bin/env node\n');
   fs.writeFileSync(path.join(root, 'VERSION'), '0.0.0\n');
   fs.writeFileSync(path.join(root, 'tracked.txt'), 'clean\n');
@@ -60,7 +56,7 @@ test('release guard accepts a clean origin/main checkout and ignores dist change
   assert.equal(result.status, 0, result.stderr);
 });
 
-test('release path runs analytics checks and requires CLIProxyAPI compatibility evidence', () => {
+test('release path runs the analytics checks', () => {
   const script = fs.readFileSync(releaseScript, 'utf8');
   const checks = fs.readFileSync(new URL('../scripts/release-checks.mjs', import.meta.url), 'utf8');
   assert.match(script, /node "\$REPO_ROOT\/scripts\/release-checks\.mjs"/);
@@ -69,50 +65,45 @@ test('release path runs analytics checks and requires CLIProxyAPI compatibility 
   assert.match(checks, /test\/usage-estimate\.test\.mjs/);
   assert.match(checks, /prototype chart round-trip click-test/);
   assert.match(checks, /#374 fit-floor boundary test/);
-  assert.match(checks, /verifyCLIProxyCompatibilityEvidence/);
-  assert.match(checks, /npm run test:cliproxyapi-pin/);
-
-  // PR #428 review: source-text matching alone can be satisfied by a
-  // remediation message. Also execute a piece of it: the npm script the gate
-  // names must exist and point at the compat suite.
-  const packageJson = JSON.parse(
-    fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-  );
-  assert.match(
-    packageJson.scripts['test:cliproxyapi-pin'] ?? '',
-    /cliproxyapi-pin-compat\.test\.mjs/,
-    'package.json must define the pin-compat suite script the gate names',
-  );
 });
 
-test('the compatibility gate rejects missing and mismatched evidence when executed', async (t) => {
-  const { verifyCLIProxyCompatibilityEvidence } = await import('../scripts/cliproxyapi-compat.mjs');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-release-gate-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const binaryPath = path.join(root, 'cliproxyapi');
-  const evidencePath = path.join(root, 'compatibility.json');
-  fs.writeFileSync(binaryPath, 'gate fixture binary', { mode: 0o755 });
-  const pin = { tag: 'v9.9.9', commit: 'c'.repeat(40) };
+// Decision 0047: no proxy ships any more. Its program, its pin and its
+// credits come and go together.
+test('TRIPWIRE no-bundled-proxy: nothing builds, stages, signs, checks or credits one', () => {
+  const root = new URL('../', import.meta.url);
+  const read = (name) => fs.readFileSync(new URL(name, root), 'utf8');
+  for (const file of [
+    'scripts/release-dmg.sh', 'scripts/release-checks.mjs', 'macos/ModelDeckMac/Scripts/build_app.sh',
+    'macos/ModelDeckMac/Package.swift', 'macos/ModelDeckMac/Resources/Credits.rtf', 'NOTICES', 'docs/RELEASE.md', 'package.json',
+  ]) assert.doesNotMatch(read(file), /cli-?proxy/i, file);
+  const script = read('scripts/release-dmg.sh');
+  // Every copy made between assembling and notarizing, also to a path held in
+  // a variable, so a new program cannot slip in unsigned.
+  const assembly = script.slice(script.indexOf('- 2. assemble'), script.indexOf('- 4. notarize')).replaceAll('\\\n', ' ');
+  const staged = [...assembly.matchAll(/^[^#\n]*\b(?:cp|ditto|install|rsync|mv) .* (\S+)$/gm)].map((match) => match[1]);
+  assert.deepEqual(staged, [
+    'MacOS/ModelDeckMac', 'Info.plist', 'Resources/ModelDeck.icns', 'Resources/', 'Resources/daemon/modeldeckd',
+    'Resources/daemon/manifest.json', 'Resources/Credits.rtf', 'Resources/NOTICES',
+    'Library/LaunchAgents/ai.hermes.modeldeck.plist', 'Frameworks/',
+  ].map((file) => `"$APP/Contents/${file}"`));
+});
 
-  assert.throws(
-    () => verifyCLIProxyCompatibilityEvidence({ binaryPath, evidencePath, pin }),
-    /evidence is missing or invalid/,
-  );
-
-  fs.writeFileSync(evidencePath, JSON.stringify({
-    schemaVersion: 1,
-    pin,
-    binarySha256: '0'.repeat(64),
-    passedAt: '2026-08-14T00:00:00.000Z',
-    tripwires: {
-      'pin-bump-queue-shape': true, 'pin-bump-mgmt-api': true, 'pin-bump-auth-format': true,
-    },
-    capture: {},
-  }));
-  assert.throws(
-    () => verifyCLIProxyCompatibilityEvidence({ binaryPath, evidencePath, pin }),
-    /does not match the binary being released/,
-  );
+// The dashboard is compiled into the app, so what it is built from is shipped too.
+test('NOTICES names every package the dashboard is built from', () => {
+  const root = new URL('../', import.meta.url);
+  const { packages } = JSON.parse(fs.readFileSync(new URL('package-lock.json', root), 'utf8'));
+  const notices = fs.readFileSync(new URL('NOTICES', root), 'utf8');
+  const seen = new Set();
+  const visit = (name) => {
+    const entry = packages[`node_modules/${name}`];
+    if (!entry || seen.has(name) || name.startsWith('@types/')) return;
+    seen.add(name);
+    Object.keys({ ...entry.dependencies, ...entry.peerDependencies }).forEach(visit);
+  };
+  ['react', 'react-dom', 'recharts'].forEach(visit);
+  assert.ok(seen.size > 20, `${seen.size} packages found`);
+  const named = new Set([...notices.matchAll(/^  (\S.*):$/gm)].flatMap((match) => match[1].split(', ')));
+  assert.deepEqual([...seen].filter((name) => !named.has(name)), []);
 });
 
 test('release guard refuses tracked changes and --allow-dirty warns loudly', (t) => {

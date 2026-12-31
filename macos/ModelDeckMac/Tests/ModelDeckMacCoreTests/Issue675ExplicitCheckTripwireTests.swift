@@ -10,7 +10,7 @@ import Testing
 // at all. The gear menu and the status-item context menu were fixed then;
 // Settings → General was missed and kept calling check() until this issue.
 // The click surfaces live in the app target, which has no test target of its
-// own, so this reads them as text — the same shape as the #614 tripwire.
+// own, so this reads them as text.
 
 private let clickSurfaces = [
     "Sources/ModelDeckMac/SettingsWindowView.swift",

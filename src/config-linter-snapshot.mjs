@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readCodexAccountId } from './adapters/codex.mjs';
-import { isOwnClaudeHelper } from './claude-direct.mjs';
+import { claudeRoute, parseClaudeSettings } from './claude-direct.mjs';
 import { inspectJsonObjectAt, inspectJsonObjectDocument, inspectTopLevelJsonObject } from './shared-scope.mjs';
 
 const CLAUDE_BLOCK = '# >>> ModelDeck Claude identity switching >>>';
@@ -185,7 +185,7 @@ function modelDeckRouting(account, service) {
   const { claudeDirect, clientKeyHelper } = account.metadata || {};
   const movedAt = Date.parse(claudeDirect?.movedAt ?? '');
   if (Number.isFinite(movedAt) && !(Date.parse(clientKeyHelper?.writtenAt ?? '') > movedAt)) return null;
-  return { account, addresses: ['http://127.0.0.1:8317', service?.cliproxyBaseUrl] };
+  return { account, proxyBaseUrls: ['http://127.0.0.1:8317', service?.cliproxyBaseUrl] };
 }
 
 /// The settings facts the rules need. A key setting, a credential and the rest
@@ -216,9 +216,7 @@ function sanitizedSettings(source, routing) {
     const address = stringAt(baseUrl);
     // A path breaks Anthropic's own address too. Named, never shown.
     if (env.ANTHROPIC_BASE_URL === 'https://api.anthropic.com' && new URL(address).pathname !== '/') env.ANTHROPIC_BASE_URL += '/…';
-    const helper = object.properties.findLast((property) => property.key === 'apiKeyHelper');
-    if (address && routing?.addresses.includes(address) && helper && isOwnClaudeHelper(routing.account, stringAt(helper))
-      && !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN) result.routedByModelDeck = true;
+    if (address && routing && claudeRoute(parseClaudeSettings(source), routing) === 'ours') result.routedByModelDeck = true;
   }
   result.env = env;
   return result;
@@ -347,71 +345,6 @@ async function inspectShell(zshenvPath, claudeShellEnvFile, io) {
     claudeEnv = { status: 'unknown', path: claudeShellEnvFile, reason: safeError(error) };
   }
   return { zshenv, claudeEnv };
-}
-
-async function inspectManagementKey(file, { lstat }) {
-  try {
-    const stat = await lstatOrNull(file, lstat);
-    return stat
-      ? { status: 'ok', path: file, exists: stat.isFile() && !stat.isSymbolicLink(), mode: stat.mode & 0o777 }
-      : { status: 'ok', path: file, exists: false, mode: null };
-  } catch (error) {
-    return { status: 'unknown', path: file, reason: safeError(error) };
-  }
-}
-
-// Issue #785: CLIProxyAPI drops a usage record left unread longer than
-// redis-usage-queue-retention-seconds (absent or <= 0 means 60, capped at
-// 3600). Proxy v8 also reads it from observability.usage, and that spelling
-// wins when both exist. Only that one integer leaves this function; the rest
-// of config.yaml, which holds secrets, is never kept.
-const RETENTION_KEY = 'redis-usage-queue-retention-seconds';
-const RETENTION_PATHS = Object.freeze([`observability.usage.${RETENTION_KEY}`, RETENTION_KEY]);
-const YAML_KEY_LINE = /^( *)(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+|<<))[ \t]*:(?:[ \t]+(.*))?$/;
-
-export function parseUsageQueueRetention(source) {
-  const found = new Map();
-  const stack = [];
-  for (const line of source.split(/\r?\n/)) {
-    const match = YAML_KEY_LINE.exec(line);
-    if (!match) continue;
-    const indent = match[1].length;
-    while (stack.length && stack.at(-1).indent >= indent) stack.pop();
-    const parentPath = stack.map((entry) => entry.key).join('.');
-    const key = match[2] ?? match[3] ?? match[4];
-    const keyPath = parentPath ? `${parentPath}.${key}` : key;
-    const value = (match[5] ?? '').replace(/(^|[ \t])#.*$/, '').trim();
-    // A merge key, or a flow mapping, anchor, alias or tag on a parent of the
-    // setting, could hide its value from this line reader (CodeRabbit, #803).
-    const leadsToRetention = (prefix) => !prefix || RETENTION_PATHS.some((wanted) => wanted.startsWith(`${prefix}.`));
-    if (key === '<<' && leadsToRetention(parentPath)) return null;
-    if (value && leadsToRetention(keyPath)) return null;
-    if (!value) stack.push({ indent, key });
-    if (!RETENTION_PATHS.includes(keyPath)) continue;
-    if (found.has(keyPath)) return null;
-    found.set(keyPath, value);
-  }
-  const chosen = RETENTION_PATHS.find((wanted) => found.has(wanted));
-  if (!chosen) return { seconds: 60, source: 'default' };
-  // Leading zeros are left to the proxy's YAML reader (possibly octal).
-  if (!/^-?(0|[1-9]\d*)$/.test(found.get(chosen))) return null;
-  const value = Number(found.get(chosen));
-  return { seconds: value <= 0 ? 60 : Math.min(value, 3600), source: 'config' };
-}
-
-async function inspectUsageQueueRetention(consumerEnabled, cliproxyConfigDir, io) {
-  if (!consumerEnabled) return { status: 'ok', consumerEnabled: false };
-  if (!cliproxyConfigDir) return { status: 'unknown', reason: 'proxy config directory is not configured' };
-  const file = path.join(cliproxyConfigDir, 'config.yaml');
-  try {
-    const source = await readRegularText(file, io);
-    if (source == null) return { status: 'unknown', path: file, reason: 'proxy config.yaml not found' };
-    const retention = parseUsageQueueRetention(source);
-    if (!retention) return { status: 'unknown', path: file, reason: 'usage-queue retention is not one whole number' };
-    return { status: 'ok', consumerEnabled: true, path: file, retentionSeconds: retention.seconds, retentionSource: retention.source };
-  } catch (error) {
-    return { status: 'unknown', path: file, reason: safeError(error) };
-  }
 }
 
 async function sharedScopeConsistency({ enabled, sharedScopeDir, accounts, io }) {
@@ -570,9 +503,6 @@ async function runtimeOverrides({
   claudeProfilesDir,
   codexProfilesDir,
   claudeShellEnvFile,
-  cliproxyConfigDir,
-  cliproxyAuthDir,
-  cliproxyManagementKeyPath,
   realpath,
 }) {
   const names = [
@@ -581,9 +511,6 @@ async function runtimeOverrides({
     'MODELDECK_CLAUDE_PROFILES_DIR',
     'MODELDECK_CLAUDE_SHELL_ENV_FILE',
     'MODELDECK_CODEX_PROFILES_DIR',
-    'MODELDECK_CLIPROXY_CONFIG_DIR',
-    'MODELDECK_CLIPROXY_AUTH_DIR',
-    'MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH',
   ];
   const active = Object.fromEntries(names.filter((name) => runtimeEnv?.[name]).map((name) => [name, runtimeEnv[name]]));
   const splits = [];
@@ -606,85 +533,10 @@ async function runtimeOverrides({
         });
       }
     }
-
-    const proxyPairs = cliproxyConfigDir ? [
-      ['MODELDECK_CLIPROXY_AUTH_DIR', cliproxyAuthDir, path.join(cliproxyConfigDir, 'auth')],
-      ['MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH', cliproxyManagementKeyPath, path.join(cliproxyConfigDir, '.mgmt-key')],
-    ] : [];
-    for (const [name, value, expected] of proxyPairs) {
-      if (!active.MODELDECK_CLIPROXY_CONFIG_DIR && !active[name]) continue;
-      if (!value) continue;
-      const [canonicalValue, canonicalExpected] = await Promise.all([
-        canonicalConfiguredPath(value, realpath),
-        canonicalConfiguredPath(expected, realpath),
-      ]);
-      if (canonicalValue !== canonicalExpected) {
-        splits.push({
-          base: 'MODELDECK_CLIPROXY_CONFIG_DIR',
-          path: name,
-          basePath: cliproxyConfigDir,
-          observedPath: value,
-          expectedPath: expected,
-        });
-      }
-    }
     return { status: 'ok', active, splits };
   } catch (error) {
     return { status: 'unknown', active, reason: safeError(error) };
   }
-}
-
-async function proxySnapshot({ service, accounts, codexProfiles, cliproxyConfigDir, cliproxyAuthDir, cliproxyManagementKeyPath, usageQueueConsumerEnabled, io }) {
-  const remote = service?.proxyRoleRemote?.();
-  if (remote) {
-    // 'remote' is not 'unknown': the rules that read the local pool do not
-    // apply on a client of another Mac's pool, so they report nothing.
-    const unavailable = { status: 'remote', ...remote };
-    return {
-      managed: false,
-      authFiles: unavailable,
-      managementKey: unavailable,
-      usageQueue: unavailable,
-      ...remote,
-    };
-  }
-  let weights = null;
-  let readError = null;
-  try { weights = await service?.readProxyWeights?.({ includeEmpty: true }); }
-  catch (error) { readError = safeError(error); }
-  let authFiles;
-  if (weights) {
-    const claudeAccounts = new Map(accounts
-      .filter((account) => account.provider === 'claude' && account.identity)
-      .map((account) => [account.identity.trim().toLowerCase(), account.id]));
-    const codexAccounts = new Map(codexProfiles
-      .filter((profile) => profile.accountId && profile.authAccountId.status === 'ok')
-      .map((profile) => [profile.authAccountId.value, profile.accountId]));
-    const files = (weights.files || []).map((file) => ({
-      ...file,
-      claimedAccountId: file.provider === 'claude'
-        ? claudeAccounts.get(file.identity) || null
-        : codexAccounts.get(file.identity) || null,
-    }));
-    authFiles = { status: 'ok', files, issues: weights.issues || [] };
-  } else {
-    const directory = await inspectDirectory(cliproxyAuthDir, { lstat: io.lstat, uid: io.uid });
-    if (directory.status === 'ok' && !directory.isDirectory) {
-      authFiles = { status: 'not-installed', path: cliproxyAuthDir };
-    } else {
-      authFiles = { status: 'unknown', path: cliproxyAuthDir, reason: readError || 'no readable proxy auth metadata' };
-    }
-  }
-  const config = await inspectDirectory(cliproxyConfigDir, { lstat: io.lstat, uid: io.uid });
-  const reportedManaged = service?.managedProxyAppReport?.managed;
-  return {
-    managed: typeof reportedManaged === 'boolean'
-      ? reportedManaged
-      : config.status === 'ok' && !config.isDirectory ? false : null,
-    authFiles,
-    managementKey: await inspectManagementKey(cliproxyManagementKeyPath, io),
-    usageQueue: await inspectUsageQueueRetention(usageQueueConsumerEnabled, cliproxyConfigDir, io),
-  };
 }
 
 async function codexProfileEntries(codexAccounts, codexProfilesDir, root, io) {
@@ -742,9 +594,6 @@ export function configLintSnapshotOptions(service) {
     sharedScopeDir: service.sharedScope.sharedDir,
     dataDir: service.dataDir,
     dbPath: service.configLintDbPath,
-    cliproxyConfigDir: service.cliproxyConfigDir,
-    cliproxyAuthDir: service.cliproxyAuthDir,
-    cliproxyManagementKeyPath: service.cliproxyManagementKeyPath,
     launchctlPath: service.configLintLaunchctlPath,
   };
 }
@@ -761,9 +610,6 @@ export async function collectConfigLintSnapshot({
   sharedScopeDir,
   dataDir = service?.dataDir || path.dirname(claudeProfilesDir),
   dbPath = service?.configLintDbPath || path.join(dataDir, 'modeldeck.sqlite'),
-  cliproxyConfigDir,
-  cliproxyAuthDir,
-  cliproxyManagementKeyPath,
   launchctlPath = '/bin/launchctl',
   readLaunchd,
   readFile = fs.promises.readFile,
@@ -839,10 +685,6 @@ export async function collectConfigLintSnapshot({
   const settings = store.getSettings?.() || {};
   const cachedTools = service?.toolProbeCache?.value?.tools || {};
   const recordedVersions = service?.configLintInstalledCliVersions || {};
-  const proxy = await proxySnapshot({
-    service, accounts, codexProfiles, cliproxyConfigDir, cliproxyAuthDir, cliproxyManagementKeyPath, io,
-    usageQueueConsumerEnabled: settings.usageQueueConsumerEnabled === true,
-  });
   return {
     accounts,
     installedCliVersions: {
@@ -866,7 +708,6 @@ export async function collectConfigLintSnapshot({
       codex: await inspectActivationLink(codexActiveLink, codexProfilesDir, io),
     },
     shell: await inspectShell(zshenvPath, claudeShellEnvFile, io),
-    proxy,
     sharedScope: {
       enabled: settings.sharedUserScopeEnabled === true,
       sharedMemoryDir,
@@ -885,12 +726,6 @@ export async function collectConfigLintSnapshot({
     }),
     launchd: {
       daemon: await launchdState({ launchctlPath, readLaunchd, service, uid }),
-      proxy: service?.managedProxyAppReport?.managed === true
-        ? { status: 'ok', state: 'not-launchd-managed', source: 'managed proxy app report' }
-        : {
-          status: 'unknown',
-          reason: 'proxy LaunchAgent label is not recorded; executable-name matching is unsafe',
-        },
     },
     runtimeOverrides: await runtimeOverrides({
       runtimeEnv,
@@ -899,10 +734,6 @@ export async function collectConfigLintSnapshot({
       claudeProfilesDir,
       codexProfilesDir,
       claudeShellEnvFile,
-      // Remote clients retain these paths for rollback, not pool inspection.
-      cliproxyConfigDir: service?.proxyRoleRemote?.() ? null : cliproxyConfigDir,
-      cliproxyAuthDir,
-      cliproxyManagementKeyPath,
       realpath,
     }),
     daemonFacts: {

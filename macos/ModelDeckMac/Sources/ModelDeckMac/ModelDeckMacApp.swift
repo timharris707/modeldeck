@@ -13,14 +13,10 @@ struct ModelDeckMacApp: App {
     /// Issue #176: "Renew now" for expired-idle Claude accounts — one shared
     /// state behind the deck cards and the Settings roster rows.
     @StateObject private var renewModel: AccountRenewModel
-    /// Issue #279: per-account proxy pool membership + session routing —
-    /// one shared state machine so a join's wait and its outcome belong to
-    /// the account, not to whichever view happens to be on screen.
+    /// "Connect directly" for a Claude subscription that still points at a
+    /// proxy — one shared state machine, so its outcome belongs to the account,
+    /// not to whichever view happens to be on screen.
     @StateObject private var proxyPoolModel: ProxyPoolModel
-    /// Issue #396: the in-app fix for an expired pool credential — the
-    /// daemon asks CLIProxyAPI to run its OWN sign-in and this model tracks
-    /// it, so the recovery never needs a hand-run terminal login again.
-    @StateObject private var proxyReloginModel: ProxyReloginModel
     /// Issue #280: the seeded pill's on-demand identity check.
     @StateObject private var identityVerifyModel: IdentityVerifyModel
     /// Issue #204: shared user scope (tools & memory across Claude
@@ -49,13 +45,6 @@ struct ModelDeckMacApp: App {
     /// Issue #96: bundled-daemon lifecycle — first-run consent, SMAppService
     /// registration, Keychain token, drift re-register, legacy takeover.
     @StateObject private var daemonSetupModel: DaemonSetupModel
-    /// Issue #421: lifecycle of the bundle-embedded CLIProxyAPI. Dev builds
-    /// without the pinned binary resolve to an unavailable state that offers
-    /// nothing; a proxy the user already runs is never touched.
-    @StateObject private var managedProxyModel: ManagedProxyModel
-    /// Issue #422: the remembered proxy choice, the "stop managing" rollback,
-    /// and the Claude sign-ins the proxy no longer needs.
-    @StateObject private var proxyOnboardingModel: ManagedProxyOnboardingModel
     /// Launch-at-login state shared by the popover gear menu and the General
     /// settings pane. The SMAppService.status XPC read happens once in the
     /// model's load() (fired from a view .task) — NEVER in a view-struct
@@ -148,20 +137,12 @@ struct ModelDeckMacApp: App {
         // verify); the model only asks, shows progress, and relays the
         // decided outcome calmly.
         let renewModel = AccountRenewModel(renewer: client, stateProvider: client)
-        // Issue #279: pool membership and session routing are the daemon's
-        // ops end to end (the proxy's own OAuth, an atomic settings write);
-        // the model asks AFTER the user confirms, shows the wait, and
+        // "Connect directly" is the daemon's op end to end (an atomic settings
+        // write); the model asks AFTER the user confirms, shows the wait, and
         // relays the decided outcome. Issue #280's identity check has the
         // same shape. One shared instance each — Settings must never hold a
         // second, divergent copy of an in-flight attempt.
         let proxyPoolModel = ProxyPoolModel(manager: client, stateProvider: client)
-        // Issue #396: same shape. The browser opener is injected so the flow
-        // is testable end to end without a browser ever appearing.
-        let proxyReloginModel = ProxyReloginModel(
-            manager: client,
-            stateProvider: client,
-            browser: WorkspaceBrowserOpener()
-        )
         let identityVerifyModel = IdentityVerifyModel(verifier: client, stateProvider: client)
         // Issue #204: the daemon owns the shared-scope mechanism end to end
         // (backups, section-level merge, reversibility); the model only asks
@@ -221,15 +202,6 @@ struct ModelDeckMacApp: App {
         // /api/health probe); in dev builds without a bundled daemon manifest
         // the whole surface stays quiet.
         let daemonSetupModel = DaemonSetupModel(dependencies: .live(client: client))
-        // Issue #421: all seams live (bundled binary resolved from the
-        // cliproxyapi pin, loopback /healthz probe, guarded config writer).
-        // Issue #784: plus the pool role the last daemon state reported,
-        // remembered in UserDefaults; never recorded reads as host.
-        let managedProxyModel = ManagedProxyModel(dependencies: .live(reporter: client))
-        // Issue #422: nothing acts without a button press.
-        let proxyOnboardingModel = ManagedProxyOnboardingModel(
-            dependencies: .live(proxy: managedProxyModel, signins: client)
-        )
         // Issue #59: the status-item context menu shares the same update
         // model as the gear menu and Settings — one check state everywhere.
         contextMenuController = MenuBarContextMenuController(
@@ -357,18 +329,7 @@ struct ModelDeckMacApp: App {
             }
         }
         // Every fresh daemon state feeds the notification transition check.
-        statusModel.onStateUpdate = { [weak notifications, weak modelDropNotifications, weak statusModel, weak deckModel, weak daemonSetupModel, weak appUpdateStagedPrompt, weak proxyReloginModel, weak managedProxyModel] worst, state in
-            // Issue #784: every fresh state carries the daemon's pool role,
-            // applied (and remembered) here synchronously and in state
-            // order, so a first read that lands at launch decides before
-            // the launch-time proxy evaluation. Off the pool host the
-            // lifecycle starts nothing, and stops its own proxy when the
-            // role moves to remote. Decision 0047: the same for whether
-            // anything still needs the proxy.
-            if let state {
-                managedProxyModel?.applyProxyRole(state.proxyRole)
-                managedProxyModel?.applyProxyNeeded(state.managedProxyNeeded)
-            }
+        statusModel.onStateUpdate = { [weak notifications, weak modelDropNotifications, weak statusModel, weak deckModel, weak daemonSetupModel, weak appUpdateStagedPrompt] worst, state in
             Task { @MainActor [weak notifications] in
                 await notifications?.evaluate(worst: worst, state: state)
             }
@@ -399,6 +360,7 @@ struct ModelDeckMacApp: App {
                 // deck must never keep a ✓ the daemon disowns once no
                 // activation is in flight.
                 deckModel.reconcileActivation(with: state)
+                deckModel.noteQuietClaudeMoves(in: state)
                 deckModel.reconcileWarnings(
                     rows: deckModel.interleavedRows(for: state),
                     staleness: { statusModel.cardStaleness(for: $0) },
@@ -421,16 +383,7 @@ struct ModelDeckMacApp: App {
                     // Issue #241: the staged-update badge's Restart popover
                     // is released once the badge itself is gone (restart
                     // clicked, or the staged phase cleared).
-                    updateBadgeVisible: appUpdateStagedPrompt?.isBadgeVisible ?? false,
-                    // Issue #542: the card's credential indicator is an
-                    // anchor too — without this its open explanation would
-                    // be dismissed by the very next state the deck reads.
-                    proxyCredentialBroken: { row in
-                        ProxyRelogin.cardIndicator(proxyReloginModel?.presentation(
-                            for: row.account,
-                            routedFailures: ProxyRelogin.routedFailures(for: row.account, in: state)
-                        )) != nil
-                    }
+                    updateBadgeVisible: appUpdateStagedPrompt?.isBadgeVisible ?? false
                 )
             }
             // Issue #185: a daemon running from a since-deleted bundle keeps
@@ -478,20 +431,13 @@ struct ModelDeckMacApp: App {
         renewModel.onStateChanged = { [weak statusModel] state in
             statusModel?.apply(deckState: state)
         }
-        // Issue #279: a settled join or routing write lands its fresh state
-        // immediately — the row's status line then reads the daemon's
-        // re-read truth ("In pool · routed"), which IS the feedback.
+        // A settled "Connect directly" lands its fresh state immediately — the
+        // row's line then goes, which IS the feedback.
         proxyPoolModel.onStateChanged = { [weak statusModel] state in
             statusModel?.apply(deckState: state)
         }
         proxyPoolModel.onConnectedDirectly = { [weak deckModel] accountID in
             deckModel?.dismissClaudeMoves([accountID])
-        }
-        // Issue #396: a completed re-login lands the daemon's fresh state,
-        // where the member's credential reads healthy again — the visible
-        // restoration, and the fact #395's alert clears on.
-        proxyReloginModel.onStateChanged = { [weak statusModel] state in
-            statusModel?.apply(deckState: state)
         }
         // Issue #280: a verified identity is promoted daemon-side, so the
         // fresh state simply drops the seeded pill (and this button with
@@ -518,6 +464,12 @@ struct ModelDeckMacApp: App {
             ) else { return }
             Task { @MainActor [weak signInModel] in
                 await signInModel?.beginSignIn(account: account)
+            }
+        }
+        deckModel.onConnectDirectly = { [weak statusModel, weak proxyPoolModel] accountID in
+            guard let account = statusModel?.deckState?.accounts.first(where: { $0.id == accountID }) else { return }
+            Task { @MainActor [weak proxyPoolModel] in
+                await proxyPoolModel?.connectDirectly(account: account)
             }
         }
         // Issue #152: the duplicate-login warning's "Re-log in" button runs
@@ -628,13 +580,10 @@ struct ModelDeckMacApp: App {
                 deckModel: deckModel,
                 renewModel: renewModel,
                 signInModel: signInModel,
-                proxyReloginModel: proxyReloginModel,
                 appUpdateModel: appUpdateModel,
                 appUpdateInstallModel: appUpdateInstallModel,
                 stagedPromptModel: appUpdateStagedPrompt,
                 setupModel: daemonSetupModel,
-                proxyModel: managedProxyModel,
-                onboardingModel: proxyOnboardingModel,
                 launchAtLoginModel: launchAtLoginModel,
                 isFloating: true,
                 onOpenDashboardWindow: {
@@ -672,7 +621,6 @@ struct ModelDeckMacApp: App {
         _signInModel = StateObject(wrappedValue: signInModel)
         _renewModel = StateObject(wrappedValue: renewModel)
         _proxyPoolModel = StateObject(wrappedValue: proxyPoolModel)
-        _proxyReloginModel = StateObject(wrappedValue: proxyReloginModel)
         _identityVerifyModel = StateObject(wrappedValue: identityVerifyModel)
         _sharedScopeModel = StateObject(wrappedValue: sharedScopeModel)
         _toolUpdateModel = StateObject(wrappedValue: toolUpdateModel)
@@ -685,8 +633,6 @@ struct ModelDeckMacApp: App {
         _notifications = StateObject(wrappedValue: notifications)
         _modelDropNotifications = StateObject(wrappedValue: modelDropNotifications)
         _daemonSetupModel = StateObject(wrappedValue: daemonSetupModel)
-        _managedProxyModel = StateObject(wrappedValue: managedProxyModel)
-        _proxyOnboardingModel = StateObject(wrappedValue: proxyOnboardingModel)
     }
 
     /// Issue #45 reopen diagnostics: log every status-bar window's frame and
@@ -726,13 +672,10 @@ struct ModelDeckMacApp: App {
                     deckModel: deckModel,
                     renewModel: renewModel,
                     signInModel: signInModel,
-                    proxyReloginModel: proxyReloginModel,
                     appUpdateModel: appUpdateModel,
                     appUpdateInstallModel: appUpdateInstallModel,
                     stagedPromptModel: appUpdateStagedPrompt,
                     setupModel: daemonSetupModel,
-                    proxyModel: managedProxyModel,
-                    onboardingModel: proxyOnboardingModel,
                     launchAtLoginModel: launchAtLoginModel,
                     onDetach: { [weak floatingDeckModel = floatingDeckModel] in
                         // Flip the mode (opens the window via the model's
@@ -785,27 +728,6 @@ struct ModelDeckMacApp: App {
                         reconcile: { await daemonSetupModel.evaluateOnLaunch() },
                         read: { await statusModel.refresh() }
                     )
-                    // Issue #421: after the daemon reconciliation.
-                    // Starts the bundled proxy — or refuses when one is
-                    // already answering, or nothing needs it any more
-                    // (decision 0047) — then watches for a crash.
-                    // Issue #422: NEVER silent-on. The lifecycle only runs
-                    // for a user who once said yes; anyone else is held
-                    // stopped, which also keeps the supervisor from starting
-                    // one on its monitoring tick.
-                    // Issue #784: never waits on the daemon. The pool role
-                    // is the one the last state reported, remembered across
-                    // launches (never recorded = host, so a host behaves
-                    // exactly as before), and a first read that landed above
-                    // has already applied the current one.
-                    if managedProxyMayRunAtLaunch(
-                        recordedChoice: proxyOnboardingModel.choice
-                    ) {
-                        await managedProxyModel.evaluateOnLaunch()
-                    } else {
-                        await managedProxyModel.stopManaging()
-                    }
-                    managedProxyModel.startMonitoring()
                     // Issue #60: honors the stored preference; no-op when
                     // automatic checks are off.
                     appUpdateAutoChecker.start()
@@ -838,7 +760,6 @@ struct ModelDeckMacApp: App {
                 signInModel: signInModel,
                 renewModel: renewModel,
                 proxyPoolModel: proxyPoolModel,
-                proxyReloginModel: proxyReloginModel,
                 identityVerifyModel: identityVerifyModel,
                 updateModel: toolUpdateModel,
                 appUpdateModel: appUpdateModel,
@@ -846,8 +767,6 @@ struct ModelDeckMacApp: App {
                 appUpdateAutoChecker: appUpdateAutoChecker,
                 appUpdateInstallModel: appUpdateInstallModel,
                 daemonSetupModel: daemonSetupModel,
-                proxyOnboardingModel: proxyOnboardingModel,
-                managedProxyModel: managedProxyModel,
                 launchAtLoginModel: launchAtLoginModel,
                 sharedScopeModel: sharedScopeModel
             )

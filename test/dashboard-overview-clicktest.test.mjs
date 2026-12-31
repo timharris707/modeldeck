@@ -17,6 +17,10 @@
 //   { level: 'detail' }: the served page opens on Model × effort, the crumb
 //   reads that instead of Overview, and verdict, chart and blocks are all gone.
 //
+//   TRIPWIRE no-costs-on-the-page — stored request rows, which the page once
+//   priced, bring back no Cost choice, no split by model and no dollar sign,
+//   and opening the page leaves them in the database.
+//
 //   'provider stack order survives the load → Codex → Combined round-trip'
 // Round 13's regression was that after visiting a single-provider scope and
 // coming back to Combined, Codex stopped being the baseline band: Recharts
@@ -67,9 +71,6 @@ const CODEX_PROJECT = '/placeholder/projects/beta';
 // identifiers in the DOM.
 const CLAUDE_INK = 'var(--cat-2)';
 const CODEX_INK = 'var(--cat-1)';
-// One model id recorded under BOTH providers, which is what the model-series
-// keys have to survive.
-const SHARED_MODEL = 'shared-placeholder-model';
 
 function hoursAgo(hours) {
   return new Date(Date.now() - hours * 3600 * 1000).toISOString();
@@ -123,8 +124,7 @@ function proxyRecord({ requestId, observedAt, provider, model, source, total }) 
 
 /**
  * A pool with both providers burning, and a project on each side, at two hours
- * inside the default 7-day range — enough for a stacked chart, a treemap and a
- * priced model table.
+ * inside the default 7-day range — enough for a stacked chart and a treemap.
  */
 function seed(store, root) {
   const codexHome = path.join(root, 'codex-placeholder-home');
@@ -204,8 +204,7 @@ function seed(store, root) {
       },
     ],
   );
-  // The proxy warehouse is what the COST lens prices, and it is a separate
-  // universe from the transcripts above.
+  // Stored request rows. Nothing on the page reads them (no-costs-on-the-page).
   store.ingestRequestUsage([
     proxyRecord({
       requestId: 'proxy-claude-1', observedAt: hoursAgo(26), provider: 'claude',
@@ -219,21 +218,11 @@ function seed(store, root) {
       requestId: 'proxy-codex-1', observedAt: hoursAgo(2), provider: 'codex',
       model: 'gpt-5.6-sol', source: 'placeholder-codex-source-hash', total: 25000,
     }),
-    // The SAME model id under both providers — two rows in the per-model table
-    // that a model-keyed series list would collapse into one.
-    proxyRecord({
-      requestId: 'proxy-shared-claude', observedAt: hoursAgo(26), provider: 'claude',
-      model: SHARED_MODEL, source: 'placeholder-claude@example.invalid', total: 30000,
-    }),
-    proxyRecord({
-      requestId: 'proxy-shared-codex', observedAt: hoursAgo(2), provider: 'codex',
-      model: SHARED_MODEL, source: 'placeholder-codex-source-hash', total: 50000,
-    }),
   ]);
   return { claude, codex };
 }
 
-function fixture(t, { memberBlackout = null } = {}) {
+function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-overview-click-'));
   const store = new Store(path.join(root, 'modeldeck.sqlite'));
   store.saveSettings({ usageAnalyticsEnabled: true });
@@ -243,10 +232,7 @@ function fixture(t, { memberBlackout = null } = {}) {
     startAutoRefresh() {},
     stopAutoRefresh() {},
     async state() {
-      return {
-        ...store.state(),
-        ...(memberBlackout ? { memberBlackout } : {}),
-      };
+      return store.state();
     },
   };
   const app = createApp({
@@ -273,8 +259,8 @@ function fixture(t, { memberBlackout = null } = {}) {
  * leak that grows with every test added here.
  */
 async function landing(t, options = {}) {
-  const { forecastPayload = null, ...fixtureOptions } = options;
-  const data = fixture(t, fixtureOptions);
+  const { forecastPayload = null } = options;
+  const data = fixture(t);
   const dom = installDom({ width: 1040, height: 340 });
   installFetch(data.app, { host: `127.0.0.1:${PORT}` });
   if (forecastPayload) {
@@ -466,11 +452,10 @@ test('the landing leads with availability in subscriptions, then the chart, then
   const surfaces = [...page.querySelectorAll('.hero, .movers, .card')]
     .map((node) => node.textContent).join(' ');
   assert.equal(/\bwindows?\b/i.test(surfaces), false, 'no rendered figure surface says "window"');
-  // The only 'window' left anywhere on the page is the pinned price file's name.
-  assert.deepEqual(
-    page.querySelector('.footer').textContent.match(/[\w.]*window[\w.]*/gi),
-    ['model_prices_and_context_window.json'],
-  );
+  assert.doesNotMatch(page.querySelector('.footer').textContent, /window/i);
+  // Per-account headroom is a detail page, not on the landing (#387, charter d2).
+  assert.equal([...page.querySelectorAll('.card-title')]
+    .some((node) => node.textContent.startsWith('By subscription')), false, 'headroom is demoted');
   const tooltips = [...page.querySelectorAll('[title]')].map((node) => node.getAttribute('title')).join(' ');
   assert.match(tooltips, /usage levels across the pool/);
 
@@ -496,34 +481,6 @@ test('the landing leads with availability in subscriptions, then the chart, then
   // Combined is a legitimate scope, and both projects tile it.
   await clickLabel('Combined', () => names().includes('beta'), 'the Codex project to join the map');
   assert.deepEqual(names().sort(), ['alpha', 'beta']);
-});
-
-test('a routed-member blackout is loud on the Overview without opening a detail view', async (t) => {
-  await landing(t, {
-    memberBlackout: {
-      threshold: 3,
-      alerts: [{
-        accountId: 'placeholder-blackout-account',
-        provider: 'claude',
-        label: 'Blackout Placeholder',
-        consecutiveFailures: 3,
-        statusCode: 401,
-        remedy: 'Sign in again to restore proxy routing.',
-      }],
-    },
-  });
-
-  const alert = document.querySelector('.member-blackout-alert');
-  assert.ok(alert, 'the Overview renders the pool alert in its page chrome');
-  assert.equal(alert.getAttribute('role'), 'alert');
-  assert.match(alert.textContent, /Pool alert/);
-  assert.match(alert.textContent, /Blackout Placeholder: 3 routed requests failed in a row \(HTTP 401\)/);
-  assert.match(alert.textContent, /Sign in again to restore proxy routing/);
-  assert.equal(document.querySelector('.crumbs [aria-current="page"]').textContent, 'Overview');
-  assert.ok(
-    alert.compareDocumentPosition(document.querySelector('.hero')) & 4,
-    'the alert precedes the Overview content instead of hiding in a detail view',
-  );
 });
 
 test('every subscription shows a dry-time estimate and basis, with the pool worst case', async (t) => {
@@ -572,35 +529,6 @@ test('every subscription shows a dry-time estimate and basis, with the pool wors
   assert.equal(card.querySelector('.recharts-wrapper, canvas'), null, 'the forecast is a time and basis, not a chart');
 });
 
-test('the COST lens re-denominates the page and shows the model table with its API-rate caveat', async (t) => {
-  await landing(t);
-  const cardTitles = () => [...document.querySelectorAll('.card-title')].map((node) => node.textContent);
-  // Issue #387 (charter d2): per-account headroom is no longer ON the landing —
-  // it is a detail page, and the landing carries the pool verdict instead.
-  assert.equal(cardTitles().some((title) => title.startsWith('By subscription')), false, 'headroom is demoted');
-  assert.equal(cardTitles().some((title) => title.startsWith('By model')), false, 'no model table yet');
-
-  await clickLabel('Cost', () => document.querySelector('.hero-figure').textContent.startsWith('$'),
-    'the cost lens to re-denominate the headline');
-  const titles = [...document.querySelectorAll('.card-title')].map((node) => node.textContent);
-  assert.ok(titles.some((title) => title.startsWith('By model')), 'the model table is on the cost lens');
-  assert.match(document.querySelector('.hero-sub').textContent, /\* if billed at full API rate/);
-
-  // Every printed row sums to the printed total (largest remainder at the
-  // printed precision), which is the rule the decider checks by hand.
-  const card = [...document.querySelectorAll('.card')]
-    .find((node) => node.querySelector('.card-title')?.textContent.startsWith('By model'));
-  const cells = [...card.querySelectorAll('tbody tr')]
-    .map((row) => row.querySelectorAll('td.num')[0].textContent);
-  const sum = cells.reduce((total, text) => total + Number(text.replace(/[$,]/g, '')), 0);
-  const printed = Number(card.querySelector('.card-note').textContent.replace(/[^0-9.]/g, ''));
-  assert.ok(cells.length > 0, 'the model table has rows');
-  assert.ok(Math.abs(sum - printed) < 0.005, 'model rows sum to the printed total (' + sum + ' vs ' + printed + ')');
-
-  await clickLabel('Subscriptions', () => /^\d/.test(document.querySelector('.hero-figure').textContent),
-    'the subscriptions lens to come back');
-});
-
 /** The Projects card's note, which says what the blocks are currently scoped to. */
 function projectsNote() {
   const card = [...document.querySelectorAll('.card')]
@@ -619,31 +547,6 @@ test('a click on the chart re-scopes the treemap, and clears again', async (t) =
 
   await clickLabel('Clear selection', () => /full range/.test(projectsNote()),
     'the selection to clear');
-});
-
-test('one model id under two providers stays two series, each with its own values', async (t) => {
-  await landing(t);
-  await clickLabel('Combined', () => segments(CODEX_INK).length > 0, 'the Combined scope to draw');
-  await clickLabel('Model', () => document.querySelectorAll('.legend-item').length > 2,
-    'the model series to draw');
-
-  // Both providers' rows for the shared id are present, and drawn as their own
-  // bands: keyed on the model id alone, the second row overwrote the first's
-  // values and one band came out empty.
-  const labels = [...document.querySelectorAll('.legend-item')].map((node) => node.textContent.trim());
-  assert.equal(labels.filter((label) => label === SHARED_MODEL).length, 2, labels.join(' | '));
-
-  await clickLabel('Table', () => document.querySelectorAll('table.data').length > 0, 'the data table');
-  const table = document.querySelector('.chart-wrap table.data');
-  const headers = [...table.querySelectorAll('thead th')].map((node) => node.textContent.trim());
-  const rows = [...table.querySelectorAll('tbody tr')]
-    .map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent.trim()));
-  // Column 0 is the bucket, the last is the Total; every series column between
-  // them carries a figure somewhere.
-  for (let column = 1; column < headers.length - 1; column += 1) {
-    const drawn = rows.some((row) => Number(row[column].replace(/[$,]/g, '')) > 0);
-    assert.ok(drawn, 'series column ' + JSON.stringify(headers[column]) + ' carries its own values');
-  }
 });
 
 /*
@@ -672,9 +575,8 @@ function chosenDimension() {
 }
 
 /**
- * The blocks card's own dimension switch. Scoped to that group on purpose: the
- * header's unit lens carries a "Subscriptions" button too, so a document-wide
- * label search would click the wrong control.
+ * The blocks card's own dimension switch. Scoped to that group on purpose, so
+ * no other control with the same label can answer for it.
  */
 async function clickDimension(label, what) {
   const group = blocksCard().querySelector('[aria-label="Block dimension"]');
@@ -899,4 +801,30 @@ test('the theme toggle is persisted and drives the document, System leaving it t
 
   await clickLabel('System', () => document.documentElement.getAttribute('data-theme') === null);
   assert.equal(localStorage.getItem('modeldeck.overview.theme'), 'system');
+});
+
+test('TRIPWIRE no-costs-on-the-page — stored request rows show nowhere, and stay stored', async (t) => {
+  const { app, store } = fixture(t);
+  const stored = () => store.db.prepare('SELECT * FROM request_usage ORDER BY id').all();
+  const before = stored();
+  assert.equal(before.length, 3);
+  const project = { projectKey: CLAUDE_PROJECT, projectName: 'alpha' };
+  const sessionKey = ['claude', 'placeholder-claude-session', 'placeholder-claude-profile'].join('\u001f');
+  for (const [route, ready] of [
+    [{ level: 'overview' }, '.treemap .block'],
+    [{ level: 'project', ...project }, '.session-row'],
+    [{ level: 'session', ...project, sessionKey, sessionTitle: 'Placeholder' }, '.treemap .block'],
+    [{ level: 'detail', detail: 'model-effort' }, 'tfoot'],
+  ]) {
+    const hash = '#route=' + encodeURIComponent(JSON.stringify({ rangeKey: '7d', scope: '', ...route }));
+    const dom = bootPage(DASHBOARD_APP_HTML, app, { host: `127.0.0.1:${PORT}`, hash });
+    t.after(() => dom.window.close());
+    const page = dom.window.document;
+    await waitFor(() => page.querySelector(ready), route.level + ' to draw');
+    const buttons = [...page.querySelectorAll('button')].map((node) => node.textContent.trim());
+    assert.equal(buttons.includes('Cost'), false, route.level + ' offers no Cost choice');
+    if (route.level === 'overview') assert.equal(buttons.includes('Model'), false, 'no split by model');
+    assert.equal(page.querySelector('.page').outerHTML.includes('$'), false, route.level + ' prints no dollar sign');
+  }
+  assert.deepEqual(stored(), before);
 });

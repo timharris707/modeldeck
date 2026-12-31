@@ -15,8 +15,9 @@ include a sign-in file.
 
 ModelDeck sets Claude up with the profile's own sign-in and nothing else: no
 proxy address and no proxy key (decision 0047). A profile an older version routed
-is moved once its own sign-in is shown to work. A different email in that sign-in
-stops the move, and the card says whose it is.
+is moved by itself. Only two things hold it back: a clearly different email in its
+sign-in, or a `claude` that gives no answer about it (decision 0048). The card
+says which.
 
 ## The historical 2.1.216 credential transition (issues #99 and #300)
 

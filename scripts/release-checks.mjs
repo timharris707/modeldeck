@@ -4,10 +4,6 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFileSync, existsSync, realpathSync } from 'node:fs';
 import { appcastItems, isPrereleaseVersion, isStrictVersion } from './generate-appcast.mjs';
-import {
-  DEFAULT_CLIPROXY_BINARY,
-  verifyCLIProxyCompatibilityEvidence,
-} from './cliproxyapi-compat.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -75,22 +71,20 @@ async function main() {
   // TRIPWIRE mirror-deliverables-present (issue #425): the repo-root NOTICES
   // and the app-bundle Credits.rtf are the two MIT-notice channels (source
   // mirror and shipped binary). A release with either missing or empty would
-  // ship bundled MIT components without their required attribution.
+  // ship Sparkle, Node.js or the dashboard's packages without their required attribution.
   {
     const fs = await import('node:fs');
     // Marker strings, not just non-emptiness: a placeholder or truncated file
     // must not pass. NOTICES carries every vendored component's full text;
-    // Credits.rtf carries the two primary MIT notices and points at NOTICES
+    // Credits.rtf carries Sparkle's own MIT notice and points at NOTICES
     // (also staged into the app bundle by release-dmg.sh) for the rest.
     const requiredMarkers = {
       NOTICES: [
-        'CLIProxyAPI', 'Luis Pater', 'Router-For.ME', 'MIT License',
         'Sparkle', 'Andy Matuschak', 'Colin Percival', 'Yuta Mori',
-        'Orson Peters', 'Mark Hamlin',
+        'Orson Peters', 'Mark Hamlin', 'Copyright Node.js contributors',
       ],
       'macos/ModelDeckMac/Resources/Credits.rtf': [
-        'CLIProxyAPI', 'Luis Pater', 'Router-For.ME', 'MIT License',
-        'Sparkle', 'Andy Matuschak', 'NOTICES',
+        'Sparkle', 'Andy Matuschak', 'Node.js', 'React', 'Recharts', 'NOTICES',
       ],
     };
     for (const [rel, markers] of Object.entries(requiredMarkers)) {
@@ -116,20 +110,9 @@ async function main() {
 
   for (const [name, file] of checks) {
     process.stdout.write(`==> ${name}\n`);
-    const result = spawnSync(process.execPath, ['--test', file], { cwd: repoRoot, stdio: 'inherit' });
+    const result = spawnSync(process.execPath, ['--import', './test/fixtures/own-home.mjs', '--test', file], { cwd: repoRoot, stdio: 'inherit' });
     if (result.error) throw result.error;
     if (result.status !== 0) process.exit(result.status || 1);
-  }
-
-  process.stdout.write('==> CLIProxyAPI pin-bump compatibility evidence\n');
-  try {
-    const evidence = verifyCLIProxyCompatibilityEvidence({ binaryPath: DEFAULT_CLIPROXY_BINARY });
-    process.stdout.write(`    ${evidence.pin.tag} ${evidence.binarySha256}\n`);
-  } catch (error) {
-    process.stderr.write(
-      `release-checks: ${error.message} — build the pinned binary, then run npm run test:cliproxyapi-pin\n`,
-    );
-    process.exit(1);
   }
 
   process.stdout.write('==> release checks passed\n');

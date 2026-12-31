@@ -6,20 +6,9 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { Store } from '../src/db.mjs';
 import { createApp } from '../src/server.mjs';
-import { activityBreakdownReport, attributionReport, costReport } from '../src/usage-analytics.mjs';
+import { activityBreakdownReport, attributionReport } from '../src/usage-analytics.mjs';
 
 const RANGE = { since: '2026-08-01T00:00:00.000Z', until: '2026-08-02T00:00:00.000Z' };
-
-function requestRow({ id, at, model = 'claude-sonnet-4-6', input = 0, read = 0, write = 0, output = 0 }) {
-  return {
-    requestId: id, machine: 'placeholder-machine', observedAt: at,
-    source: 'placeholder@example.com', provider: 'claude', model, alias: null,
-    reasoningEffort: 'high', endpoint: '/v1/placeholder', userAgentClass: 'claude-code',
-    failed: false, statusCode: 200, latencyMs: 1, ttftMs: 1,
-    inputUncached: input, inputCacheRead: read, inputCacheWrite: write,
-    outputTotal: output, outputReasoning: 0, total: input + read + write + output,
-  };
-}
 
 function transcriptRequest({ key, sessionId, profileSlug = 'profile-placeholder', at, input, read = 0, write = 0, output = 0, agentId = null }) {
   return {
@@ -60,10 +49,6 @@ function fixture(t) {
     subagents: [{ agentId: 'agent-placeholder', sessionId: 'build-session', profileSlug: 'profile-placeholder', agentType: 'build', resolvedModel: 'claude-placeholder', totalTokens: 4, toolStatsJson: null, durationMs: 1000, observedAt: '2026-08-01T01:20:00.000Z' }],
     skills: [{ eventKey: 'review-skill', sessionId: 'review-session', profileSlug: 'profile-placeholder', skill: 'code-review', commandName: null, observedAt: '2026-08-01T03:05:00.000Z' }],
   });
-  store.ingestRequestUsage([
-    requestRow({ id: 'measured-one', at: '2026-08-01T01:10:00.000Z', input: 1000, read: 2000, output: 500 }),
-    requestRow({ id: 'measured-two', at: '2026-08-01T03:10:00.000Z', input: 300, read: 100, write: 50, output: 100 }),
-  ]);
   const service = { projectsRoot: root, startAutoRefresh() {}, stopAutoRefresh() {} };
   const app = createApp({ store, service, host: '127.0.0.1', port: 43484, mutationToken: 'placeholder-token', laneManifestPath: path.join(root, 'missing.jsonl') });
   t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -86,7 +71,6 @@ test('new usage routes stay invisible while the analytics flag is off', async (t
   for (const route of [
     '/api/usage/attribution',
     '/api/usage/activity-breakdown',
-    '/api/usage/cost',
     '/api/usage/session-anatomy',
   ]) {
     const response = await get(app, route);
@@ -100,7 +84,7 @@ test('new usage routes surface reader validation as JSON 400 responses', async (
   const cases = [
     [`/api/usage/attribution?${query}&scope=monthly`, /scope must be weekly or 5-hour/],
     [`/api/usage/activity-breakdown?${query}&provider=other`, /provider must be claude or codex/],
-    [`/api/usage/cost?since=nope&until=${encodeURIComponent(RANGE.until)}`, /since must be a canonical ISO timestamp/],
+    [`/api/usage/attribution?since=nope&until=${encodeURIComponent(RANGE.until)}`, /since must be a canonical ISO timestamp/],
     ['/api/usage/session-anatomy?profile=profile-placeholder&provider=claude', /sessionId is required/],
   ];
   for (const [route, message] of cases) {
@@ -241,47 +225,6 @@ test('activity breakdown narrows to the requested project for the drill consumer
   assert.equal(report.buckets.reduce((sum, bucket) => sum + bucket.tokens, 0), 9);
 });
 
-test('TRIPWIRE cost-provider-truth-only: API dollars use measured request tokens and project shares sum exactly', (t) => {
-  const { store } = fixture(t);
-  const report = costReport(store, RANGE);
-  assert.equal(report.label, '* if billed at full API rate');
-  assert.equal(report.source, 'request_usage provider-truth token classes');
-  assert.equal(report.pricing.snapshotDate, '2026-08-11');
-  assert.equal(report.projects.reduce((sum, project) => sum + project.usd, 0), report.totalUsd);
-  assert.equal(report.models.reduce((sum, model) => sum + model.usd, 0), report.totalUsd);
-  assert.equal(report.projects.reduce((sum, project) => sum + project.units, 0), report.totalUnits);
-  assert.equal(report.models.reduce((sum, model) => sum + model.units, 0), report.totalUnits);
-  assert.equal(report.coverage.pricedTokens, 4050);
-  assert.equal(report.coverage.unpricedTokens, 0);
-  assert.equal(report.derivation.rounding, 'largest-remainder-4-decimal');
-  assert.equal(report.printed, report.totalUsd.toFixed(4));
-  assert.equal(report.projects.every((project) => project.printed.length >= 4 && project.printed.at(-5) === '.'), true);
-});
-
-test('cost report default precision preserves a small real spend', (t) => {
-  const { store } = fixture(t);
-  store.db.prepare('DELETE FROM request_usage').run();
-  store.ingestRequestUsage([
-    requestRow({ id: 'small-spend', at: '2026-08-01T01:10:00.000Z', input: 20 }),
-  ]);
-  const report = costReport(store, RANGE);
-  assert.equal(report.printed, '0.0001');
-  assert.notEqual(report.printed, '0.0000');
-  assert.equal(report.projects.reduce((sum, project) => sum + project.units, 0), report.totalUnits);
-});
-
-test('price override replaces one pinned model row without a runtime fetch', (t) => {
-  const { store } = fixture(t);
-  const overridePath = path.join(os.tmpdir(), `modeldeck-prices-${process.pid}-${Date.now()}.json`);
-  fs.writeFileSync(overridePath, JSON.stringify({
-    models: { 'claude-sonnet-4-6': { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
-  }));
-  t.after(() => fs.rmSync(overridePath, { force: true }));
-  const report = costReport(store, { ...RANGE, priceOverridePath: overridePath });
-  assert.equal(report.pricing.overrideFile, true);
-  assert.equal(report.totalUsd, 0);
-});
-
 test('TRIPWIRE anatomy-four-cuts: Claude timeline and composition each equal totals', (t) => {
   const { store } = fixture(t);
   const anatomy = store.sessionAnatomy({ sessionId: 'build-session', profile: 'profile-placeholder', provider: 'claude' });
@@ -367,13 +310,12 @@ test('TRIPWIRE anatomy-codex-honesty: Codex degrades to turns, timeline, curve, 
   assert.equal(anatomy.curve.length, 1);
 });
 
-test('all four supported endpoints return their reader payloads', async (t) => {
+test('all three supported endpoints return their reader payloads', async (t) => {
   const { app } = fixture(t);
   const query = new URLSearchParams(RANGE).toString();
   for (const [route, key] of [
     [`/api/usage/attribution?${query}`, 'measured'],
     [`/api/usage/activity-breakdown?${query}`, 'heuristic'],
-    [`/api/usage/cost?${query}`, 'label'],
     ['/api/usage/session-anatomy?sessionId=build-session&profile=profile-placeholder&provider=claude', 'timeline'],
   ]) {
     const response = await get(app, route);

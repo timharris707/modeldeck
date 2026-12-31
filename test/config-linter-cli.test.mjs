@@ -92,9 +92,6 @@ function tracerEstate(t, { keepStoreOpen = false, configLintFacts = null } = {})
       MODELDECK_ZSHENV_PATH: path.join(root, 'missing-zshenv'),
       MODELDECK_CODEX_PROFILES_DIR: codexProfilesDir,
       MODELDECK_CODEX_ACTIVE_LINK: path.join(root, 'missing-active-codex'),
-      MODELDECK_CLIPROXY_CONFIG_DIR: path.join(root, 'missing-cliproxyapi'),
-      MODELDECK_CLIPROXY_AUTH_DIR: path.join(root, 'missing-cliproxyapi', 'auth'),
-      MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH: path.join(root, 'missing-cliproxyapi', '.mgmt-key'),
       MODELDECK_LAUNCHCTL_PATH: launchctlFixture,
     },
   };
@@ -172,9 +169,6 @@ test('warnings and info findings leave the CLI exit code at zero', (t) => {
       MODELDECK_ZSHENV_PATH: path.join(root, 'missing-zshenv'),
       MODELDECK_CODEX_PROFILES_DIR: path.join(root, 'missing-codex-profiles'),
       MODELDECK_CODEX_ACTIVE_LINK: path.join(root, 'missing-active-codex'),
-      MODELDECK_CLIPROXY_CONFIG_DIR: path.join(root, 'missing-proxy'),
-      MODELDECK_CLIPROXY_AUTH_DIR: path.join(root, 'missing-proxy', 'auth'),
-      MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH: path.join(root, 'missing-proxy', '.mgmt-key'),
       MODELDECK_LAUNCHCTL_PATH: launchctlFixture,
     },
   });
@@ -209,6 +203,17 @@ test('CLI consumes the daemon store version fact for version-gated error rules',
   const finding = JSON.parse(result.stdout).findings.find((item) => item.ruleId === 'MD-L01');
   assert.equal(finding?.severity, 'error');
   assert.doesNotMatch(finding?.message || '', /could not evaluate/i);
+});
+
+// A profile on an old proxy with its own port is ModelDeck's to move, not the
+// person's to undo (decision 0047).
+test('CLI recognises ModelDeck\'s own wiring on another port', (t) => {
+  const estate = tracerEstate(t);
+  estate.env.MODELDECK_CLIPROXY_BASE_URL = 'http://127.0.0.1:43218';
+  const settings = path.join(estate.env.MODELDECK_CLAUDE_PROFILES_DIR, 'work-claude', 'settings.json');
+  fs.writeFileSync(settings, '{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:43218"}}\n', { mode: 0o600 });
+  const finding = JSON.parse(runLint(estate).stdout).findings.find((item) => item.ruleId === 'MD-L03');
+  assert.match(finding?.suggestedFix ?? '', /^ModelDeck connects this subscription directly by itself/);
 });
 
 test('CLI consumes persisted Claude duplicate fingerprints', (t) => {
@@ -280,7 +285,7 @@ test('a WAL frame with a bad checksum becomes could-not-evaluate without changin
   assert.equal(result.signal, null, result.stderr);
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.findings.length, 16);
+  assert.equal(report.findings.length, 13);
   assert.ok(report.findings.every((finding) => /could not evaluate/i.test(finding.message)));
   assert.ok(report.findings.every((finding) => finding.evidence.some((item) => /checksum/i.test(item.reason || ''))));
   assert.deepEqual(treeState(estate.root), before);
@@ -305,7 +310,7 @@ test('an impossible WAL commit size is refused before allocation', (t) => {
   assert.equal(result.signal, null, result.stderr);
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.findings.length, 16);
+  assert.equal(report.findings.length, 13);
   assert.ok(report.findings.every((finding) => finding.evidence.some((item) => /database size/i.test(item.reason || ''))));
 });
 
@@ -325,16 +330,13 @@ test('a missing database is reported as could-not-evaluate JSON instead of stder
       MODELDECK_ZSHENV_PATH: path.join(root, 'missing-zshenv'),
       MODELDECK_CODEX_PROFILES_DIR: path.join(root, 'missing-codex-profiles'),
       MODELDECK_CODEX_ACTIVE_LINK: path.join(root, 'missing-active-codex'),
-      MODELDECK_CLIPROXY_CONFIG_DIR: path.join(root, 'missing-proxy'),
-      MODELDECK_CLIPROXY_AUTH_DIR: path.join(root, 'missing-proxy', 'auth'),
-      MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH: path.join(root, 'missing-proxy', '.mgmt-key'),
       MODELDECK_LAUNCHCTL_PATH: launchctlFixture,
     },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, '');
   const report = JSON.parse(result.stdout);
-  assert.equal(report.findings.length, 16);
+  assert.equal(report.findings.length, 13);
   assert.ok(report.findings.every((finding) => /could not evaluate/i.test(finding.message)));
 });
 

@@ -3,6 +3,7 @@
 - Date: 2026-12-29
 - Links: Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance), decisions 0002, 0005, 0006, 0008, 0011, 0024, 0036, 0039 (proxy and CLIs), 0040, 0044, 0045, 0046
 - Status: Tim approved the plan on 2026-12-29. Version 1.1.31 moves Claude; the next version removes the built-in proxy
+- Carried on by [0048](0048-no-built-in-proxy.md) (2026-12-29): the built-in proxy is gone. Decision 3, "Proof of sign-in", the exception to 0006 and the tripwires `claude-no-pool-key` and `claude-has-no-weight` are history
 
 ## Why
 
@@ -122,6 +123,15 @@ fish do not read the shell file: after a switch, their terminal app has to be
 opened again.
 
 ## Proof of sign-in
+
+**Only 1.1.31 works this way.** Later versions have no proxy to wait on, so they
+ask one thing before moving a subscription: is somebody else signed in there? A
+clearly different email holds it back, and so does a `claude` that gives no
+answer. Anything else moves, also when nobody is signed in or the sign-in has
+expired. Of two subscriptions on one sign-in, the one it belongs to moves.
+Removing a subscription moves its folder without asking, the active one too. So
+does one that is turned off in ModelDeck: nobody can sign in to it, so it would
+wait for good ([0048](0048-no-built-in-proxy.md)). The rest of this section is history.
 
 `claude auth status` says "logged in" for a made-up token, so it proves nothing
 about whether a sign-in works. The proof is that Anthropic just accepted the

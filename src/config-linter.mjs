@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { USAGE_QUEUE_CONSUMER_INTERVAL_MS } from './usage-queue-consumer.mjs';
 
 const COULD_NOT_EVALUATE_SEVERITY = Object.freeze({ error: 'warn', warn: 'warn', info: 'info' });
 
@@ -106,7 +105,7 @@ function settingsValue(profile, rule) {
 // Decision 0047: Claude connects directly. ModelDeck moves the profiles it
 // routed itself; any other address is the person's own and only reported.
 const ANTHROPIC_ORIGIN = 'https://api.anthropic.com';
-const SIGN_IN_FIX = 'Sign in to this subscription. ModelDeck then connects it directly by itself, at its next refresh.';
+const MOVE_FIX = 'ModelDeck connects this subscription directly by itself at its next refresh. If it doesn’t, look at this subscription in ModelDeck under Settings, Subscriptions.';
 const UNDO_FIX = 'Close this profile’s Claude sessions, remove ANTHROPIC_BASE_URL and apiKeyHelper from its settings.json, then sign in again. If your company gave you this address, leave them.';
 
 /// The address a profile sends Claude to when it is not Anthropic's own.
@@ -124,7 +123,7 @@ function mdL01(snapshot, rule) {
       const evidence = [{ path: profile.settings.path, property: 'apiKeyHelper', observed: 'present' }];
       const ours = settings.value.routedByModelDeck;
       const elsewhere = otherAddress(settings.value);
-      const caseRule = { ...rule, suggestedFix: ours ? SIGN_IN_FIX : elsewhere ? UNDO_FIX : rule.suggestedFix };
+      const caseRule = { ...rule, suggestedFix: ours ? MOVE_FIX : elsewhere ? UNDO_FIX : rule.suggestedFix };
       findings.push(versionCheck(caseRule, snapshot, 'claude', profileScope(profile), evidence) || finding(caseRule, {
         scope: profileScope(profile),
         message: ours
@@ -173,7 +172,7 @@ function mdL03(snapshot, rule) {
     const observed = otherAddress(settings.value);
     if (!observed) continue;
     const ours = settings.value.routedByModelDeck;
-    const caseRule = { ...rule, suggestedFix: ours ? SIGN_IN_FIX : UNDO_FIX };
+    const caseRule = { ...rule, suggestedFix: ours ? MOVE_FIX : UNDO_FIX };
     const evidence = [{ path: profile.settings.path, property: 'ANTHROPIC_BASE_URL', observed }];
     findings.push(versionCheck(caseRule, snapshot, 'claude', profileScope(profile), evidence) || finding(caseRule, {
       scope: profileScope(profile),
@@ -457,72 +456,14 @@ function mdL12(snapshot, rule) {
   })];
 }
 
-function mdL13(snapshot, rule) {
-  const authFiles = snapshot.proxy?.authFiles;
-  if (authFiles?.status === 'not-installed' || authFiles?.status === 'remote') return [];
-  if (authFiles?.status !== 'ok') return [couldNotEvaluate(rule, 'machine:proxy-auth', unavailableEvidence(authFiles))];
-  const unreadable = (authFiles.issues || []).map((issue) => couldNotEvaluate(
-    rule,
-    issue.path ? `path:${issue.path}` : 'machine:proxy-auth',
-    unavailableEvidence(issue),
-  ));
-  const unclaimed = (authFiles.files || [])
-    .filter((file) => Number.isInteger(file.weight) && file.weight > 0 && !file.claimedAccountId)
-    .map((file) => finding(rule, {
-      scope: `path:${file.path}`,
-      message: 'A weighted proxy auth file is not claimed by any registered ModelDeck account.',
-      evidence: [{ path: file.path, provider: file.provider, identity: file.identity, weight: file.weight }],
-    }));
-  return [...unreadable, ...unclaimed];
-}
-
-function mdL14(snapshot, rule) {
-  if (snapshot.proxy?.managed === false) return [];
-  if (snapshot.proxy?.managed == null) {
-    return [couldNotEvaluate(rule, 'machine:proxy-management-key', [{ reason: 'managed proxy state unavailable' }])];
-  }
-  const key = snapshot.proxy.managementKey;
-  if (key?.status !== 'ok') return [couldNotEvaluate(rule, 'machine:proxy-management-key', unavailableEvidence(key))];
-  if (key.exists && (key.mode & 0o077) === 0) return [];
-  return [finding(rule, {
-    scope: 'machine:proxy-management-key',
-    message: key.exists
-      ? 'The proxy management key is readable by group or other users.'
-      : 'The managed proxy has no management-key file.',
-    evidence: [{ path: key.path, exists: key.exists, mode: Number.isInteger(key.mode) ? `0${key.mode.toString(8)}` : null }],
-  })];
-}
-
 function mdL15(snapshot, rule) {
   const overrides = snapshot.runtimeOverrides;
   if (overrides?.status !== 'ok') return [couldNotEvaluate(rule, 'machine:daemon-environment', unavailableEvidence(overrides))];
   return (overrides.splits || []).map((split) => finding(rule, {
     scope: 'machine:daemon-environment',
-    message: 'Running-daemon MODELDECK overrides split related data, configuration, or authentication paths across installs.',
+    message: 'Running-daemon MODELDECK overrides split ModelDeck’s own data paths across installs.',
     evidence: [split],
   }));
-}
-
-// Issue #785: the daemon pulls the usage queue every
-// USAGE_QUEUE_CONSUMER_INTERVAL_MS, and the proxy drops what waits longer
-// than its retention. Each pull takes one batch and the next timer starts
-// after it finishes, so anything under two intervals can lose usage.
-function mdL17(snapshot, rule) {
-  const queue = snapshot.proxy?.usageQueue;
-  if (queue?.status === 'remote' || (queue?.status === 'ok' && !queue.consumerEnabled)) return [];
-  if (queue?.status !== 'ok') return [couldNotEvaluate(rule, 'machine:proxy-usage-queue', unavailableEvidence(queue))];
-  const pullSeconds = USAGE_QUEUE_CONSUMER_INTERVAL_MS / 1000;
-  if (queue.retentionSeconds >= 2 * pullSeconds) return [];
-  return [finding(rule, {
-    scope: 'machine:proxy-usage-queue',
-    message: `The proxy keeps unread usage records for ${queue.retentionSeconds} seconds, less than twice ModelDeck's ${pullSeconds}-second read interval, so usage can be lost before it is read.`,
-    evidence: [{
-      path: queue.path,
-      retentionSeconds: queue.retentionSeconds,
-      retentionSource: queue.retentionSource,
-      pullIntervalSeconds: pullSeconds,
-    }],
-  })];
 }
 
 function rule(input) {
@@ -595,27 +536,14 @@ export const CONFIG_LINT_RULES = Object.freeze([
     verifiedAgainstCliVersions: {},
     suggestedFix: 'Use the app’s background-service repair so launchd re-registers the verified bundled daemon.',
   }),
+  // MD-L13, MD-L14 and MD-L17 checked the proxy ModelDeck used to run and are
+  // retired. An id is never used again.
   rule({
-    id: 'MD-L13', predicate: mdL13, severity: 'warn', incidentSource: 'rebalance cron NOTE path',
+    id: 'MD-L15', predicate: mdL15, severity: 'warn', incidentSource: 'PR #430 review',
     verifiedAgainstCliVersions: {},
-    suggestedFix: 'Remove the stale routing weight through the proxy’s own configuration workflow, or register the intended account.',
-  }),
-  rule({
-    id: 'MD-L14', predicate: mdL14, severity: 'warn', incidentSource: 'managed-proxy-adoption.md',
-    verifiedAgainstCliVersions: {},
-    suggestedFix: 'Restore the managed proxy key file and make it owner-readable only with chmod 600.',
-  }),
-  rule({
-    id: 'MD-L15', predicate: mdL15, severity: 'warn', incidentSource: 'PR #430 review note in src/paths.mjs',
-    verifiedAgainstCliVersions: {},
-    suggestedFix: 'Remove the split overrides or point the related ModelDeck config and auth paths at the same install.',
+    suggestedFix: 'Remove the split overrides or point the related ModelDeck data paths at the same install.',
   }),
   // MD-L16 is reserved for #585 (leaked auth-override environment).
-  rule({
-    id: 'MD-L17', predicate: mdL17, severity: 'warn', incidentSource: '#785',
-    verifiedAgainstCliVersions: {},
-    suggestedFix: 'Set redis-usage-queue-retention-seconds: 3600 in the proxy config.yaml (under observability: usage: if the file has that section); the proxy reloads it without a restart.',
-  }),
 ]);
 
 export function evaluateConfigLint(snapshot) {

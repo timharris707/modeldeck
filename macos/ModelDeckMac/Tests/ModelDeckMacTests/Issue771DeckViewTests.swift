@@ -7,9 +7,8 @@ import ModelDeckMacCore
 // Issue #771 tripwires (PR #773 reviews) on the real card and popover views,
 // rendered in a hosting view with no window.
 
-/// The reviewer's case: the longest label and its plan tier, the menu bar
-/// checkmark, and the bare routing glyph of an account outside the pool,
-/// with a 5-hour window lower than its weekly.
+/// The reviewer's case: the longest label and its plan tier and the menu bar
+/// checkmark, with a 5-hour window lower than its weekly.
 private func card(provider: String) -> DeckAccountRow {
     let now = Date()
     let iso = ISO8601DateFormatter()
@@ -20,8 +19,7 @@ private func card(provider: String) -> DeckAccountRow {
         identity: "c1@example.com",
         metadata: DeckAccountMetadata(
             claudePlan: ProviderPlanInfo(subscriptionType: "max", rateLimitTier: "default_claude_max_20x")
-        ),
-        proxyPool: "absent"
+        )
     )
     let weekly = UsageSnapshot(
         accountId: "c1",
@@ -89,7 +87,6 @@ struct Issue771GraphTriggerWidthTests {
             #expect(deck.weeklyGraphOffer(for: withoutGraph, isExpanded: false) == nil)
         }
         #expect(withGraph.account.planLabel == "Max (20x)")
-        #expect(withGraph.proxyWeightPresentation?.absentFromPool == true)
         #expect(width(of: withGraph, isExpanded: false) == width(of: withoutGraph, isExpanded: false))
     }
 

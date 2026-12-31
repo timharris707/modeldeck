@@ -6,7 +6,6 @@ import { Segmented, Why, usePersisted } from './ui.jsx';
 import { ProviderMark } from './brand.jsx';
 import { RANGES, DEFAULT_RANGE } from './api.js';
 import { loadModel } from './model.js';
-import { PRICE_SNAPSHOT_DATE, PRICE_SOURCE } from './prices.js';
 import { UpPill, ZoomOutPuck, parentOf } from './DrillNav.jsx';
 import { clearArrivalFragment, currentArrival, reportRoute } from './route.js';
 
@@ -31,11 +30,6 @@ const SCOPES = [
     label: 'Combined',
     icon: <span className="pmarks"><Tab provider="claude" /><Tab provider="codex" /></span>,
   },
-];
-
-const LENSES = [
-  { value: 'subs', label: 'Subscriptions' },
-  { value: 'cost', label: 'Cost' },
 ];
 
 /*
@@ -64,25 +58,6 @@ const HOME = { level: 'overview', selection: null };
 // Marks a history entry as ours. A back that lands on an entry without it (the
 // page the reader arrived from) is not a drill level and must not be read as one.
 const ROUTE_MARK = 'modeldeckDrill';
-
-function MemberBlackoutAlerts({ status }) {
-  const alerts = Array.isArray(status?.alerts) ? status.alerts : [];
-  if (!alerts.length) return null;
-  return (
-    <div className="member-blackout-alerts" aria-label="Proxy pool alerts">
-      {alerts.map((alert) => (
-        <div className="member-blackout-alert" role="alert" key={alert.accountId}>
-          <span className="member-blackout-badge">Pool alert</span>
-          <span>
-            <strong>{alert.label}</strong>: {alert.consecutiveFailures} routed requests failed in a row
-            {alert.statusCode ? ` (HTTP ${alert.statusCode})` : ''}.{' '}
-            {alert.remedy || 'Sign in again to restore proxy routing.'}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 /** System / Light / Dark, remembered (charter decision 12). */
 function useTheme() {
@@ -113,8 +88,7 @@ function useTheme() {
  * twenty indistinguishable states); changing range or provider scope returns
  * home, because those change which projects exist at all.
  *
- * FILTER CARRY-THROUGH (#371). Range, provider scope and the unit lens are App
- * state, not route state, so they survive every drill navigation and every back
+ * FILTER CARRY-THROUGH (#371). Range and provider scope are App state, not route state, so they survive every drill navigation and every back
  * out of it untouched. The chart's time selection is the one filter that IS
  * positional — it scopes what the drill loads — so it rides the route and comes
  * back with it.
@@ -241,7 +215,6 @@ export default function App() {
   const start = arrival.current;
   const [rangeKey, setRangeKey] = useState(start.rangeKey);
   const [scope, setScope] = useState(start.scope);
-  const [lens, setLens] = useState('subs');
   const [theme, setTheme] = useTheme();
   const [model, setModel] = useState(null);
   const [error, setError] = useState(null);
@@ -374,7 +347,6 @@ export default function App() {
           className="views"
           label="View"
         />
-        <Segmented options={LENSES} value={lens} onChange={setLens} className="lens" label="Unit lens" />
       </header>
 
       <div className="filters">
@@ -392,8 +364,6 @@ export default function App() {
         <Segmented options={THEMES} value={theme} onChange={setTheme} label="Theme" />
       </div>
 
-      <MemberBlackoutAlerts status={model?.memberBlackout} />
-
       {error ? <div className="card error">Could not load usage: {error}</div> : null}
 
       {/* Zoom back out, one level a click (#408). Both are null at the overview. */}
@@ -409,7 +379,6 @@ export default function App() {
           {route.level === 'overview' ? (
             <Overview
               model={model}
-              lens={lens}
               selection={route.selection || null}
               // Brushing the chart is a filter on the level you are already on,
               // so it replaces rather than stacking a history entry per drag.
@@ -417,9 +386,9 @@ export default function App() {
               onOpenProject={openProject}
             />
           ) : route.level === 'detail' ? (
-            <Detail model={model} route={route} go={go} lens={lens} />
+            <Detail model={model} route={route} go={go} />
           ) : (
-            <ProjectDrill model={model} route={route} go={go} lens={lens} />
+            <ProjectDrill model={model} route={route} go={go} />
           )}
         </div>
       )}
@@ -429,12 +398,6 @@ export default function App() {
           Subscription figures are the provider's own measured usage levels across the pool, apportioned
           across projects by weighted token flow — the parts always sum to the measured total, including
           the untraceable remainder. Project figures are estimates; the pool total is not.
-        </p>
-        <p>
-          <strong>*</strong> Cost is an API-$ equivalent, priced from measured provider-truth tokens at
-          the pinned {PRICE_SOURCE} snapshot of {PRICE_SNAPSHOT_DATE}. Nothing here is a bill — these
-          subscriptions are flat-rate. Claude work that connects directly is not in the cost figures.
-          <Why text="Rates are vendored in the build and never fetched at runtime. A model id absent from the rate list is priced through its nearest sibling and marked ≈ in the model table." />
         </p>
         <p>Read-only — nothing on this page writes.</p>
       </footer>

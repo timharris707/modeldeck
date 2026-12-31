@@ -9,7 +9,6 @@ import { promisify } from 'node:util';
 import { extractIdentity } from './identity.mjs';
 import { claudeCredentialsPresent } from './claude-keychain.mjs';
 import { validateUnmanagedHome, createProviderProfileHelpers, activeLinkBlockedError } from './provider-profile.mjs';
-import { LEGACY_CLIENT_KEY_SERVICE, assertClientKeyService, clientKeyShellFetch } from '../client-key-helper.mjs';
 
 const execFileAsync = promisify(execFile);
 const usageProbePath = isSea() ? null : fileURLToPath(new URL('./claude-usage-probe.mjs', import.meta.url));
@@ -286,48 +285,14 @@ const assertOwnerOnlyDirectory = claudeProfile.assertOwnerOnlyDirectory;
 // CLAUDE_CONFIG_DIR alone would show that profile and sign in as this one.
 // Without it Claude Code takes the sign-in from CLAUDE_CONFIG_DIR (measured on
 // 2.1.216 to 2.1.356; undocumented, so check again on CLI upgrades).
-/// The one-line form of the guarded #277 pointer, for launch PREVIEWS
-/// (CodeRabbit, PR #301): same absolute-path lookup, same non-empty-only
-/// export, same stale-managed-key clear, and xtrace suspended around the
-/// credential handling — a preview a user pastes under `zsh -x` must be
-/// exactly as trace-safe as the generated env file.
-/// Issue #522: the Keychain SERVICE is per-profile
-/// (`cli-proxy-api-client.<slug>`); callers pass the service their profile's
-/// recorded helper state names, and the default keeps a caller that has no
-/// record on the pre-#522 shared item. `assertClientKeyService` refuses any
-/// name ModelDeck did not derive, so nothing unvalidated is interpolated
-/// into this command string (design §3.5).
-export function claudeProxyPointerShellSnippet(keychainService = LEGACY_CLIENT_KEY_SERVICE) {
-  const service = assertClientKeyService(keychainService);
-  return [
-    // An inherited stale __modeldeck_xtrace=1 must not re-enable tracing
-    // for a shell that never had it on (CodeRabbit, PR #301).
-    'unset __modeldeck_xtrace',
-    'case $- in *x*) __modeldeck_xtrace=1; set +x;; esac',
-    `__modeldeck_key="$(${clientKeyShellFetch(service)} 2>/dev/null || true)"`,
-    'if [ -n "${__modeldeck_key:-}" ]; then export ANTHROPIC_API_KEY="$__modeldeck_key" MODELDECK_MANAGED_ANTHROPIC_API_KEY=1',
-    'elif [ "${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1" ]; then unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY; fi',
-    'unset __modeldeck_key',
-    'if [ "${__modeldeck_xtrace:-}" = "1" ]; then set -x; fi',
-    'unset __modeldeck_xtrace',
-  ].join('; ');
-}
 
 /// Set in launchd next to CLAUDE_CONFIG_DIR, with the same path.
 export const CLAUDE_LAUNCHD_PIN_MARK = 'MODELDECK_LAUNCHD_CLAUDE_PIN';
 
-export function claudePinnedEnvFileContent(
-  profileRealPath,
-  proxyRouted = false,
-  keychainService = LEGACY_CLIENT_KEY_SERVICE,
-) {
+export function claudePinnedEnvFileContent(profileRealPath) {
   if (!profileRealPath || typeof profileRealPath !== 'string') {
     throw new Error('Claude profile real path is required');
   }
-  // Issue #522: validated even when the block is not emitted, so a caller
-  // that resolved a bad service name fails at the writer rather than
-  // silently pinning the wrong profile's key on the next activation.
-  const service = assertClientKeyService(keychainService);
   const quoted = `'${profileRealPath.replaceAll("'", `'\\''`)}'`;
   return [
     '# Written by ModelDeck at account activation. Do not edit.',
@@ -354,51 +319,14 @@ export function claudePinnedEnvFileContent(
     `  unset ${CLAUDE_LAUNCHD_PIN_MARK}`,
     `  export CLAUDE_CONFIG_DIR=${quoted}`,
     '  unset CLAUDE_SECURESTORAGE_CONFIG_DIR',
-    // An inherited stale __modeldeck_xtrace=1 must not re-enable tracing
-    // for a shell that never had it on (CodeRabbit, PR #301).
-    '  unset __modeldeck_xtrace',
-    // The credential lines run with xtrace suspended: `zsh -x` (or a user's
-    // `setopt xtrace` in .zshrc) would otherwise print the expanded key
-    // assignment to stderr (adversarial review of #278, major 1).
-    '  case $- in *x*) __modeldeck_xtrace=1; set +x;; esac',
-    ...(proxyRouted ? [
-      '',
-      '  # Proxy-routed profile: headless children need a key the apiKeyHelper',
-      '  # cannot supply without an interactive approval (issue #277). Pointer',
-      '  # only — the value is fetched from the Keychain (or, on Linux, the',
-      '  # owner-only key file) at shell startup and',
-      '  # never written to disk. A missing/empty item exports NOTHING (an',
-      '  # empty ANTHROPIC_API_KEY would override stored OAuth and break the',
-      '  # session). The marker records that WE set it, so the unproxied',
-      '  # branch below can clear ours without touching a key the user set',
-      '  # for their own tooling.',
-      // Absolute path by default — a bare `security` would be PATH/function
-      // resolved for a credential read. The override exists ONLY so tests
-      // can stand in a fake without touching the real Keychain; it carries
-      // no security cost (anyone who controls the sourcing environment
-      // already controls PATH).
-      `  __modeldeck_key="$(${clientKeyShellFetch(service)} 2>/dev/null || true)"`,
-      '  if [ -n "${__modeldeck_key:-}" ]; then',
-      '    export ANTHROPIC_API_KEY="$__modeldeck_key"',
-      '    export MODELDECK_MANAGED_ANTHROPIC_API_KEY=1',
-      '  elif [ "${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1" ]; then',
-      '    # The Keychain item vanished since a parent exported it: a stale',
-      '    # managed key must not outlive its source.',
-      '    unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY',
-      '  fi',
-      '  unset __modeldeck_key',
-    ] : [
-      '',
-      '  # Not proxy-routed: this profile authenticates with its stored OAuth,',
-      '  # and an API key would OVERRIDE that and break it. Guarded on our own',
-      '  # marker so a key the user exported for their own tooling is never',
-      '  # touched.',
-      '  if [ "${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1" ]; then',
-      '    unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY',
-      '  fi',
-    ]),
-    '  if [ "${__modeldeck_xtrace:-}" = "1" ]; then set -x; fi',
-    '  unset __modeldeck_xtrace',
+    '',
+    '  # The profile signs in with its own stored sign-in, and an API key would',
+    '  # override that. Older versions of ModelDeck exported a proxy key here',
+    '  # with this marker, and windows opened then still carry it. A key the',
+    '  # user exported for their own tooling is never touched.',
+    '  if [ "${MODELDECK_MANAGED_ANTHROPIC_API_KEY:-}" = "1" ]; then',
+    '    unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY',
+    '  fi',
     '#',
     '# Editors (VS Code, Cursor) reopen their terminals after a restart with',
     '# the environment they had: pinned, and with a proxy key ModelDeck set.',

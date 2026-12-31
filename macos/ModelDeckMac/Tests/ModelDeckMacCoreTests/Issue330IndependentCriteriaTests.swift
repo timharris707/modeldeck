@@ -472,13 +472,13 @@ struct Issue330IndependentCriteriaTests {
             == "modeldeck.popover.hideShow.manualShown")
         #expect(DeckPopoverModel.DeckHideMode.byAccount.rawValue == "by-account")
         #expect(DeckPopoverModel.DeckHideMode.byRemaining.rawValue == "by-resets")
-        #expect(DeckPopoverModel.DeckHideMode.byZeroWeightings.rawValue
-            == "by-zero-weightings")
 
         let modes: [(rawValue: String, expected: DeckPopoverModel.DeckHideMode)] = [
             ("by-account", .byAccount),
             ("by-resets", .byRemaining),
-            ("by-zero-weightings", .byZeroWeightings),
+            // A mode this build no longer has: read as By subscription, without
+            // the manual list it ignored. Neither is written over.
+            ("by-zero-weightings", .byAccount),
         ]
         for mode in modes {
             for masterEnabled in [false, true] {
@@ -520,8 +520,9 @@ struct Issue330IndependentCriteriaTests {
                     #expect(migrated.hideRemainingThresholdEnabled)
                     #expect(migrated.hideRenewingSoonEnabled == legacyRenewalEnabled)
                     #expect(migrated.hideResetsHorizon == .sixDays)
-                    #expect(migrated.manuallyHiddenAccountIDs == ["manual-hidden"])
-                    #expect(migrated.manuallyShownAccountIDs == ["manual-pinned"])
+                    let ignoredTheList = mode.rawValue == "by-zero-weightings"
+                    #expect(migrated.manuallyHiddenAccountIDs == (ignoredTheList ? [] : ["manual-hidden"]))
+                    #expect(migrated.manuallyShownAccountIDs == (ignoredTheList ? [] : ["manual-pinned"]))
 
                     #expect(defaults.bool(
                         forKey: "modeldeck.popover.hideShow.enabled") == masterEnabled)
@@ -560,8 +561,8 @@ struct Issue330IndependentCriteriaTests {
                     #expect(relaunched.hideRemainingThresholdEnabled)
                     #expect(relaunched.hideRenewingSoonEnabled == legacyRenewalEnabled)
                     #expect(relaunched.hideResetsHorizon == .sixDays)
-                    #expect(relaunched.manuallyHiddenAccountIDs == ["manual-hidden"])
-                    #expect(relaunched.manuallyShownAccountIDs == ["manual-pinned"])
+                    #expect(relaunched.manuallyHiddenAccountIDs == migrated.manuallyHiddenAccountIDs)
+                    #expect(relaunched.manuallyShownAccountIDs == migrated.manuallyShownAccountIDs)
                 }
             }
         }

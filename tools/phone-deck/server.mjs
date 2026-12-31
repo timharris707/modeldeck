@@ -1,10 +1,9 @@
 // Phone Deck — read-only phone and tablet usage page.
 //
 // GET-only daemon reads: by default the M1 locally and the M5 over SSH;
-// SOURCES=local reads only this host's daemon, with no SSH or pool directory scan.
+// SOURCES=local reads only this host's daemon, with no SSH.
 // /api/deck projects display fields; /api/status reports cached source health
-// and, on the pool host, each member's weight and sign-in state under a
-// one-way identity tag for remote Macs' decks (#827).
+// and the readings under one-way tags, for remote Macs' decks (#836).
 // Identity fields are omitted and sensitive display-text patterns are redacted
 // (see README). No provider calls, refreshes, sign-ins or credential writes,
 // except Google's own usage command when Model Deck is opened (google-usage.mjs).
@@ -12,14 +11,13 @@
 //   node tools/phone-deck/server.mjs            (binds 127.0.0.1:3871)
 //   PORT=3871 HOSTS=127.0.0.1 node .../server.mjs
 import http from 'node:http';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { hostname } from 'node:os';
 import { isIP } from 'node:net';
 import { validateConfig } from './config.mjs';
-import { claudeUsageTags, planCardTag, poolCredentialDetail, poolMemberTag } from '../../src/pool-member-tag.mjs';
-import { join } from 'node:path';
+import { claudeUsageTags, planCardTag } from '../../src/pool-member-tag.mjs';
 import { pathToFileURL } from 'node:url';
 import { collect as collectDirect } from '../direct-usage/reader.mjs';
 import { createGoogleUsage } from './google-usage.mjs';
@@ -28,7 +26,6 @@ const PORT = Number(process.env.PORT || 3871);
 const HOSTS = (process.env.HOSTS || '127.0.0.1').split(',').map((h) => h.trim()).filter(Boolean);
 const HERE = new URL('./', import.meta.url);
 const MARKS = new URL('../../macos/ModelDeckMac/Sources/ModelDeckMacCore/Resources/', import.meta.url);
-const POOL_AUTH_DIR = join(homedir(), '.config/cliproxyapi/auth');
 const READER_FILE = new URL('../direct-usage/reader.mjs', import.meta.url);
 const M5_HOST = process.env.M5_HOST || 'm5'; // overridable only to test the asleep path
 
@@ -71,7 +68,7 @@ export function knownTitle(scope) {
 }
 export const windowTitle = (scope) => knownTitle(scope) ?? scope;
 
-// DeckBuilder.windowRank: 5-hour, then the whole-pool weekly, then model
+// DeckBuilder.windowRank: 5-hour, then the all-models weekly, then model
 // windows; spend is always last.
 export function windowRank(scope) {
   if (isSpend(scope)) return 3;
@@ -171,8 +168,10 @@ export function planLabel(meta) {
 // itself, whatever ModelDeck's own profile folder says.
 export function signInOf(a) {
   if (a.directFolder) return { state: 'ok', text: null };
-  // Both hold up the move off the proxy (decision 0047). The email stays home.
+  // These hold up the move off the proxy (decision 0047); 'signin' comes from
+  // 1.1.31. The email stays home.
   if (a.proxyMove === 'wrong-login') return { state: 'needed', text: 'Signed in as someone else' };
+  if (a.proxyMove === 'waiting') return { state: 'needed', text: "Claude can't connect here" };
   const waitsForSignIn = a.proxyMove === 'signin';
   const auth = a.authState;
   if (!auth || auth === 'ok') return waitsForSignIn ? { state: 'needed', text: 'Sign in needed' } : { state: 'ok', text: null };
@@ -307,13 +306,6 @@ export function headlineOf(windows, provider) {
   return headline;
 }
 
-// Claude is never in the pool (decision 0047), so it has no weight. Undefined,
-// not null: null draws "Outside the proxy pool".
-export function weightOf(account) {
-  if (!account || account.provider === 'claude') return undefined;
-  return account.proxyPool === 'member' ? account.proxyWeight ?? null : null;
-}
-
 // #871: Codex can save an old limit under a new time (a long or interrupted
 // turn). Within one window use never falls and a reset never moves back, so a
 // reading that says so within 6 hours of a better one is left out. After 6 hours
@@ -426,10 +418,7 @@ export function buildAccount(acct, idx, now, machines) {
       label: acct.label,
       color: /^#[0-9a-f]{6}$/i.test(acct.color || '') ? acct.color : null,
       plan: planLabel([...acct.from.values()][0]?.metadata) || planLabel([...acct.from.values()][1]?.metadata),
-      // The pool host's weight (M5 in two-Mac mode): null when outside it.
-      // The several-machine mode reads no pool host, so it shows none.
-      weight: weightOf(acct.from.get(twoMac(machines) ? 'M5'
-        : machineList(machines).length === 1 ? machineList(machines)[0].name : undefined)),
+      // A page left open since 1.1.31 lists only accounts that say this.
       reads: true,
       windows: windows.map((w) => ({
         title: w.title, rank: w.rank, spend: w.spend, remaining: round1(w.remaining),
@@ -562,33 +551,6 @@ function displaySafe(value) {
   return value;
 }
 
-// Issue #827: on the pool host (one local source), the pool's own record of
-// each member, for remote Macs' decks. Members are named only by a one-way
-// tag of their identity; accounts outside the pool are left out entirely, and
-// so is Claude (decision 0047).
-export function hubPoolOf(machines) {
-  const list = machineList(machines);
-  if (list.length !== 1 || list[0].remote || list[0].listed || !list[0].state) return undefined;
-  const m = list[0];
-  const members = [];
-  for (const a of m.state.accounts) {
-    const provider = normProvider(a.provider);
-    if (!a.enabled || a.proxyPool !== 'member' || provider === 'claude') continue;
-    const match = poolMemberTag(provider, a.codexAccountId);
-    if (!match) continue;
-    const credential = ['ok', 'error', 'resting', 'disabled'].includes(a.proxyCredential) ? a.proxyCredential : null;
-    members.push({
-      provider, match,
-      weight: Number.isInteger(a.proxyWeight) && a.proxyWeight >= 0 ? a.proxyWeight : null,
-      fableExcluded: a.proxyFableExcluded === true,
-      credential,
-      // Never the proxy's own text: only a retry time or "provider overloaded".
-      credentialDetail: poolCredentialDetail(credential, a.proxyCredentialDetail),
-    });
-  }
-  return { readAt: m.stateAt ? iso(m.stateAt) : null, members };
-}
-
 // #834: say when a machine's direct readings may be missing, so an old number
 // is never mistaken for a quiet account.
 export function directWarning(m) {
@@ -599,20 +561,10 @@ export function directWarning(m) {
 }
 
 // Pure projection: callers supply machine snapshots, time, and optional cached data.
-export function buildDeck(machines, now, { pool = {}, histories = new Map(), generatedAt = now } = {}) {
+export function buildDeck(machines, now, { histories = new Map(), generatedAt = now } = {}) {
   const built = mergeAccounts(machines).map((a, i) => buildAccount(a, i, now, machines));
   const accounts = built.map((b) => ({ ...b.out, history: historyFor(b._weekly, histories) }));
 
-  const poolName = machineList(machines).find((m) => !m.remote)?.name;
-  const poolNote = `Signed in to the ${poolName} proxy pool. ModelDeck doesn’t read its usage yet.`;
-  for (let i = 0; i < pool.grok; i++) {
-    accounts.push({ id: `g${i + 1}`, provider: 'grok', label: pool.grok > 1 ? `Grok ${i + 1}` : 'Grok', reads: false, note: poolNote });
-  }
-  for (let i = 0; i < pool.antigravity; i++) {
-    accounts.push({ id: `ag${i + 1}`, provider: 'antigravity', label: pool.antigravity > 1 ? `Antigravity ${i + 1}` : 'Antigravity', reads: false, note: poolNote });
-  }
-
-  const hubPool = hubPoolOf(machines);
   const usageCards = built.map((b) => b._usage).filter(Boolean);
   // #871: apart from `accounts`, which app 1.1.28 and older show as Claude cards.
   const planCards = built.map((b) => b._plan).filter(Boolean);
@@ -627,7 +579,6 @@ export function buildDeck(machines, now, { pool = {}, histories = new Map(), gen
       ...(m.listed ? { warning: directWarning(m) } : {}),
     })),
     accounts,
-    ...(hubPool ? { hubPool } : {}),
     ...(usageCards.length || planCards.length ? { hubUsage: {
       readAt: iso(generatedAt), accounts: usageCards, ...(planCards.length ? { planCards } : {}),
     } } : {}),
@@ -644,7 +595,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 // Each reader owns its caches; injected I/O keeps offline tests fail-closed.
 export function createDeckReader(env = process.env, {
-  fetch = globalThis.fetch, execFile: run = execFile, readdir: list = readdir,
+  fetch = globalThis.fetch, execFile: run = execFile,
   readDirectLocal = () => collectDirect({ useCache: env.DIRECT_NO_CACHE !== '1', codex: true }), readerSource = () => readFile(READER_FILE, 'utf8'),
   google = null, // #873: only the real page passes one, so a test can never run Google's program
 } = {}) {
@@ -800,27 +751,12 @@ export function createDeckReader(env = process.env, {
     for (const [k, v] of historyCache) if (now - v.at > 6 * HISTORY_TTL) historyCache.delete(k);
   }
 
-  // The pool's Grok and Antigravity sign-ins, counted from file NAMES only.
-  // The files themselves are never opened.
-  async function poolSignins() {
-    try {
-      const names = await list(POOL_AUTH_DIR);
-      return {
-        grok: names.filter((n) => /^xai-.*\.json$/.test(n)).length,
-        antigravity: names.filter((n) => /^antigravity-.*\.json$/.test(n)).length,
-      };
-    } catch {
-      return { grok: 0, antigravity: 0 };
-    }
-  }
-
   async function build() {
     const now = Date.now();
     await Promise.all(machineList(machines).map((m) => readMachine(m, now)));
     const built = mergeAccounts(machines).map((a, i) => buildAccount(a, i, now, machines));
     await readHistories(built, now);
-    const pool = local || listed ? {} : await poolSignins();
-    return buildDeck(machines, now, { pool, histories: historyCache, generatedAt: Date.now() });
+    return buildDeck(machines, now, { histories: historyCache, generatedAt: Date.now() });
   }
 
   // `opened`: a person just opened the page or a Mac's deck (#873), not a poll.
@@ -895,11 +831,10 @@ export async function handle(req, res, readDeck = getDeck) {
     if (path === '/api/deck' || path === '/api/status') {
       // A header, not a query: a link or image on another site can't send it.
       const deck = await readDeck({ opened: req.headers['x-modeldeck-opened'] === '1' });
-      const { hubPool, hubUsage, ...page } = deck;
+      const { hubUsage, ...page } = deck;
       const body = path === '/api/status' ? {
         generatedAt: deck.generatedAt,
         sources: deck.sources.map(({ name, ok, reachable, readAt }) => ({ name, ok, reachable, readAt })),
-        ...(hubPool ? { pool: hubPool } : {}),
         ...(hubUsage ? { usage: hubUsage } : {}),
         ...(deck.refreshing ? { refreshing: true } : {}),
       } : page;

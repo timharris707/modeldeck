@@ -3,9 +3,8 @@
 // These are the rules the decider checks by hand and the ones a refit (#383/#384)
 // could silently break: printed parts sum to the printed total, a block that
 // cannot be drawn legibly folds instead of shearing its label, ModelDeck's own
-// automation directories are not projects, movers print a ratio and never an
-// absolute, and prices come from the pinned snapshot. The modules are JSX-free,
-// so they are bundled and imported directly (dashboard/test-support).
+// automation directories are not projects, and movers print a ratio and never an
+// absolute. The modules are JSX-free, so they are bundled and imported directly (dashboard/test-support).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadModule } from '../dashboard/test-support/index.mjs';
@@ -19,7 +18,6 @@ const api = await loadModule('src/api.js');
 const chart = await loadModule('src/DailyChart.jsx');
 const layout = await loadModule('src/Treemap.jsx');
 const detectors = await loadModule('src/detectors.js');
-const prices = await loadModule('src/prices.js');
 const format = await loadModule('src/format.js');
 
 test('printed parts sum to the printed total at the printed precision', () => {
@@ -201,32 +199,6 @@ test('movers print a pace RATIO against a covered baseline, and stay silent othe
   assert.deepEqual(detectors.movers({ rows, sliceDays: 1, baseline: { ...baseline, days: 1 } }), []);
 });
 
-test('prices come from the pinned snapshot, and an unlisted model is flagged, never guessed silently', () => {
-  assert.equal(prices.PRICE_SNAPSHOT_DATE, '2026-08-11');
-  const flow = {
-    inputUncached: 1_000_000, inputCacheRead: 0, inputCacheWrite: 0, outputTotal: 1_000_000,
-  };
-  const opus = prices.costOf('claude-opus-5', flow);
-  assert.equal(opus.priced, true);
-  assert.equal(opus.via, null);
-  assert.equal(Math.round(opus.usd), 30);
-
-  const aliased = prices.costOf('claude-3-5-haiku-20241022', flow);
-  assert.equal(aliased.priced, true);
-  assert.equal(aliased.via, 'claude-haiku-4-5-20251001', 'an aliased row names what priced it');
-
-  const unknown = prices.costOf('model-nobody-has-heard-of', flow);
-  assert.deepEqual(unknown, { usd: 0, priced: false, via: null });
-
-  // Own properties only. A model id that names something on Object's prototype
-  // used to price against a Function and return NaN — and one NaN travels
-  // through every sum on the cost lens until the whole page prints NaN.
-  for (const id of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) {
-    const priced = prices.costOf(id, flow);
-    assert.deepEqual(priced, { usd: 0, priced: false, via: null }, id + ' is not a price');
-  }
-});
-
 test('a hover readout prints every series it counts, tail included', () => {
   const series = Array.from({ length: 11 }, (unused, index) => ({ key: 'k' + index, label: 'k' + index }));
   const bucket = Object.fromEntries(series.map((entry, index) => [entry.key, index + 1]));
@@ -276,12 +248,9 @@ test('range boundaries are local calendar midnights, DST days included', (t) => 
   assert.equal(new Set(hours).size, hours.length, 'no hour key repeats');
 });
 
-test('figures read as figures: two decimals for subscriptions, whole dollars once cents are noise', () => {
+test('figures read as figures: two decimals for subscriptions', () => {
   assert.equal(format.formatSubs(2.9149), '2.91');
   assert.equal(format.formatSubs(0), '0.00');
-  assert.equal(format.moneyPlaces(12.5), 2);
-  assert.equal(format.moneyPlaces(1200), 0);
-  assert.equal(format.formatMoney(1234.5, 0), '$1,235');
   assert.equal(format.formatTokens(3_200_000_000), '3.2B');
   assert.equal(format.formatPercent(1, 4), '25.0%');
   assert.equal(format.formatPercent(1, 0), '—');

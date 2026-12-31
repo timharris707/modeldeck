@@ -2,7 +2,7 @@
 
 - Date: 2026-08-11
 - Links: #378
-- Replaced in part by 0047 (2026-12-29): Claude connects directly and the bundled proxy goes in the next version, so tier 3 is no longer the default
+- Ended in part by 0048 (2026-12-29): there is no tier 3 and no bundled proxy. Tiers 1 and 2 stay
 
 Analytics keeps three degradation tiers — local-log only (1), window/quota via managed
 OAuth (2), measured truth with pool attribution (3) — with out-of-the-box installs

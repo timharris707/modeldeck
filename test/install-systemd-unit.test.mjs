@@ -38,17 +38,11 @@ test('dry run renders a loopback-only unit with no token in it', (t) => {
 // The scratch run on L.Box found a quoted WorkingDirectory that systemd
 // rejects; where systemd exists, the rendered unit must pass its own check.
 const analyze = ['/usr/bin/systemd-analyze', '/bin/systemd-analyze'].find((p) => fs.existsSync(p));
-// The rebalance role checks /usr/bin/python3 before it renders anything
-// (CodeRabbit on #814: guard every rebalance render, not just the first).
-const noPython = !fs.existsSync('/usr/bin/python3') && 'no /usr/bin/python3 here';
-test('systemd accepts the rendered unit', { skip: (!analyze && 'no systemd-analyze here') || noPython }, (t) => {
+test('systemd accepts the rendered unit', { skip: !analyze && 'no systemd-analyze here' }, (t) => {
   const { home, run } = fixture(t);
-  const script = path.join(home, 'rebalance-weights.py');
-  fs.writeFileSync(script, '');
   for (const args of [
     ['--port', '13867', '--env', 'MODELDECK_DATA_DIR=/tmp/a b%c'],
     ['--role', 'usage-page', '--env', 'SOURCES=local'],
-    ['--role', 'forwarder', '--env', 'POOL_HOST_URL=https://studio.tail0000.ts.net'],
   ]) {
     const result = run(...args, '--dry-run');
     assert.equal(result.status, 0, result.stderr);
@@ -58,13 +52,6 @@ test('systemd accepts the rendered unit', { skip: (!analyze && 'no systemd-analy
     assert.equal(verify.status, 0, verify.stderr);
     assert.doesNotMatch(verify.stderr, /modeldeck-verify\.service:\d+/, args.join(' '));
   }
-  // The rebalance role renders a service and a timer; each is checked.
-  const [service, timer] = run('--role', 'rebalance', '--script', script, '--dry-run').stdout.split('\n\n# Written');
-  fs.writeFileSync(path.join(home, 'modeldeck-verify-rebalance.service'), service);
-  fs.writeFileSync(path.join(home, 'modeldeck-verify-rebalance.timer'), `# Written${timer}`.replace('modeldeck-rebalance.service', 'modeldeck-verify-rebalance.service'));
-  const verify = spawnSync(analyze, ['verify', '--user', path.join(home, 'modeldeck-verify-rebalance.timer'), path.join(home, 'modeldeck-verify-rebalance.service')], { encoding: 'utf8', env: { ...process.env, SYSTEMD_LOG_LEVEL: 'warning' } });
-  assert.equal(verify.status, 0, verify.stderr);
-  assert.doesNotMatch(verify.stderr, /modeldeck-verify-rebalance\.(service|timer):\d+/);
 });
 
 test('scratch env is quoted for systemd; host, port and token overrides are refused', (t) => {
@@ -120,17 +107,7 @@ test('uninstall leaves foreign units alone and dry-run changes nothing', (t) => 
   assert.equal(calls(), before);
 });
 
-// #809/#810: the host and client pieces render through the same checks.
-test('the forwarder check ignores HOST and HOSTS from the caller', (t) => {
-  // CodeRabbit on #814: the rendered unit sets neither, so the check must not read them.
-  const { home } = fixture(t);
-  const result = spawnSync('/bin/bash', [script, '--node', process.execPath, '--role', 'forwarder', '--env', 'POOL_HOST_URL=https://hub.tail0000.ts.net', '--dry-run'], {
-    env: { HOME: home, PATH: '/usr/bin:/bin', USER: 'placeholder', HOST: '0.0.0.0', HOSTS: 'legacy' }, encoding: 'utf8',
-  });
-  assert.equal(result.status, 0, result.stderr);
-});
-
-test('usage page and forwarder roles render loopback units and validate their settings', (t) => {
+test('the usage page role renders a loopback unit and validates its settings', (t) => {
   const { run } = fixture(t);
   const page = run('--role', 'usage-page', '--env', 'SOURCES=local', '--env', 'MACHINE_LABEL=L Box', '--dry-run');
   assert.equal(page.status, 0, page.stderr);
@@ -141,47 +118,34 @@ test('usage page and forwarder roles render loopback units and validate their se
   assert.equal(run('--role', 'usage-page', '--env', 'SOURCES=hub', '--dry-run').status, 1);
   assert.equal(run('--role', 'usage-page', '--env', 'HOSTS=0.0.0.0', '--dry-run').status, 1);
   assert.equal(run('--role', 'usage-page', '--env', 'MODELDECK_DATA_DIR=/x', '--dry-run').status, 1);
-  const forwarder = run('--role', 'forwarder', '--env', 'POOL_HOST_URL=https://studio.tail0000.ts.net', '--dry-run');
-  assert.equal(forwarder.status, 0, forwarder.stderr);
-  assert.match(forwarder.stdout, /tools\/pool-forwarder\/forwarder\.mjs"$/m);
-  assert.match(forwarder.stdout, /^Environment="PORT=8317"$/m);
-  assert.equal(run('--role', 'forwarder', '--env', 'POOL_HOST_URL=http://studio.tail0000.ts.net', '--dry-run').status, 1);
-  assert.equal(run('--role', 'forwarder', '--dry-run').status, 1);
+  // A port is a plain number, so no value can name another host (#814).
+  assert.equal(run('--role', 'usage-page', '--env', 'DAEMON_PORT=1@x', '--dry-run').status, 1);
 });
 
-test('rebalance role renders a oneshot service and a 300 s timer, and removes both', { skip: noPython }, (t) => {
+// The unit files as 1.1.31 wrote them. Only taking them off is left.
+test('the forwarder and the weight job can be removed but no longer installed', (t) => {
   const { home, run, calls } = fixture(t);
-  const script = path.join(home, 'rebalance-weights.py');
-  fs.writeFileSync(script, '');
-  const dry = run('--role', 'rebalance', '--script', script, '--env', 'CLIPROXY_PORT=18317', '--dry-run');
-  assert.equal(dry.status, 0, dry.stderr);
-  assert.match(dry.stdout, /^Type=oneshot$/m);
-  assert.match(dry.stdout, /^ExecStart="\/usr\/bin\/python3" -I ".*rebalance-weights\.py"$/m);
-  assert.match(dry.stdout, /^OnUnitActiveSec=300$/m);
-  assert.match(dry.stdout, /^Environment="CLIPROXY_PORT=18317"$/m);
-  assert.equal(run('--role', 'rebalance', '--script', path.join(home, 'absent.py'), '--dry-run').status, 1);
-  assert.equal(run('--role', 'rebalance', '--script', script, '--unit', 'modeldeck-scratch-rebalance').status, 0);
   const dir = path.join(home, '.config', 'systemd', 'user');
-  assert.ok(fs.existsSync(path.join(dir, 'modeldeck-scratch-rebalance.timer')));
-  assert.match(calls(), /--user enable modeldeck-scratch-rebalance\.timer/);
-  assert.equal(run('--role', 'rebalance', '--uninstall', '--unit', 'modeldeck-scratch-rebalance').status, 0);
-  assert.equal(fs.existsSync(path.join(dir, 'modeldeck-scratch-rebalance.timer')), false);
-  assert.equal(fs.existsSync(path.join(dir, 'modeldeck-scratch-rebalance.service')), false);
+  fs.mkdirSync(dir, { recursive: true });
+  const written = '# Written by scripts/install-systemd-unit.sh. Re-run it to change; do not edit.\n[Unit]\n';
+  const files = ['modeldeck-pool-forwarder.service', 'modeldeck-rebalance.service', 'modeldeck-rebalance.timer'];
+  for (const role of ['forwarder', 'rebalance']) {
+    const refused = run('--role', role);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /no longer installs/);
+  }
+  assert.equal(calls(), '');
+  for (const file of files) fs.writeFileSync(path.join(dir, file), written);
+  for (const role of ['forwarder', 'rebalance']) {
+    const removed = run('--role', role, '--uninstall');
+    assert.equal(removed.status, 0, removed.stderr);
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.match(calls(), /--user disable --now modeldeck-pool-forwarder\.service\n/);
+  assert.match(calls(), /--user disable --now modeldeck-rebalance\.timer\n--user stop modeldeck-rebalance\.service\n/);
 });
 
 // Codex review of #814.
-test('port settings are plain numbers and the rebalancer always reads this machine', { skip: noPython }, (t) => {
-  const { home, run } = fixture(t);
-  const script = path.join(home, 'rebalance-weights.py');
-  fs.writeFileSync(script, '');
-  for (const env of ['MODELDECK_PORT=3867@evil.example', 'CLIPROXY_PORT=0', 'MODELDECK_PORT=99999']) {
-    assert.equal(run('--role', 'rebalance', '--script', script, '--env', env, '--dry-run').status, 1, env);
-  }
-  assert.equal(run('--role', 'usage-page', '--env', 'DAEMON_PORT=1@x', '--dry-run').status, 1);
-  const dry = run('--role', 'rebalance', '--script', script, '--dry-run');
-  assert.match(dry.stdout, /^Environment="MODELDECK_HOST=127\.0\.0\.1"$/m);
-});
-
 test('an uninstall whose stop fails keeps the unit file', (t) => {
   const { home, run } = fixture(t);
   assert.equal(run('--unit', 'modeldeck-scratch', '--port', '13867').status, 0);

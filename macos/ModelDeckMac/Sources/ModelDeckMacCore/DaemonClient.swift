@@ -227,81 +227,6 @@ public struct DaemonClient: Sendable {
         try await get("/api/session")
     }
 
-    /// `POST /api/managed-proxy/report` — app-owned lifecycle facts for the
-    /// daemon's additive in-memory state (#432). Uses the ordinary mutation
-    /// token header + cookie; the lifecycle calls this from its serialized
-    /// fire-and-forget dispatcher.
-    public func reportManagedProxy(_ report: ManagedProxyAppReport) async throws {
-        struct Ack: Decodable {}
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "managed-proxy", "report"]
-        )
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(report)
-        let _: Ack = try await send(request)
-    }
-
-    /// `GET /api/proxy-claude-signins`: the Claude sign-ins left in the
-    /// proxy's folder, by file name and email.
-    public func proxyClaudeSignins() async throws -> [ProxyClaudeSignin] {
-        let envelope: ProxyClaudeSigninsEnvelope = try await get("/api/proxy-claude-signins")
-        return envelope.signins
-    }
-
-    /// `POST /api/proxy-claude-signins/delete`: deletes that one file for
-    /// good and returns what is left. The daemon re-reads the file first and
-    /// refuses unless it is still this sign-in.
-    public func deleteProxyClaudeSignin(
-        _ signin: ProxyClaudeSignin,
-        choice: ManagedProxyOnboardingChoice
-    ) async throws -> [ProxyClaudeSignin] {
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "proxy-claude-signins", "delete"]
-        )
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // The email goes as an explicit null when the file names none.
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "file": signin.file, "email": signin.email ?? NSNull(), "choice": choice.rawValue,
-        ] as [String: Any])
-        let envelope: ProxyClaudeSigninsEnvelope = try await send(request)
-        return envelope.signins
-    }
-
-    /// `POST /api/client-keys/report` — the hash→profile mapping for every
-    /// key-enabled Claude profile (#520, design §2.1). Full-state and
-    /// idempotent: the daemon applies it in one transaction as a complete
-    /// replacement and rejects a report older than the last generation it
-    /// applied, so replay can never resurrect a rotated key. No raw key is in
-    /// this body — SHA-256 hashes only.
-    @discardableResult
-    public func reportClientKeys(_ report: ClientKeyReport) async throws -> ClientKeyReportAck {
-        struct Envelope: Decodable {
-            struct Applied: Decodable {
-                var applied: Bool?
-                var generation: Int?
-            }
-            var clientKeys: Applied?
-
-            enum CodingKeys: String, CodingKey { case clientKeys }
-        }
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "client-keys", "report"]
-        )
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(report)
-        let envelope: Envelope = try await send(request)
-        // Tolerant per DaemonModels' leniency contract: an older daemon that
-        // answers `{}` is read as "applied at the generation we sent", which
-        // is the pre-#520 behaviour of a daemon with no generation to hold.
-        return ClientKeyReportAck(
-            applied: envelope.clientKeys?.applied ?? true,
-            generation: envelope.clientKeys?.generation ?? report.generation
-        )
-    }
-
     /// `POST /api/codex-profiles/migrate` — run the deferred Codex profile
     /// move now (issue #677). No body; the daemon answers with exactly one of
     /// `moved`, `deferred` (plus the holders it found) or `not-needed`. Same
@@ -499,26 +424,7 @@ public struct DaemonClient: Sendable {
         return envelope.renew
     }
 
-    // MARK: - Proxy pool (issue #279)
-
-    /// `POST /api/accounts/:id/proxy-pool/join` — asks the daemon to spawn
-    /// the proxy's own login for this account's provider. The browser OAuth
-    /// is the user's step; the daemon resolves only when a matching auth
-    /// file appears (or refuses: 409 concurrent, 502 early exit, 504
-    /// timeout — all surfacing as the standard daemon error, sanitized
-    /// daemon-side). The daemon watches for up to five minutes, so this
-    /// call gets matching room.
-    public func joinProxyPool(accountID: String) async throws -> ProxyPoolJoin {
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "accounts", accountID, "proxy-pool", "join"]
-        )
-        // Daemon join watch is 5 minutes (DEFAULT_PROXY_JOIN_TIMEOUT_MS)
-        // plus termination grace; the transport must outlive it so the 504's
-        // honest detail arrives instead of a client-side timeout.
-        request.timeoutInterval = 330
-        return try await send(request)
-    }
+    // MARK: - Connect directly
 
     /// `POST /api/accounts/:id/proxy-routing/unwire` — take a Claude
     /// subscription off a proxy address so its new sessions connect directly.
@@ -534,46 +440,6 @@ public struct DaemonClient: Sendable {
         // still legitimately queued. 60s lock hold + the write + margin.
         request.timeoutInterval = 120
         let _: Reply = try await send(request)
-    }
-
-    // MARK: - In-app credential repair (issue #396)
-
-    /// `POST /api/accounts/:id/proxy-relogin` — ask the daemon to have
-    /// CLIProxyAPI start ITS OWN OAuth for this account's provider. Returns
-    /// immediately with the provider's authorize URL for the app to open; the
-    /// proxy owns the callback and writes its own auth file (#398).
-    public func startProxyRelogin(accountID: String) async throws -> ProxyReloginState {
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "accounts", accountID, "proxy-relogin"]
-        )
-        // One loopback management round trip, with room for a proxy that is
-        // busy rather than absent.
-        request.timeoutInterval = 30
-        return try await send(request)
-    }
-
-    /// `GET /api/accounts/:id/proxy-relogin` — the proxy's own verdict on the
-    /// sign-in in progress. Polled while the user is in the browser.
-    public func proxyReloginState(accountID: String) async throws -> ProxyReloginState {
-        var request = try await authorizedRequest(
-            method: "GET",
-            pathComponents: ["api", "accounts", accountID, "proxy-relogin"]
-        )
-        request.timeoutInterval = 30
-        return try await send(request)
-    }
-
-    /// `POST /api/accounts/:id/proxy-relogin/cancel` — asks the PROXY to drop
-    /// its pending session. Unlike the pool-join wait, nothing keeps running
-    /// server-side afterwards.
-    public func cancelProxyRelogin(accountID: String) async throws -> ProxyReloginState {
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "accounts", accountID, "proxy-relogin", "cancel"]
-        )
-        request.timeoutInterval = 30
-        return try await send(request)
     }
 
     // MARK: - On-demand identity verify (issue #280)
@@ -844,16 +710,8 @@ private struct DaemonErrorBody: Decodable {
 
 extension DaemonClient: AccountActivating {}
 
-extension DaemonClient: ManagedProxyReporting {}
-
-private struct ProxyClaudeSigninsEnvelope: Decodable { var signins: [ProxyClaudeSignin] }
-
-extension DaemonClient: ProxyClaudeSigninServing {}
-
 extension DaemonClient: CodexProfilesMigrating {}
 
 extension DaemonClient: WorstCapacityProviding {}
-
-extension DaemonClient: ClientKeyReporting {}
 
 extension DaemonClient: UsageHistoryProviding {}

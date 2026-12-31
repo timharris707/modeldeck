@@ -50,9 +50,6 @@ async function startFixture(serviceOptions = {}, { listen = true } = {}) {
     // Deterministic: never let the fixture shell out to /bin/ps for the
     // issue #66 pre-flip running-session warning.
     listProviderProcesses: async () => [],
-    // The usage-queue guard is launchd-only production plumbing; API tests
-    // inject the confirmed-absent result and never inspect the user's domain.
-    detectForeignUsageConsumers: async () => ({ checked: true, consumers: [], probe: 'ok' }),
     ...serviceOptions,
   });
   const app = createApp({
@@ -1994,4 +1991,16 @@ test('codex profile homes outside the managed directory are rejected end to end'
   const login = await request(fixture, `/api/accounts/${stray.id}/login`);
   assert.equal(login.response.status, 400);
   assert.match(login.body.error, /must be inside ModelDeck's profiles directory/);
+});
+
+// Older usage pages and other tools match Codex cards by this id.
+test('a Codex account shows its remembered account id once a refresh has read it, and Claude never does', async (t) => {
+  const fixture = await startFixture({}, { listen: false });
+  t.after(() => { fixture.store.close(); fs.rmSync(fixture.root, { recursive: true, force: true }); });
+  const codex = fixture.store.saveAccount({ provider: 'codex', label: 'Codex', profileRef: fixture.codexHome });
+  const ids = async () => (await fixture.service.accountsWithAuthState()).map((account) => [account.provider, account.codexAccountId]).sort();
+  assert.deepEqual(await ids(), [['claude', undefined], ['codex', undefined]]);
+  fs.writeFileSync(path.join(fixture.codexHome, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-placeholder' } }), { mode: 0o600 });
+  await fixture.service.refreshCodexAccountIdentifier(codex);
+  assert.deepEqual(await ids(), [['claude', undefined], ['codex', 'acct-placeholder']]);
 });

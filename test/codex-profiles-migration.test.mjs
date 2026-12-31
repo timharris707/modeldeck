@@ -55,7 +55,7 @@ function fixture(t, migrationOptions = {}, serviceOptions = {}, { sameVolume = f
 async function startup(data, { legacyRemains = false } = {}) {
   const app = createApp({ store: data.store, service: data.service, mutationToken: 'dummy-token' });
   const starts = [];
-  for (const method of ['startAutoRefresh', 'startUsageSnapshotRetention', 'startUsageQueueConsumer', 'startConfigLint', 'startWarehouseIngest']) {
+  for (const method of ['startAutoRefresh', 'startUsageSnapshotRetention', 'startConfigLint', 'startWarehouseIngest']) {
     data.service[method] = () => {
       starts.push(method);
       assert.equal(fs.existsSync(data.account.profileRef), legacyRemains || Boolean(data.service.codexProfilesMigrationWarning));
@@ -78,7 +78,7 @@ async function health(app) {
 test('codex-profiles-migration-startup-moves-verifies-and-repoints', async (t) => {
   const data = fixture(t);
   const { app, starts } = await startup(data);
-  assert.equal(starts.length, 5);
+  assert.equal(starts.length, 4);
   for (const name of ['first', 'second']) {
     assert.equal(fs.readFileSync(path.join(data.profilesDir, name, 'auth.json'), 'utf8'), `dummy-auth-${name}\n`);
     assert.equal(fs.readFileSync(path.join(data.profilesDir, name, 'sessions', 'dummy.jsonl'), 'utf8'), 'dummy-session\n');
@@ -118,7 +118,7 @@ for (const sameVolume of [true, false]) {
     assert.deepEqual(data.store.listAccounts(), []);
     assert.deepEqual(data.logs, [`Codex legacy profiles at ${data.legacyDir} are not registered to any account; leaving them in place`]);
     const { app, starts } = await startup(data, { legacyRemains: true });
-    assert.equal(starts.length, 5);
+    assert.equal(starts.length, 4);
     assert.equal((await health(app)).warning, undefined);
     assert.equal(data.service.codexProfilesMigrationBlocked, false);
     assert.equal(data.service.codexProfilesMigration, null);
@@ -877,7 +877,7 @@ test('codex-migration-shutdown-drains-background-work-waiting-on-migration', asy
     ...clock,
     configLintSnapshotCollector: async () => ({}), configLintEvaluate: () => [],
     ingestTranscriptArchive: async () => ({}), ingestCodexRollouts: async () => ({}),
-    runDiagnostician: async () => ({}), refitUsageEstimates: async () => ({}),
+    runDiagnostician: async () => ({}),
   });
   const move = data.service.migrateCodexProfilesDir();
   await waiting;
@@ -928,7 +928,7 @@ test('TRIPWIRE codex-migration-waiting-daemon-work-is-not-a-holder (CodeRabbit, 
     ...clock,
     configLintSnapshotCollector: async () => ({}), configLintEvaluate: () => [],
     ingestTranscriptArchive: async () => ({}), ingestCodexRollouts: async () => ({}),
-    runDiagnostician: async () => ({}), refitUsageEstimates: async () => ({}),
+    runDiagnostician: async () => ({}),
   });
   const migration = data.service.migrateCodexProfilesDir();
   await new Promise((resolve) => setImmediate(resolve));

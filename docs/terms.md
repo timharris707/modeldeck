@@ -4,24 +4,26 @@ _Seeded 2026-08-17 at the control-plane grilling close (first record); maintaine
 per the domain-memory binding in docs/agents/team-workflow.md._
 
 - **receipts** — ModelDeck's product identity (0033): measured evidence of
-  subscription burn — what was spent, on what, and (at wire grade) by which
-  account — as opposed to estimates, coaching, or provider dashboards.
-  Attribution depth follows the grade: corpus-grade receipts are per-turn from
-  the harness's own records; per-account, per-request truth is wire grade.
+  subscription burn — what was spent, on what, and by which account — as opposed
+  to estimates, coaching, or provider dashboards. Receipts are corpus grade,
+  per turn from the harness's own records. Past ones can also be wire grade.
 - **corpus grade** — insight computed from the ingested session corpus
-  (Claude transcripts, codex rollouts) with no proxy in the path; the zero-setup
-  on-ramp tier. Both providers carry per-turn token splits. Limits: no
-  per-account wire truth, and workload attribution stays modeled until the
-  per-profile keys change lands.
-- **wire grade** — insight measured at the request path by a proxy
-  (`request_usage`). Codex only since decision 0047: Claude connects directly,
-  so new Claude work has no wire-grade record and is not in the cost figures.
-  Claude records from before the move stay.
-- **pool depth** — features that only exist with several accounts behind the
-  proxy (routing, rebalancing, right-sizing, quarantine). Never for Claude
-  (decision 0047).
+  (Claude transcripts, codex rollouts). Needs no setup, and the only grade for
+  new work since decision 0048. Both providers carry per-turn token splits.
+  Limit: no record of each request, so no costs.
+- **wire grade** — history. Each request as the proxy measured it
+  (`request_usage`), failures and rate limits included. ModelDeck has no proxy
+  (decision 0048), so no new ones arrive. Past records stay in the database. The
+  dashboard shows only the burn receipts made from them.
+- **pool depth** — history. Features that needed several accounts behind the
+  proxy (routing, rebalancing). Ended by decision 0048.
+- **pool** — all your subscriptions of one provider counted together, as in the
+  deck's totals and health. No longer a proxy's group of accounts.
+- **usage page** — the page `tools/phone-deck` serves. ModelDeck on another
+  computer can show its numbers. Old names in the code: `poolHub`, role `remote`.
 - **direct** — Claude Code talks to Anthropic with the subscription's own
-  sign-in, with no proxy between them. The only way ModelDeck sets Claude up.
+  sign-in, with no proxy between them. The only way ModelDeck sets a subscription
+  up, Codex too.
 - **burn pathology** — a deterministic, receipt-detectable pattern of avoidable
   quota burn with a one-line fix: cold-cache churn, context bloat, retry storms,
   swarm bursts, the >272K long-context multiplier.

@@ -12,7 +12,7 @@ import {
 import { cacheHealth, cacheCohort, cacheFlagged, CACHE_AMBER, CACHE_RED } from './detectors.js';
 import {
   formatCount, formatDayShort, formatHourShort, formatPercent,
-  formatMoney, formatSubs, formatTokens, moneyPlaces, plural,
+  formatSubs, formatTokens, plural, SUBS_PLACES,
 } from './format.js';
 
 /*
@@ -31,10 +31,10 @@ import {
  *   4. Caching diagnostics, and no prose anywhere above them.
  *
  * SUM EXACTNESS. Every picture on this page partitions ONE figure: the
- * subscriptions (or API-$) the LANDING printed for this project, over the slice
+ * subscriptions the LANDING printed for this project, over the slice
  * the reader carried in. That figure is not recomputed here — it comes out of
  * model.js's projectValueSeries, the same function the landing's block reads —
- * so the two levels cannot disagree by a cent.
+ * so the two levels cannot disagree.
  *
  * WHERE THE ACTIVITY LABEL COMES FROM. Not from a second heuristic written in
  * the page: /api/usage/activity-breakdown (slice 2) is the classifier, and it
@@ -87,7 +87,7 @@ const primarySkill = (session) => (
   (session.skills || [])[0] || (session.commands || [])[0] || UNRECORDED_SKILL
 );
 
-export default function ProjectDrill({ model, route, go, lens }) {
+export default function ProjectDrill({ model, route, go }) {
   const [data, setData] = useState(null);
   const [activity, setActivity] = useState(null);
   const [error, setError] = useState(null);
@@ -102,7 +102,6 @@ export default function ProjectDrill({ model, route, go, lens }) {
   const pick = route.pick || null;
 
   const project = model.projects.find((entry) => entry.key === projectKey) || null;
-  const isCost = lens === 'cost';
 
   // The slice the reader arrived with. The API bounds session aggregates to
   // IN-RANGE requests, so asking for the slice gives exact per-slice tokens
@@ -133,15 +132,11 @@ export default function ProjectDrill({ model, route, go, lens }) {
   }, [projectKey, bounds, model.resolution, model.scope]);
 
   // ---- the one figure every picture below partitions -------------------------
-  const projectValues = useMemo(() => projectValueSeries(model, isCost), [model, isCost]);
+  const projectValues = useMemo(() => projectValueSeries(model), [model]);
   const projectExact = project
     ? sumOver(projectValues.get(project.key), model.buckets, selection)
     : 0;
-  const places = isCost ? moneyPlaces(projectExact) : 2;
-  const factor = Math.pow(10, places);
-  const projectTotal = Math.round(projectExact * factor) / factor;
-  const money = (value) => formatMoney(value, places);
-  const show = (value) => (isCost ? money(value) : formatSubs(value));
+  const projectTotal = Math.round(projectExact * 100) / 100;
 
   // ---- sessions, with their activity label joined on -------------------------
   const activityLabels = useMemo(() => {
@@ -225,8 +220,8 @@ export default function ProjectDrill({ model, route, go, lens }) {
   const mapShown = useMemo(() => {
     const values = folded.kept.map((item) => item.value);
     if (folded.hidden.length) values.push(folded.hidden.reduce((sum, item) => sum + item.value, 0));
-    return allocateRounded(values, projectTotal, places);
-  }, [folded, projectTotal, places]);
+    return allocateRounded(values, projectTotal, SUBS_PLACES);
+  }, [folded, projectTotal]);
   const totalShown = mapShown.reduce((sum, value) => sum + value, 0);
   const morePrinted = folded.hidden.length ? mapShown[mapShown.length - 1] : 0;
 
@@ -236,7 +231,7 @@ export default function ProjectDrill({ model, route, go, lens }) {
     ...item,
     entry: item.row,
     printed,
-    valueLabel: show(printed),
+    valueLabel: formatSubs(printed),
     subLabel: formatTokens(item.tokens) + ' · ' + plural(item.row.sessions.length, 'session'),
   });
 
@@ -247,7 +242,7 @@ export default function ProjectDrill({ model, route, go, lens }) {
         key: '__more',
         name: '+' + folded.hidden.length + ' more',
         value: folded.hidden.reduce((sum, item) => sum + item.value, 0),
-        valueLabel: show(morePrinted),
+        valueLabel: formatSubs(morePrinted),
         subLabel: formatPercent(morePrinted, totalShown) + ' · click to open',
         color: NEUTRAL,
         more: true,
@@ -255,13 +250,13 @@ export default function ProjectDrill({ model, route, go, lens }) {
       });
     }
     return items;
-  }, [folded, mapShown, morePrinted, totalShown, isCost, places]);
+  }, [folded, mapShown, morePrinted, totalShown]);
 
   const moreItems = useMemo(() => {
     if (!folded.hidden.length) return [];
-    const shown = allocateRounded(folded.hidden.map((item) => item.value), morePrinted, places);
+    const shown = allocateRounded(folded.hidden.map((item) => item.value), morePrinted, SUBS_PLACES);
     return folded.hidden.map((item, index) => decorate(item, shown[index]));
-  }, [folded, morePrinted, places, isCost]);
+  }, [folded, morePrinted]);
 
   /*
    * What each block PRINTED. Opening a block hands its printed figure down to
@@ -287,10 +282,10 @@ export default function ProjectDrill({ model, route, go, lens }) {
     const tokens = live.map((bucket) => project.byBucket.get(bucket) || 0);
     const denominator = tokens.reduce((sum, value) => sum + value, 0);
     const exact = tokens.map((value) => (denominator ? projectTotal * (value / denominator) : 0));
-    const rounded = allocateRounded(exact, projectTotal, isCost ? 2 : 4);
+    const rounded = allocateRounded(exact, projectTotal, 4);
     live.forEach((bucket, index) => { if (rounded[index] > 0) map.set(bucket, rounded[index]); });
     return new Map([['burn', map]]);
-  }, [project, chartBuckets, projectTotal, isCost]);
+  }, [project, chartBuckets, projectTotal]);
 
   // ---- the WHICH rows -------------------------------------------------------
   const shownCut = pick ? cut.find((row) => row.key === pick) : null;
@@ -303,8 +298,8 @@ export default function ProjectDrill({ model, route, go, lens }) {
     const exact = sessionRows.map((session) => (
       tokens ? sessionTarget * ((session.totalTokens || 0) / tokens) : 0
     ));
-    return allocateRounded(exact, sessionTarget, places);
-  }, [sessionRows, sessionTarget, places]);
+    return allocateRounded(exact, sessionTarget, SUBS_PLACES);
+  }, [sessionRows, sessionTarget]);
 
   // ---- caching --------------------------------------------------------------
   const health = useMemo(() => cacheHealth(project), [project]);
@@ -323,7 +318,6 @@ export default function ProjectDrill({ model, route, go, lens }) {
       ? label(selection.from)
       : label(selection.from) + ' – ' + label(selection.to))
     : null;
-  const poolTotal = isCost ? model.cost.total : model.pool.total;
 
   const setDimension = (value) => go(
     { ...route, level: 'project', dimension: value, pick: null, pickLabel: null, sessionKey: null, sessionTitle: null },
@@ -355,8 +349,6 @@ export default function ProjectDrill({ model, route, go, lens }) {
       <SessionAnatomy
         session={{ ...target, activityLabel: activityLabels.get(target.activity) || null }}
         value={sessionValues[openIndex] || 0}
-        places={places}
-        isCost={isCost}
         project={project}
       />
     );
@@ -382,13 +374,12 @@ export default function ProjectDrill({ model, route, go, lens }) {
             ) : null}
           </div>
           <div className="hero-figure">
-            {isCost ? money(projectTotal) + '*' : formatSubs(projectTotal)}
-            {!isCost ? <span className="hero-unit">weekly subscriptions</span> : null}
+            {formatSubs(projectTotal)}
+            <span className="hero-unit">weekly subscriptions</span>
           </div>
           <div className="hero-sub">
-            {formatPercent(projectTotal, poolTotal)} of the pool
+            {formatPercent(projectTotal, model.pool.total)} of the pool
             {sliceLabel ? ' · ' + sliceLabel : ''}
-            {isCost ? ' · * if billed at full API rate' : ''}
             <Why text={'This project\'s share of the pool\'s measured burn, apportioned by weighted '
               + 'token flow — the same figure the Overview\'s block printed, computed once. It is an '
               + 'estimate; the pool total it comes out of is not. '
@@ -439,7 +430,7 @@ export default function ProjectDrill({ model, route, go, lens }) {
               style={{ cursor: 'pointer', background: 'none' }}
               onClick={() => setExpandMore(true)}
             >
-              +{folded.hidden.length} more · {show(morePrinted)} · {formatPercent(morePrinted, totalShown)}
+              +{folded.hidden.length} more · {formatSubs(morePrinted)} · {formatPercent(morePrinted, totalShown)}
             </button>
           ) : null}
           {pick ? (
@@ -454,7 +445,6 @@ export default function ProjectDrill({ model, route, go, lens }) {
           <FoldedList
             items={moreItems}
             total={morePrinted}
-            isCost={isCost}
             onOpen={(item) => openCut(item)}
             noun="block"
           />
@@ -483,7 +473,6 @@ export default function ProjectDrill({ model, route, go, lens }) {
           buckets={chartBuckets}
           series={[{ key: 'burn', label: project.name, color: slotColor(project.rank) }]}
           values={chartValues}
-          unit={isCost ? 'cost' : 'subs'}
           resolution={model.resolution}
           selection={null}
           // Nothing below this chart scopes to a bucket, so it carries no click
@@ -504,7 +493,7 @@ export default function ProjectDrill({ model, route, go, lens }) {
             <Why text="Ranked blocks, sized by the same burn — sessions are the last resort here, not the unit of analysis. The blocks sum to whatever is above them: the whole project, or the one block you opened." />
           </h2>
           <span className="card-note">
-            {plural(sessionRows.length, 'session')} · {show(sessionTarget)}
+            {plural(sessionRows.length, 'session')} · {formatSubs(sessionTarget)}
             {' · click one to open its anatomy'}
           </span>
           <span className="spacer" />
@@ -539,7 +528,7 @@ export default function ProjectDrill({ model, route, go, lens }) {
                   </span>
                   {session.title || session.gitBranch || String(session.sessionId).slice(0, 8)}
                 </span>
-                <span className="session-value">{show(sessionValues[index] || 0)}</span>
+                <span className="session-value">{formatSubs(sessionValues[index] || 0)}</span>
                 <span className="track">
                   <i style={{
                     background: color,

@@ -158,69 +158,6 @@ struct DaemonClientTests {
         }
     }
 
-    @Test func managedProxyReportUsesMutationTokenAndExplicitNulls() async throws {
-        let transport = StubTransport(stubs: [
-            .init(status: 200, body: #"{"token":"proxy-report-token"}"#),
-            .init(status: 200, body: #"{"appReport":{"accepted":true}}"#),
-        ])
-        let client = DaemonClient(configuration: DaemonConfiguration(), transport: transport)
-        try await client.reportManagedProxy(ManagedProxyAppReport(
-            managed: false,
-            phase: ManagedProxyReportPhase.stopped,
-            pid: nil,
-            restartCount: nil,
-            appVersion: nil,
-            reportedAt: "2026-08-14T20:45:57.123Z"
-        ))
-
-        #expect(transport.requests.count == 2)
-        let post = transport.requests[1]
-        #expect(post.httpMethod == "POST")
-        #expect(post.url?.path == "/api/managed-proxy/report")
-        #expect(post.value(forHTTPHeaderField: "x-modeldeck-token") == "proxy-report-token")
-        #expect(post.value(forHTTPHeaderField: "Cookie") == "modeldeck_session=proxy-report-token")
-        let body = try #require(
-            JSONSerialization.jsonObject(with: post.httpBody ?? Data()) as? [String: Any]
-        )
-        #expect(body["managed"] as? Bool == false)
-        #expect(body["phase"] as? String == ManagedProxyReportPhase.stopped)
-        #expect(body["pid"] is NSNull)
-        #expect(body["restartCount"] is NSNull)
-        #expect(body["appVersion"] is NSNull)
-        #expect(body["reportedAt"] as? String == "2026-08-14T20:45:57.123Z")
-    }
-
-    // Decision 0047: an email the file does not name goes as an explicit
-    // null, which the daemon tells apart from a missing one.
-    @Test func proxyClaudeSigninDeleteNamesOneFileAndSendsTheChoice() async throws {
-        let transport = StubTransport(stubs: [
-            .init(status: 200, body: #"{"signins":[{"file":"claude-a.json","email":"a@example.com"},{"file":"claude-old.json","email":null}]}"#),
-            .init(status: 200, body: #"{"token":"delete-token"}"#),
-            .init(status: 200, body: #"{"signins":[{"file":"claude-a.json","email":"a@example.com"}]}"#),
-        ])
-        let client = DaemonClient(configuration: DaemonConfiguration(), transport: transport)
-        let listed = try await client.proxyClaudeSignins()
-        #expect(listed == [
-            ProxyClaudeSignin(file: "claude-a.json", email: "a@example.com"),
-            ProxyClaudeSignin(file: "claude-old.json", email: nil),
-        ])
-        let left = try await client.deleteProxyClaudeSignin(listed[1], choice: .managedEnabled)
-        #expect(left == [listed[0]])
-
-        #expect(transport.requests[0].url?.path == "/api/proxy-claude-signins")
-        let post = try #require(transport.requests.last)
-        #expect(post.httpMethod == "POST")
-        #expect(post.url?.path == "/api/proxy-claude-signins/delete")
-        #expect(post.value(forHTTPHeaderField: "x-modeldeck-token") == "delete-token")
-        let body = try #require(
-            JSONSerialization.jsonObject(with: post.httpBody ?? Data()) as? [String: Any]
-        )
-        #expect(body.count == 3)
-        #expect(body["file"] as? String == "claude-old.json")
-        #expect(body["email"] is NSNull)
-        #expect(body["choice"] as? String == "managedEnabled")
-    }
-
     // MARK: Issue #7 — settings, tools, account edit/remove
 
     private let settingsJSON = #"""

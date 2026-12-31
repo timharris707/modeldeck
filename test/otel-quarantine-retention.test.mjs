@@ -67,7 +67,6 @@ function scheduledService(store, clock, options = {}) {
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     logUsageSnapshotPrune: () => {},
-    logRequestUsagePrune: () => {},
     logOtelQuarantinePrune: () => {},
     ...options,
   });
@@ -253,7 +252,6 @@ test('quarantine retention runs at startup and on the existing daily interval', 
     now: clock.now,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
-    logRequestUsagePrune: () => {},
     logOtelQuarantinePrune: (count) => logs.push(count),
   });
   try {

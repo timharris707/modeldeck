@@ -54,21 +54,19 @@ for (const shell of ['/bin/sh', '/bin/zsh', '/bin/bash'].filter((name) => fs.exi
     fs.mkdirSync(home, { recursive: true });
     const key = `. '${file}'; printf "%s %s" "\${ANTHROPIC_API_KEY-none}" "\${MODELDECK_MANAGED_ANTHROPIC_API_KEY-none}"`;
     const restored = { CLAUDE_CONFIG_DIR: home, CLAUDE_SECURESTORAGE_CONFIG_DIR: home, ANTHROPIC_API_KEY: 'placeholder', MODELDECK_MANAGED_ANTHROPIC_API_KEY: '1' };
-    for (const routed of [false, true]) {
-      fs.writeFileSync(file, claudePinnedEnvFileContent('/profiles/two', routed));
-      fs.writeFileSync(path.join(home, 'settings.json'), '{}');
-      assert.equal(open(restored, key), 'none none');
-      assert.equal(open(restored, `set -eu; ${key}`), 'none none');
-      assert.equal(open({ ...restored, CLAUDECODE: '1' }, key), 'placeholder 1', 'a running session keeps its own');
-      assert.equal(open({ ...restored, MODELDECK_MANAGED_ANTHROPIC_API_KEY: '' }, key), 'placeholder ', 'a key the person set');
-      fs.writeFileSync(path.join(home, 'settings.json'), '{ "apiKeyHelper": "placeholder" }');
-      assert.equal(open(restored, key), 'placeholder 1', 'a profile that still uses the proxy');
-      fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' } }, null, 2));
-      assert.equal(open(restored, key), 'placeholder 1', 'a profile the person pointed at this Mac without a key setting');
-      fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } }, null, 2));
-      assert.equal(open(restored, key), 'none none');
-      fs.rmSync(path.join(home, 'settings.json'));
-      assert.equal(open(restored, key), 'none none');
-    }
+    fs.writeFileSync(file, claudePinnedEnvFileContent('/profiles/two'));
+    fs.writeFileSync(path.join(home, 'settings.json'), '{}');
+    assert.equal(open(restored, key), 'none none');
+    assert.equal(open(restored, `set -eu; ${key}`), 'none none');
+    assert.equal(open({ ...restored, CLAUDECODE: '1' }, key), 'placeholder 1', 'a running session keeps its own');
+    assert.equal(open({ ...restored, MODELDECK_MANAGED_ANTHROPIC_API_KEY: '' }, key), 'placeholder ', 'a key the person set');
+    fs.writeFileSync(path.join(home, 'settings.json'), '{ "apiKeyHelper": "placeholder" }');
+    assert.equal(open(restored, key), 'placeholder 1', 'a profile that still uses the proxy');
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' } }, null, 2));
+    assert.equal(open(restored, key), 'placeholder 1', 'a profile the person pointed at this Mac without a key setting');
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } }, null, 2));
+    assert.equal(open(restored, key), 'none none');
+    fs.rmSync(path.join(home, 'settings.json'));
+    assert.equal(open(restored, key), 'none none');
   });
 }

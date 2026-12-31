@@ -28,7 +28,7 @@ function accountRoutes(id) {
     const choice = route.match(/\(([^()]+)\)/);
     return choice ? choice[1].split('|').map((option) => route.replace(choice[0], option)) : [route];
   });
-  assert.ok(routes.length >= 17, `only ${routes.length} account routes found; the reader above no longer matches src/server.mjs`);
+  assert.ok(routes.length >= 14, `only ${routes.length} account routes found; the reader above no longer matches src/server.mjs`);
   for (const route of routes) assert.match(route, /^\/api\/accounts\/[\w-]+(\/[\w-]+)*$/);
   // Removing the account comes last, or nothing after it would be tested.
   assert.equal(routes.at(-1), `/api/accounts/${id}`);
@@ -88,9 +88,6 @@ async function fixture(t) {
       if (args[0] === 'auth') return { stdout: JSON.stringify({ loggedIn: true, email: EMAIL }) };
       return refuse([path.basename(command), ...args].join(' '));
     },
-    spawn: (command, args) => refuse([path.basename(command), ...args].join(' ')),
-    proxyReloginFetch: async (url) => refuse(String(url)),
-    usageQueueFetch: async (url) => refuse(String(url)),
   });
   data.account = store.saveAccount({ provider: 'claude', label: 'One', profileRef: home, identity: EMAIL });
   data.app = createApp({ store, service: data.service, port: 43291, mutationToken: TOKEN });
@@ -135,7 +132,7 @@ test('TRIPWIRE: nothing the server can be asked to do puts Claude back on a prox
   await ask('POST', '/api/deck/opened');
   const added = await ask('POST', '/api/accounts', { provider: 'claude', label: 'Two' });
   assert.equal(added.status, 201, JSON.stringify(added.body));
-  // A Mac that runs the pool, and one that uses another Mac's.
+  // A Mac that shows another computer's usage page, and one that does not.
   for (const proxyRole of ['remote', 'host']) {
     const { status, body } = await ask('PUT', '/api/settings', { proxyRole });
     assert.equal(status, 200, JSON.stringify(body));
@@ -174,15 +171,6 @@ const ALLOWED = {
   ],
   'src/service.mjs': [
     "env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },",
-  ],
-  // Release B removes these with the proxy: the key a waiting profile's
-  // terminal still needs, and only while its own settings name a local proxy.
-  'bin/modeldeck.mjs': [
-    'env.ANTHROPIC_API_KEY = key;',
-  ],
-  'src/adapters/claude.mjs': [
-    'export ANTHROPIC_API_KEY="$__modeldeck_key" MODELDECK_MANAGED_ANTHROPIC_API_KEY=1',
-    'export ANTHROPIC_API_KEY="$__modeldeck_key"',
   ],
 };
 const SETS = /(?:apiKeyHelper|(?<![A-Z_])ANTHROPIC_(?:BASE_URL|API_KEY|AUTH_TOKEN))(?:['"`]?:(?!:)|['"`]?\]?\s*=(?!=))/;

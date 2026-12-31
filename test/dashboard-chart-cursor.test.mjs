@@ -41,7 +41,6 @@ async function hoverChart(chartStyle) {
     buckets: BUCKETS,
     series: SERIES,
     values: VALUES,
-    unit: 'cost',
     resolution: 'hour',
     selection: null,
     onSelect: () => {},

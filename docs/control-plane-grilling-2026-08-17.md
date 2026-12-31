@@ -1,5 +1,7 @@
 # Control-plane grilling — close record
 
+_History: the proxy this page counts on ended with [decision 0048](decisions/0048-no-built-in-proxy.md)._
+
 _2026-08-17 (PDT) · Decider: Tim Harris · Grilling run per the team-workflow pack.
 Three rounds, frontier emptied, shared understanding explicitly confirmed by the
 decider. Every recommendation was **accepted as offered; none overridden.**_

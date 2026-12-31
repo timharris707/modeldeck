@@ -63,18 +63,6 @@
     "zshenv": { "status": "ok", "path": "/fixture/home/.zshenv", "hasClaudeBlock": false, "hasCodexBlock": false },
     "claudeEnv": { "status": "ok", "path": "/fixture/data/claude-env.sh", "configDir": "/fixture/claude-profiles/b", "secureStorageConfigDir": "/fixture/claude-profiles/a" }
   },
-  "proxy": {
-    "managed": true,
-    "authFiles": {
-      "status": "ok",
-      "files": [
-        { "path": "/fixture/proxy/auth/claude-a.json", "provider": "claude", "identity": "claude-a@example.invalid", "weight": 50, "claimedAccountId": "claude-placeholder-a" },
-        { "path": "/fixture/proxy/auth/retired.json", "provider": "claude", "identity": "retired-placeholder@example.invalid", "weight": 15, "claimedAccountId": null }
-      ]
-    },
-    "managementKey": { "status": "ok", "path": "/fixture/proxy/.mgmt-key", "exists": false, "mode": null },
-    "usageQueue": { "status": "ok", "consumerEnabled": true, "path": "/fixture/proxy/config.yaml", "retentionSeconds": 60, "retentionSource": "default" }
-  },
   "sharedScope": {
     "enabled": true,
     "sharedMemoryDir": "/fixture/shared/memory",
@@ -92,12 +80,9 @@
   },
   "runtimeOverrides": {
     "status": "ok",
-    "active": {
-      "MODELDECK_CLIPROXY_CONFIG_DIR": "/fixture/proxy-a",
-      "MODELDECK_CLIPROXY_AUTH_DIR": "/fixture/proxy-b/auth"
-    },
+    "active": { "MODELDECK_DB_PATH": "/fixture/other-install/modeldeck.sqlite" },
     "splits": [
-      { "config": "MODELDECK_CLIPROXY_CONFIG_DIR", "auth": "MODELDECK_CLIPROXY_AUTH_DIR", "configPath": "/fixture/proxy-a", "authPath": "/fixture/proxy-b/auth" }
+      { "base": "MODELDECK_DATA_DIR", "path": "MODELDECK_DB_PATH", "basePath": "/fixture/data", "observedPath": "/fixture/other-install/modeldeck.sqlite" }
     ]
   },
   "daemonFacts": {

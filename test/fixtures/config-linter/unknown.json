@@ -44,12 +44,6 @@
     "zshenv": { "status": "unknown", "path": "/fixture/home/.zshenv", "reason": "permission denied" },
     "claudeEnv": { "status": "unknown", "path": "/fixture/data/claude-env.sh", "reason": "permission denied" }
   },
-  "proxy": {
-    "managed": true,
-    "authFiles": { "status": "unknown", "path": "/fixture/proxy/auth", "reason": "permission denied" },
-    "managementKey": { "status": "unknown", "path": "/fixture/proxy/.mgmt-key", "reason": "permission denied" },
-    "usageQueue": { "status": "unknown", "path": "/fixture/proxy/config.yaml", "reason": "permission denied" }
-  },
   "sharedScope": {
     "enabled": true,
     "sharedMemoryDir": "/fixture/shared/memory",

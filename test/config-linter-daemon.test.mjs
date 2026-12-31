@@ -87,7 +87,7 @@ test('collector failure becomes could-not-evaluate findings and never rejects th
   });
   t.after(() => data.close());
   const report = await data.service.runConfigLint();
-  assert.equal(report.findings.length, 16);
+  assert.equal(report.findings.length, 13);
   assert.ok(report.findings.every((finding) => /could not evaluate/i.test(finding.message)));
   assert.ok(report.findings.every((finding) => finding.severity !== 'error'));
 });
@@ -148,9 +148,6 @@ test('cold daemon lint uses stored duplicate fingerprints before any refresh', a
     zshenvPath: path.join(root, 'missing-zshenv'),
     codexProfilesDir: path.join(root, 'codex-profiles'),
     codexActiveLink: path.join(root, 'missing-active-codex'),
-    cliproxyConfigDir: path.join(root, 'proxy'),
-    cliproxyAuthDir: path.join(root, 'proxy', 'auth'),
-    cliproxyManagementKeyPath: path.join(root, 'proxy', '.mgmt-key'),
     dataDir: root,
     childEnv: { PATH: path.join(root, 'bin') },
     exec: async () => ({ exitCode: 3, output: '' }),

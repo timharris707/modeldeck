@@ -80,40 +80,11 @@ export const CODEX_ACTIVE_LINK = path.resolve(
 export const GROK_SESSIONS_DIR = path.resolve(
   process.env.MODELDECK_GROK_SESSIONS_DIR || path.join(os.homedir(), '.grok', 'sessions'),
 );
-// CLIProxyAPI owns OAuth and auth-file writes. ModelDeck only spawns its
-// provider login command, then reads identity/routing metadata from the auth
-// directory. Keep binary discovery configurable like Claude/Codex paths.
-export const CLIPROXY_BIN = process.env.MODELDECK_CLIPROXY_BIN || 'cliproxyapi';
+// Where older versions sent Claude. Kept so a profile that still points there
+// is recognised and moved off it (decision 0047).
 export const CLIPROXY_BASE_URL = process.env.MODELDECK_CLIPROXY_BASE_URL || 'http://127.0.0.1:8317';
-// CLIProxyAPI management credential FILE. The daemon reads and trims it on
-// every enabled usage-queue tick; only this path is configured here, never the
-// key value. The override exists for nonstandard installs and isolated tests.
-export const CLIPROXY_MANAGEMENT_KEY_PATH = path.resolve(
-  process.env.MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH
-    || path.join(os.homedir(), '.config', 'cliproxyapi', '.mgmt-key'),
-);
-// CLIProxyAPI state directory. Issue #421: the Mac app's managed proxy runs
-// against this EXACT path — the same one an external instance uses — so
-// adopting an existing install needs no credential migration (#398). The
-// daemon only reports what it can observe here; the app owns the process.
-export const CLIPROXY_CONFIG_DIR = path.resolve(
-  process.env.MODELDECK_CLIPROXY_CONFIG_DIR || path.join(os.homedir(), '.config', 'cliproxyapi'),
-);
-// CLIProxyAPI auth-file directory (an external tool's state, read-only):
-// each account file carries the routing `weight` an external rebalance job
-// maintains from live quota. The daemon only ever READS the non-secret
-// weight/identity fields to enrich /api/state; a missing directory means the
-// proxy simply isn't installed and nothing renders.
-// The default derives from CLIPROXY_CONFIG_DIR (PR #430 review): overriding
-// only the config dir must move the auth dir with it, or the daemon reports
-// on one install while reading auth metadata from another.
-export const CLIPROXY_AUTH_DIR = path.resolve(
-  process.env.MODELDECK_CLIPROXY_AUTH_DIR || path.join(CLIPROXY_CONFIG_DIR, 'auth'),
-);
-// Rebuildable request-usage archive owned by CLIProxyAPI's puller. The
-// backfill CLI reads it without modifying or deleting source files. Keep the
-// override separate from CLIPROXY_AUTH_DIR: archive ingest never needs access
-// to provider auth material.
+// Request-usage files an older setup's puller left behind. The backfill CLI
+// (scripts/ingest-usage.mjs) reads them without changing or deleting them.
 export const CLIPROXY_USAGE_ARCHIVE_DIR = path.resolve(
   process.env.MODELDECK_CLIPROXY_USAGE_ARCHIVE_DIR
     || process.env.MODELDECK_USAGE_ARCHIVE_DIR

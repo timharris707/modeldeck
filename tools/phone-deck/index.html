@@ -109,7 +109,6 @@ button { font: inherit; color: inherit; }
 }
 .bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: 3px; background: var(--sev); min-width: 0; transition: width .5s cubic-bezier(.2, .8, .2, 1); }
-.bar.empty { background: repeating-linear-gradient(90deg, var(--track) 0 6px, transparent 6px 10px); }
 .pct { color: var(--sev-ink); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .notice { margin-top: 9px; font-size: 13px; color: var(--ink-3); display: flex; align-items: center; gap: 6px; }
 .notice.warn { color: var(--warn-ink); }
@@ -183,7 +182,6 @@ button { font: inherit; color: inherit; }
 .card:active { transform: scale(.985); }
 .card:focus-visible { outline: 2px solid var(--ok); outline-offset: 2px; }
 .r1 { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.r1 .wt { display: inline-flex; align-items: center; gap: 3px; flex: none; font-size: 13px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .name { font-weight: 650; font-size: 17px; letter-spacing: -.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plan { color: var(--ink-3); font-size: 14.5px; white-space: nowrap; }
 .r1 .pct { margin-left: auto; font-size: 17px; padding-left: 8px; transition: opacity .2s; }
@@ -205,9 +203,6 @@ button { font: inherit; color: inherit; }
 .meta { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-top: 14px; font-size: 12.5px; color: var(--ink-3); }
 .chipm { padding: 3px 9px; border-radius: 999px; background: var(--card-2); border: 1px solid var(--line); white-space: nowrap; }
 .chipm.warn { color: var(--warn-ink); }
-.unread .r2 { color: var(--ink-3); }
-.unread { cursor: default; }
-.unread:active { transform: none; }
 
 /* ---------- B · Where's room? ---------- */
 /* scroll-padding keeps the snapped cards on the page margin, not the screen edge */
@@ -274,10 +269,6 @@ button { font: inherit; color: inherit; }
 .rk.out { opacity: .78; }
 .rk.out .rk-s { color: var(--crit-ink); }
 .sub-h { margin: 14px 6px 6px; font-size: 12px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
-.unreadB { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
-.ur { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 16px; background: var(--card); border: 1px dashed var(--line-2); }
-.ur b { display: block; font-size: 15px; font-weight: 650; }
-.ur span { font-size: 12.5px; color: var(--ink-3); }
 
 /* ---------- C · Grid ---------- */
 .tl { margin-top: 8px; padding: 14px 14px 12px; border-radius: 18px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow); }
@@ -326,9 +317,8 @@ button { font: inherit; color: inherit; }
 .cell .r2c { display: none; }
 .cell.na { background: transparent; cursor: default; color: var(--ink-3); }
 .cell.na .v { font-size: 15px; font-weight: 500; opacity: .5; }
-.cell.idle, .span-ur { background: repeating-linear-gradient(135deg, var(--hatch) 0 6px, transparent 6px 12px); color: var(--ink-3); }
+.cell.idle { background: repeating-linear-gradient(135deg, var(--hatch) 0 6px, transparent 6px 12px); color: var(--ink-3); }
 .cell.idle .v { font-size: 13px; font-weight: 600; letter-spacing: 0; }
-.span-ur { grid-column: 2 / -1; margin: 3px; border-radius: 12px; display: flex; align-items: center; padding: 8px 14px; font-size: 12.5px; color: var(--ink-3); border: 1px dashed var(--line-2); }
 .legend { display: flex; align-items: center; gap: 10px; margin: 12px 6px 0; font-size: 11.5px; color: var(--ink-3); flex-wrap: wrap; }
 .legend .sw { display: inline-flex; gap: 3px; }
 .legend .sw i { width: 18px; height: 10px; border-radius: 3px; display: block; }
@@ -490,7 +480,6 @@ function mark(p, size) {
   if (P?.mark) return `<img class="pm" src="${P.mark}" width="${size}" height="${size}" alt="">`;
   return `<span class="pm pm-fallback" style="width:${size}px;height:${size}px;font-size:${Math.round(size * .5)}px" aria-hidden="true">${esc((P?.name || p).charAt(0))}</span>`;
 }
-const read = (d) => d.accounts.filter((a) => a.reads);
 const byProvider = (list) => ORDER.map((p) => [p, list.filter((a) => a.provider === p)]).filter(([, l]) => l.length);
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
@@ -552,14 +541,13 @@ function metaChips(a, now) {
 
 // ---------- A · Deck: the Mac popover, one card per account ----------
 function nextResetKey(a) {
-  if (!a.reads) return Infinity;
   const w = a.windows[a.headline];
   const r = w && w.state !== 'unanchored' ? ms(w.resetsAt) : null;
   return r ?? Infinity;
 }
 function renderA(d, now, width) {
   const groups = byProvider(d.accounts).map(([p, list]) => [p, list.slice().sort((x, y) =>
-    (x.reads === y.reads ? 0 : x.reads ? -1 : 1) || (nextResetKey(x) - nextResetKey(y)) || x.label.localeCompare(y.label))]);
+    (nextResetKey(x) - nextResetKey(y)) || x.label.localeCompare(y.label))]);
   const cols = width >= 1100 ? 3 : width >= 740 ? 2 : 1;
   const buckets = cols === 3 ? [['claude'], ['codex'], ['google', 'grok', 'antigravity']]
     : cols === 2 ? [['claude'], ['codex', 'google', 'grok', 'antigravity']] : [ORDER];
@@ -568,14 +556,7 @@ function renderA(d, now, width) {
 }
 function groupA(p, list, now) {
   return `<section class="grp"><div class="ghead">${mark(p, 26)}<h2>${PROVIDERS[p]?.name || esc(p)}</h2><span class="count">${plural(list.length, 'account')}</span></div>
-    ${list.map((a) => (a.reads ? cardA(a, now) : unreadA(a))).join('')}</section>`;
-}
-// The pool's routing weight, as on the Mac deck: a number in the pool, a bare fork outside it.
-const FORK = '<svg width="10" height="11" viewBox="0 0 10 11" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M2 1v3.5c0 1.5 3 2 3 3.5V10M8 1v3.5c0 1.5-3 2-3 3.5"/></svg>';
-function weightTag(a) {
-  if (a.weight === undefined) return '';
-  const label = a.weight == null ? 'Outside the proxy pool' : `Routing weight ${a.weight}`;
-  return `<span class="wt" title="${label}" aria-label="${label}">${FORK}${a.weight == null ? '' : ` ${a.weight}`}</span>`;
+    ${list.map((a) => cardA(a, now)).join('')}</section>`;
 }
 function cardA(a, now) {
   const w = a.windows[a.headline];
@@ -594,18 +575,12 @@ function cardA(a, now) {
       <div class="bar"><i style="width:${usedW(x)}%"></i></div><div class="w2">${resetLong(x, now)}${older}</div></div>`;
   }).join('');
   return `<article class="card ${isOpen ? 'open' : ''}" data-toggle="${a.id}" role="button" tabindex="0" aria-expanded="${isOpen}">
-    <div class="r1"><span class="name">${esc(a.label)}</span>${a.plan ? `<span class="plan">· ${esc(a.plan)}</span>` : ''}${weightTag(a)}<span class="pct s-${sev}">${esc(pctText(w))}</span></div>
+    <div class="r1"><span class="name">${esc(a.label)}</span>${a.plan ? `<span class="plan">· ${esc(a.plan)}</span>` : ''}<span class="pct s-${sev}">${esc(pctText(w))}</span></div>
     <div class="fold sum"><div><div class="r2"><span>${esc(w?.title || 'No usage reported')}</span><span>${resetShort(w, now)}</span></div>
       <div class="bar s-${sev}"><i style="width:${usedW(w)}%"></i></div></div></div>
     ${notice}
     <div class="fold more"><div>${rows}${spark(a, now)}${metaChips(a, now)}</div></div>
   </article>`;
-}
-function unreadA(a) {
-  return `<article class="card unread"><div class="r1"><span class="name">${esc(a.label)}</span></div>
-    <div class="r2"><span>${esc(a.note.split('. ')[0])}.</span></div>
-    <div class="bar empty" style="margin-top:10px"></div>
-    <div class="notice">Usage isn’t read yet</div></article>`;
 }
 
 // ---------- B · Where's room? ranked by usable headroom ----------
@@ -643,7 +618,7 @@ function paceLine(a, now, compact) {
   return `<div class="pace">At this pace, ${esc(f.title)} runs out around ${t}, before it resets.<small>${esc(f.label)} · ${esc(f.basis || 'recent pace')}</small></div>`;
 }
 function renderB(d, now) {
-  const accts = read(d);
+  const accts = d.accounts;
   // Next resets that give room back (at least 5% of a window comes back).
   const resets = [];
   for (const a of accts) for (const w of a.windows) {
@@ -678,16 +653,12 @@ function renderB(d, now) {
     return html + '</section>';
   }).join('');
 
-  const unread = d.accounts.filter((a) => !a.reads);
-  const unreadHtml = unread.length ? `<div class="sec-h"><h3>Not read yet</h3><span>In the ${esc(d.sources.at(-1).name)} proxy pool</span></div><div class="unreadB">${unread.map((a) =>
-    `<div class="ur">${mark(a.provider, 30)}<div><b>${esc(a.label)}</b><span>Signed in to the pool · usage isn’t read yet</span></div></div>`).join('')}</div>` : '';
-
   const best = ROOM_BOARDS.map((p) => accts.filter((a) => a.provider === p && !tooOld(a, now)).map((a) => ({ a, room: roomOf(a) })).filter((x) => x.room)
     .sort((x, y) => y.room.pct - x.room.pct)[0]).filter(Boolean);
   const sub = best.length ? best.map(({ a, room }) => `${PROVIDERS[a.provider].name}: <b>${esc(a.label)}</b> ${room.pct}%`).join(' · ') : '';
   return `${header(d, now)}<h1 class="h-title">Where’s room?</h1><p class="h-sub">${sub}</p>
     ${chips ? `<div class="sec-h"><h3>Next resets</h3><span>Room coming back</span></div><div class="chips">${chips}</div>` : ''}
-    <div class="boards">${boards}</div>${unreadHtml}
+    <div class="boards">${boards}</div>
     <p class="foot">Room is the tighter of each account’s 5-hour limit and its all-models weekly. Fable has its own weekly, shown beside it.</p>${footer(d)}`;
 }
 function pickCard({ a, room }, p, now) {
@@ -719,7 +690,7 @@ function rankRow({ a, room }, now, out) {
 
 // ---------- C · Grid: accounts x windows heat map ----------
 function renderC(d, now, width) {
-  const accts = read(d);
+  const accts = d.accounts;
   const titles = [];
   for (const a of accts) for (const w of a.windows) if (!titles.some((t) => t.title === w.title)) titles.push({ title: w.title, rank: w.rank });
   titles.sort((x, y) => (x.rank - y.rank) || x.title.localeCompare(y.title));
@@ -733,9 +704,8 @@ function renderC(d, now, width) {
   for (const [p, list] of byProvider(d.accounts)) {
     rows += `<div class="gr first">${mark(p, 18)}${PROVIDERS[p]?.name || esc(p)}</div>`;
     for (const a of list.slice().sort((x, y) => x.label.localeCompare(y.label))) {
-      const sub = !a.reads ? 'Proxy pool' : a.signIn ? `<span class="flag">${esc(a.signIn.text)}</span>` : a.stale ? `<span class="flag">Data from ${ago(ms(a.newestObservedAt), now)}</span>` : esc(a.plan || '');
+      const sub = a.signIn ? `<span class="flag">${esc(a.signIn.text)}</span>` : a.stale ? `<span class="flag">Data from ${ago(ms(a.newestObservedAt), now)}</span>` : esc(a.plan || '');
       rows += `<div class="an first"><b>${esc(a.label)}</b><span>${sub}</span></div>`;
-      if (!a.reads) { rows += `<div class="span-ur">Signed in to the pool · usage isn’t read yet</div>`; continue; }
       cols.forEach((t, ci) => {
         const w = a.windows.find((x) => x.title === t);
         rows += cellC(a, w, ci, now, wide);
@@ -820,7 +790,7 @@ function sheetC(d, key, now) {
   const a = d.accounts.find((x) => x.id === id);
   if (!a) return '';
   const titles = [];
-  for (const x of read(d)) for (const w of x.windows) if (!titles.some((t) => t.title === w.title)) titles.push({ title: w.title, rank: w.rank });
+  for (const x of d.accounts) for (const w of x.windows) if (!titles.some((t) => t.title === w.title)) titles.push({ title: w.title, rank: w.rank });
   titles.sort((x, y) => (x.rank - y.rank) || x.title.localeCompare(y.title));
   const w = a.windows.find((x) => x.title === titles[Number(ci)]?.title);
   if (!w) return '';
@@ -877,6 +847,8 @@ if (typeof document !== 'undefined') {
       const res = await fetch('/api/deck', { cache: 'no-store', ...(opened ? { headers: { 'X-ModelDeck-Opened': '1' } } : {}) });
       if (!res.ok) throw new Error(res.status);
       DECK = await res.json(); failed = false;
+      // A 1.1.31 server that still runs also lists accounts nobody reads.
+      DECK.accounts = DECK.accounts.filter((a) => a.windows);
       if (DECK.refreshing) again = setTimeout(load, 5e3); // a reading is on its way
     } catch { failed = true; }
     render();

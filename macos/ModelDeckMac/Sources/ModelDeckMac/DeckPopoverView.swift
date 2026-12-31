@@ -18,11 +18,6 @@ struct DeckPopoverView: View {
     /// as Settings → Accounts — one flow, two honest surfaces, and the
     /// roster's own controls can never restart what the deck launched.
     @ObservedObject var signInModel: AccountSignInModel
-    /// Issue #515: the #396 credential repair, so the routed-failure banner
-    /// can offer the fix it names. The SAME shared instance Settings holds —
-    /// a repair launched from the deck is the repair Settings shows running,
-    /// and neither surface can start a second one (the #213 precedent).
-    @ObservedObject var proxyReloginModel: ProxyReloginModel
     /// Issue #33 final placement: the gear menu carries the PRIMARY
     /// "Check for App Updates…" affordance, wired to the same shared model
     /// as the Settings mirror — one check state, two entry points.
@@ -40,11 +35,6 @@ struct DeckPopoverView: View {
     /// Issue #96: bundled background-service lifecycle. The popover hosts
     /// the calm one-screen first-run consent and its follow-on states.
     @ObservedObject var setupModel: DaemonSetupModel
-    /// Issue #421: the bundle-embedded CLIProxyAPI's lifecycle. Health shows
-    /// here as a live banner; healthy and dev-build states render nothing.
-    @ObservedObject var proxyModel: ManagedProxyModel
-    /// Issue #422: the saved managed-proxy choice.
-    @ObservedObject var onboardingModel: ManagedProxyOnboardingModel
     /// Shared with the Settings pane; the SMAppService status read happens
     /// once in the model's load(), never in this struct's initializer (an
     /// XPC round-trip per App-body evaluation — the #68 re-render tax).
@@ -85,9 +75,7 @@ struct DeckPopoverView: View {
             stagedUpdateBanner
             connectionBanner
             claudeMovedBanner
-            proxyBanner
-            builtInProxyEndingNotice
-            memberBlackoutBanner
+            builtInProxyRemovedBanner
             modelDropBanner
             gitHubStarLine
             installProgressLine
@@ -177,14 +165,10 @@ struct DeckPopoverView: View {
 
             // Issue #784: beside the wordmark, never inside its combined
             // element — a parent that combines or labels its children
-            // swallows theirs (#65/#113/#272). The role the lifecycle acts
-            // on, so a remembered remote role shows before the first read.
-            // Issue #788: the hub comes with each state read; the label's
-            // own timeline keeps its age moving between reads.
-            RemotePoolHeaderLabel(header: ProxyRoleCopy.remotePoolHeader(
-                role: proxyModel.proxyRole,
-                hub: statusModel.deckState?.proxy?.hub
-            ))
+            // swallows theirs (#65/#113/#272). Issue #788: the hub comes with
+            // each state read; the label's own timeline keeps its age moving
+            // between reads.
+            UsagePageHeaderLabel(link: UsagePageLink(hub: statusModel.deckState?.proxy?.hub))
 
             Spacer()
 
@@ -194,10 +178,6 @@ struct DeckPopoverView: View {
             // visible (staged-invisible is the #241 bug), and the header
             // corner is the deck's only always-rendered chrome.
             updateReadyBadge
-
-            // Issue #445: the external-proxy state's ONLY deck surface —
-            // a glyph inside chrome that already renders, never a row.
-            externalProxyGlyph
 
             weeklyFocusControl
 
@@ -535,146 +515,8 @@ struct DeckPopoverView: View {
         return false
     }
 
-    /// Issue #445: the external-proxy coexistence state, as a quiet header
-    /// glyph. Sized like the header's other icon controls so it reads as
-    /// chrome, not as an alert; the tooltip carries the retired row's whole
-    /// sentence and points at Settings, which keeps the full story.
-    /// `ProxyCoexistNotice` (pure) decides whether it appears at all.
-    @ViewBuilder
-    private var externalProxyGlyph: some View {
-        if case .headerGlyph(let tooltip) = ProxyCoexistNotice.display(
-            phase: proxyModel.phase,
-            choice: onboardingModel.choice
-        ) {
-            Image(systemName: ProxyCoexistNotice.glyphSystemImage)
-                .font(.system(size: 10, weight: .medium))
-                .frame(height: 16)
-                .foregroundStyle(.tertiary)
-                .help(tooltip)
-                .accessibilityLabel(ProxyCoexistNotice.glyphAccessibilityLabel)
-                .accessibilityHint(tooltip)
-        }
-    }
-
-    /// Issue #421: the managed proxy's health. Live self-clearing state, so
-    /// it belongs in the header info space WITHOUT a dismiss affordance
-    /// (same exemption as "Daemon unreachable") — and like that line, a
-    /// healthy proxy says nothing at all. A dev build without the embedded
-    /// binary is silent too: it has nothing to offer and nothing to fix.
-    @ViewBuilder
-    private var proxyBanner: some View {
-        switch proxyModel.phase {
-        // Issue #784: a remote-role Mac's story is the header's "Remote pool"
-        // label; it costs no row here. Decision 0047: a proxy nothing needs
-        // is not news.
-        case .idle, .unavailable, .starting, .running, .remotePool, .notNeeded:
-            EmptyView()
-        case .externalInstanceDetected:
-            // Issue #445 (Tim's ruling): this state may not cost a deck row.
-            // It moved to `externalProxyGlyph` in the header's existing
-            // control cluster and to Settings → General → Managed proxy —
-            // no row here, deliberately, and no icon that would make one.
-            EmptyView()
-        case .restarting(let attempt):
-            Label("Restarting the proxy… (attempt \(attempt))", systemImage: "arrow.clockwise")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        // Both actionable rows exist only where ModelDeck owns the proxy.
-        // Under `coexist` the `.stopped` phase is the launch-time stop, and
-        // a Start link there launches the bundled binary onto the user's own
-        // port (2026-09-01 incident; see managedProxyStartOffered).
-        case .stopped:
-            if proxyStartOffered {
-                HStack(spacing: 6) {
-                    Label("Proxy stopped", systemImage: "pause.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Start") { Task { await proxyModel.startManaging() } }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                }
-            }
-        case .failed(let message):
-            if proxyStartOffered {
-                HStack(spacing: 6) {
-                    Label("Proxy stopped working", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .help(message)
-                    Button("Try Again") { Task { await proxyModel.retry() } }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                }
-            }
-        }
-    }
-
-    private var proxyStartOffered: Bool {
-        managedProxyStartOffered(recordedChoice: onboardingModel.choice, needed: proxyModel.proxyNeeded)
-    }
-
-    /// Decision 0047: said once, to someone whose built-in proxy holds, or may
-    /// hold, more than Claude, before the next version removes it.
-    @ViewBuilder
-    private var builtInProxyEndingNotice: some View {
-        if builtInProxyEndingPending {
-            DismissibleHeaderNotice(
-                dismissHelp: "Dismiss. This won't show again.",
-                dismissAccessibilityLabel: "Dismiss built-in proxy notice",
-                onDismiss: { deckModel.dismissHeaderNotice(.builtInProxyEnding) }
-            ) {
-                Text(ManagedProxyOnboardingCopy.builtInProxyEnding)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-            }
-        }
-    }
-
-    private var builtInProxyEndingPending: Bool {
-        !deckModel.isHeaderNoticeDismissed(.builtInProxyEnding) && builtInProxyEndingNoticeShown(
-            choice: onboardingModel.choice,
-            role: proxyModel.proxyRole,
-            facts: statusModel.deckState?.managedProxy
-        )
-    }
-
-    /// Issue #395: live, self-clearing evidence from the existing routed-
-    /// request stream. It stays in the deck's always-visible header space and
-    /// is deliberately not dismissible: a member serving only failures must
-    /// not become silent again.
-    ///
-    /// Issue #515 (Tim: "the app needs to be helpful, not just give me a red
-    /// warning label"): the banner names a remedy, so it CARRIES that remedy.
-    /// It renders the #396 repair from the very presentation the Settings row
-    /// renders — same model instance, same derivation — so neither surface can
-    /// offer a fix the other hides. A daemon that offers no repair still shows
-    /// no control (the #149/#174 discipline); an unavailable one says why.
-    @ViewBuilder
-    private var memberBlackoutBanner: some View {
-        if let alerts = statusModel.deckState?.memberBlackout?.alerts {
-            ForEach(alerts) { alert in
-                let account = statusModel.deckState?.accounts.first { $0.id == alert.accountId }
-                MemberBlackoutBannerRow(
-                    alert: alert,
-                    account: account,
-                    relogin: account.flatMap {
-                        proxyReloginModel.presentation(for: $0, routedFailures: alert)
-                    },
-                    onFixSignIn: { account in proxyReloginModel.begin(account: account) },
-                    // Issue #542: the stopped sentence names its subscription,
-                    // so the cancel takes the account. Nil account means the
-                    // banner is mid-refresh skew and renders no Stop at all.
-                    onStop: { if let account { proxyReloginModel.cancel(account: account) } }
-                )
-            }
-        }
-    }
-
-    /// Issue #377: a session that fell off its model mid-flight. Like the
-    /// #395 blackout above this sits in the always-visible header space and is
-    /// deliberately NOT dismissible — a silent drop is the whole bug, and the
+    /// Issue #377: a session that fell off its model mid-flight. This sits in
+    /// the always-visible header space and is deliberately NOT dismissible — a silent drop is the whole bug, and the
     /// notice clears itself the moment the session is back on the model.
     /// Three short lines, in the order the question is actually asked: what
     /// happened, why and when it comes back, and what to do about it.
@@ -744,41 +586,41 @@ struct DeckPopoverView: View {
     /// No other header line with real news is showing.
     private var headerHasNoNews: Bool {
         if case .prompting = stagedPromptModel.state { return false }
-        if setupModel.phase.needsPopoverCard || builtInProxyEndingPending { return false }
+        if setupModel.phase.needsPopoverCard { return false }
         if case .unreachable = statusModel.connection { return false }
         if case .busy = statusModel.connection { return false }
         if launchAtLoginModel.lastError != nil || setupModel.didReregisterForUpdate { return false }
         if deckModel.codexProfilesMigrationLine != nil || deckModel.codexProfilesMovedNoticeVisible { return false }
         if AppUpdateInstallModel.statusText(for: appUpdateInstallModel.phase) != nil { return false }
-        if !(statusModel.deckState?.memberBlackout?.alerts ?? []).isEmpty { return false }
         if !(statusModel.deckState?.modelDrop?.drops ?? []).isEmpty { return false }
         if deckModel.claudeMovedNotice(for: statusModel.deckState) != nil { return false }
+        if deckModel.showsBuiltInProxyRemoved(for: statusModel.deckState) { return false }
         return true
     }
 
     @ViewBuilder
     private var claudeMovedBanner: some View {
         if let notice = deckModel.claudeMovedNotice(for: statusModel.deckState) {
-            DismissibleHeaderNotice(
+            DismissibleHeaderMessage(
+                title: notice.title,
+                message: notice.body,
                 dismissHelp: "Dismiss. This comes back only if another subscription moves.",
                 dismissAccessibilityLabel: "Dismiss Claude connection message",
                 onDismiss: { deckModel.dismiss(notice) }
-            ) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(notice.title)
-                        .font(.caption.weight(.semibold))
-                    Text(notice.body)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(nsColor: .quaternarySystemFill))
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var builtInProxyRemovedBanner: some View {
+        if deckModel.showsBuiltInProxyRemoved(for: statusModel.deckState) {
+            DismissibleHeaderMessage(
+                title: BuiltInProxyRemovedNotice.title,
+                message: BuiltInProxyRemovedNotice.body,
+                link: (BuiltInProxyRemovedNotice.linkTitle, BuiltInProxyRemovedNotice.linkURL),
+                dismissHelp: "Dismiss. This won't show again.",
+                dismissAccessibilityLabel: "Dismiss proxy message",
+                onDismiss: { deckModel.dismissHeaderNotice(.builtInProxyRemoved) }
             )
         }
     }
@@ -950,7 +792,6 @@ struct DeckPopoverView: View {
                                 : nil,
                             menuBarSourceAccountID: sourceID,
                             menuBarSourceTooltip: sourceTooltip,
-                            proxyNotNeeded: proxyModel.phase == .notNeeded,
                             staleness: { statusModel.cardStaleness(for: $0) },
                             signInRecovery: { statusModel.signInRecovery(for: $0) },
                             renewPresentation: { renewModel.presentation(for: $0.account) },
@@ -969,15 +810,7 @@ struct DeckPopoverView: View {
                             },
                             onRelaunchSignIn: { signInModel.relaunch(accountID: $0.id) },
                             onCancelSignIn: { signInModel.cancel(accountID: $0.id) },
-                            onDismissSignInError: { signInModel.dismissError(accountID: $0.id) },
-                            // Issue #542: the card reads the SAME repair
-                            // presentation the pool banner and the Settings
-                            // row read — one derivation, three surfaces.
-                            proxyRelogin: { proxyReloginModel.presentation(
-                                for: $0.account,
-                                routedFailures: ProxyRelogin.routedFailures(for: $0.account, in: state)
-                            ) },
-                            onFixProxySignIn: { proxyReloginModel.begin(account: $0.account) }
+                            onDismissSignInError: { signInModel.dismissError(accountID: $0.id) }
                         )
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
@@ -986,7 +819,7 @@ struct DeckPopoverView: View {
                 VStack(spacing: 6) {
                     ForEach(deckModel.interleavedRows(for: state)) { row in
                         DeckAccountRowView(
-                            row: row.with(proxyNotNeeded: proxyModel.phase == .notNeeded),
+                            row: row,
                             deckModel: deckModel,
                             showsProviderMark: true,
                             showsIdentity: deckModel.showAccountEmails,
@@ -1009,14 +842,7 @@ struct DeckPopoverView: View {
                             },
                             onRelaunchSignIn: { signInModel.relaunch(accountID: row.id) },
                             onCancelSignIn: { signInModel.cancel(accountID: row.id) },
-                            onDismissSignInError: { signInModel.dismissError(accountID: row.id) },
-                            // Issue #542: same presentation the two-column
-                            // layout passes — both layouts, one derivation.
-                            proxyRelogin: proxyReloginModel.presentation(
-                                for: row.account,
-                                routedFailures: ProxyRelogin.routedFailures(for: row.account, in: state)
-                            ),
-                            onFixProxySignIn: { proxyReloginModel.begin(account: row.account) }
+                            onDismissSignInError: { signInModel.dismissError(accountID: row.id) }
                         ) {
                             withAnimation(.easeOut(duration: 0.15)) {
                                 deckModel.toggleExpansion(of: row.id)
@@ -1086,8 +912,7 @@ struct DeckPopoverView: View {
 
     /// Issue #319: the footer eye is the master switch's quick toggle — one
     /// state, two surfaces (this and Settings → Hide/Show Accounts). It
-    /// renders on any populated deck: unlike #315's zero-weight-only
-    /// filter, By-account works on every machine, and the always-reachable
+    /// renders on any populated deck: the always-reachable
     /// footer is half of the "everything hidden must never strand the
     /// user" guarantee (Settings is the other half).
     private var showsHideShowToggle: Bool {
@@ -1257,9 +1082,9 @@ struct DeckPopoverView: View {
             }
             // Issue #315, generalized by #319: the Hide/Show master switch's
             // quick toggle — the SAME flag Settings → Hide/Show Accounts
-            // controls (one state, two surfaces). Purely visual — routing,
-            // health, refresh, renewal, and the menu bar never consult it
-            // (pinned by tests). Bare glyph per #283 with unchanged
+            // controls (one state, two surfaces). Purely visual — health,
+            // refresh, renewal, and the menu bar never consult it (pinned by
+            // tests). Bare glyph per #283 with unchanged
             // semantics: eye = everything visible (including the armed-but-
             // empty default), eye.slash = rows currently hidden; the
             // unchanged column count ("7 subscriptions" over fewer rows) is the
@@ -1273,7 +1098,7 @@ struct DeckPopoverView: View {
                     help: deckModel.hideShowEnabled
                         ? "Hide/Show Subscriptions is on (\(deckModel.hideMode.displayName)). "
                             + "Click to show every subscription; your hide settings are kept. "
-                            + "Display only — hidden subscriptions still count for routing, health, and the menu bar."
+                            + "Display only. Hidden subscriptions still count for health and the menu bar."
                         : "Hide/Show Subscriptions is off — every subscription is shown. "
                             + "Click to resume hiding (\(deckModel.hideMode.displayName)). "
                             + "Configure in Settings → General.",
@@ -1359,192 +1184,6 @@ struct DeckPopoverView: View {
                 }
             )
         }
-    }
-}
-
-/// Issue #515: one routed-failure alert, WITH the remedy it names.
-///
-/// The evidence line is unchanged from #395. Under it sits the #396 repair in
-/// exactly the states that model reports: an armed FIX behind the same
-/// confirmation Settings uses (nothing leaves the app before the user agrees),
-/// a running sign-in with its Stop, a settled outcome, or — when the proxy
-/// cannot start one — the daemon's own reason, said in place rather than left
-/// as a dead control (the PR #435 rule).
-///
-/// Accessibility: every control here is a real SwiftUI Button, so it takes
-/// keyboard focus and Space/Return like any other; nothing is hover-only. The
-/// evidence line keeps its own VoiceOver sentence and each control carries a
-/// label naming the account, so neither is read as a bare "Fix".
-struct MemberBlackoutBannerRow: View {
-    let alert: MemberBlackoutAlert
-    /// The deck's account for this alert; nil when state and alert disagree
-    /// (mid-refresh), which renders the evidence line alone.
-    let account: DeckAccount?
-    /// The SAME presentation the Settings row renders — see #515.
-    let relogin: ProxyReloginRowPresentation?
-    let onFixSignIn: (DeckAccount) -> Void
-    let onStop: () -> Void
-
-    @State private var isConfirming = false
-
-    var body: some View {
-        let httpStatus = alert.statusCode.map { " (HTTP \($0))" } ?? ""
-        // Issue #539 (RULED by Tim): the daemon has seen this member signed in
-        // again since the last failure. Same one line, no new row — it just
-        // stops shouting, drops the remedy it no longer needs, and says what
-        // it is actually waiting for.
-        let repaired = alert.isRepairedPending
-        // Issue #572: an overload-class streak shares the #539 quiet shape —
-        // same evidence line, gray, waiting icon, no promoted repair. The
-        // daemon's remedy sentence (no action needed) rides the tooltip.
-        // Issue #634: a resting (rate-limited) member takes the same shape.
-        let restingText = account.flatMap { account in
-            account.proxyCredential?.lowercased() == "resting"
-                ? ProxyRelogin.credentialText(for: account) : nil
-        }
-        let quiet = restingText != nil || repaired || alert.isTransient
-        // Issue #537 (Tim): one line, no remedy sentence — the inline action
-        // IS the remedy. The full story stays in the tooltip and the
-        // accessibility label, where it costs no deck space.
-        let visible = restingText.map { "\(alert.label): \($0)" }
-            ?? (repaired ? alert.repairedStatusLine : "\(alert.statusLine)\(httpStatus)")
-        let message = restingText != nil ? visible : (repaired
-            ? "\(alert.repairedStatusLine). \(alert.repairedDetail)"
-            : "\(visible). \(alert.remedy)")
-        let icon = quiet ? "clock.arrow.circlepath" : "exclamationmark.octagon.fill"
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Label(visible, systemImage: icon)
-                .font(.caption)
-                .foregroundStyle(quiet ? Color.secondary : Color.red)
-                // CodeRabbit (PR #538): statusLine embeds the account label,
-                // which is unbounded — without a limit a long label wraps the
-                // banner back into the multi-line shape #537 removed. The
-                // tooltip and VoiceOver sentence carry the untruncated text.
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .layoutPriority(1)
-                .help(message)
-                .accessibilityLabel("Pool alert. \(message)")
-            Spacer(minLength: 0)
-            // Issues #539/#572/#634: in the quiet states there is nothing to
-            // fix, so no action is offered — but a sign-in actually running
-            // still shows its progress and its Stop.
-            if !quiet || relogin?.display.isRunning == true {
-                repairControl
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var repairControl: some View {
-        if let account, let relogin {
-            switch relogin.display {
-            case .action(let prominent):
-                // CodeRabbit (PR #516): gate on `prominent`, exactly as the
-                // Settings row does. A BENCHED member can carry a routed-
-                // failure streak — the streak promotes nothing there, because
-                // signing in again would not un-bench it — and an ungated
-                // button here would show a fix Settings hides: criterion 3's
-                // disagreement, reintroduced by the surface meant to end it.
-                if prominent {
-                    // Promoted on wire evidence: the streak IS the reason, and
-                    // the #515 derivation already folded it in, so this button
-                    // appears exactly when the Settings row's does.
-                    //
-                    // The confirmation is a deck POPOVER, not a modal dialog:
-                    // the deck lives inside a menu-bar window that a modal
-                    // presentation fights with, and the explanation-popover
-                    // anatomy (#118/#152) is the surface's own idiom for "read
-                    // this, then one button". The disclosure sentence is
-                    // Settings' verbatim `ProxyRelogin.confirmation` — one
-                    // copy, one seam, so no path reaches the daemon without
-                    // the same words first.
-                    // Issue #537 (Tim): link-weight, inline — a bordered
-                    // button here cost a whole deck row.
-                    Button(ProxyRelogin.actionTitle) { isConfirming = true }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                        .controlSize(.small)
-                        .help(ProxyRelogin.confirmation(label: account.label))
-                        .accessibilityLabel("Fix the proxy sign-in for \(account.label)")
-                        .popover(isPresented: $isConfirming, arrowEdge: .bottom) {
-                            ProxyReloginConfirmView(label: account.label) {
-                                isConfirming = false
-                                onFixSignIn(account)
-                            }
-                        }
-                } else if let credentialText = relogin.credentialText {
-                    // Not promoted, but not silent either: the row's own
-                    // sentence for this state ("Benched in the proxy pool")
-                    // says why the remedy the banner names is not offered
-                    // here — the same words Settings shows.
-                    Text(credentialText)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("Proxy sign-in. \(credentialText)")
-                }
-            case .running(let text, let canCancel):
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text(text)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    if canCancel {
-                        Button("Stop", action: onStop)
-                            .controlSize(.small)
-                            .help(ProxyRelogin.cancelTooltip)
-                            .accessibilityLabel(
-                                "Stop the proxy sign-in for \(account.label)"
-                            )
-                    }
-                }
-            case .note(let text), .error(let text):
-                Text(text)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("Proxy sign-in. \(text)")
-            case .unavailable(let reason):
-                // No button, but never a silent absence: the banner names the
-                // remedy, so it must also say why the app cannot run it.
-                Text(reason)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("Proxy sign-in unavailable. \(reason)")
-            case .quiet:
-                EmptyView()
-            }
-        }
-    }
-}
-
-/// Issue #515: the deck's confirmation before a proxy sign-in opens — the
-/// WarningExplanationView anatomy (title, calm body, ONE prominent action)
-/// carrying Settings' own disclosure sentence. Dismissing it (Escape, or a
-/// click outside) is the "no": nothing has been asked of the daemon yet.
-struct ProxyReloginConfirmView: View {
-    let label: String
-    let onConfirm: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Fix the proxy sign-in for \(label)?")
-                .font(.system(size: 12, weight: .semibold))
-            Text(ProxyRelogin.confirmation(label: label))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("Open Sign-in", action: onConfirm)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .accessibilityLabel("Open the proxy sign-in for \(label)")
-                .padding(.top, 4)
-        }
-        .padding(12)
-        .frame(width: 280, alignment: .leading)
     }
 }
 
@@ -1668,8 +1307,6 @@ struct DeckColumnView: View {
     /// Issue #131: the source checkmark's tooltip (only the source row
     /// renders it).
     var menuBarSourceTooltip: String = ""
-    /// Decision 0047: whether the cards leave out "not in the proxy pool".
-    var proxyNotNeeded: Bool = false
     /// Issue #89: per-card staleness derivation, supplied by the popover so
     /// the column stays free of the status model (interval + clock live
     /// there). Defaults to no markers for previews/tests.
@@ -1695,12 +1332,6 @@ struct DeckColumnView: View {
     var onRelaunchSignIn: (DeckAccountRow) -> Void = { _ in }
     var onCancelSignIn: (DeckAccountRow) -> Void = { _ in }
     var onDismissSignInError: (DeckAccountRow) -> Void = { _ in }
-    /// Issue #542: per-row proxy-credential state + the repair action, same
-    /// seam shape as `renewPresentation`. Defaults render nothing for
-    /// previews/tests.
-    var proxyRelogin: (DeckAccountRow) -> ProxyReloginRowPresentation? = { _ in nil }
-    var onFixProxySignIn: (DeckAccountRow) -> Void = { _ in }
-
     /// Issue #458: the header's aggregate "% left", or nil when nothing in
     /// this column can be summed honestly. Staleness rides the SAME per-row
     /// seam the cards use, so a card the deck already marks "Data from 16 hr
@@ -1789,7 +1420,7 @@ struct DeckColumnView: View {
             } else {
                 ForEach(column.rows) { row in
                     DeckAccountRowView(
-                        row: row.with(proxyNotNeeded: proxyNotNeeded),
+                        row: row,
                         deckModel: deckModel,
                         showsProviderMark: false,
                         showsIdentity: deckModel.showAccountEmails,
@@ -1806,9 +1437,7 @@ struct DeckColumnView: View {
                         onVerifySignIn: { onVerifySignIn(row) },
                         onRelaunchSignIn: { onRelaunchSignIn(row) },
                         onCancelSignIn: { onCancelSignIn(row) },
-                        onDismissSignInError: { onDismissSignInError(row) },
-                        proxyRelogin: proxyRelogin(row),
-                        onFixProxySignIn: { onFixProxySignIn(row) }
+                        onDismissSignInError: { onDismissSignInError(row) }
                     ) {
                         withAnimation(.easeOut(duration: 0.15)) {
                             deckModel.toggleExpansion(of: row.id)
@@ -2026,15 +1655,6 @@ struct DeckAccountRowView: View {
     /// that failed to start); mid-flow errors clear via the flow's own
     /// actions instead.
     var onDismissSignInError: (() -> Void)? = nil
-    /// Issue #542: this member's proxy-credential state — the SAME
-    /// `proxyReloginModel.presentation(for:routedFailures:)` the pool banner
-    /// and the Settings row read, so the card cannot reach a calmer verdict
-    /// than they do. Plain values + a callback, the `renew`/`signInPhase`
-    /// seam: the card stays free of the repair model (the popover observes
-    /// it). Nil — no proxy on this machine, or nothing to say — renders
-    /// nothing at all.
-    var proxyRelogin: ProxyReloginRowPresentation? = nil
-    var onFixProxySignIn: (() -> Void)? = nil
     let onToggle: () -> Void
     /// Issue #118: the "Sign in again…" action opens the Settings window
     /// (Accounts pane, via the model's routed selection) — the environment
@@ -2133,32 +1753,12 @@ struct DeckAccountRowView: View {
         deckModel.requestDuplicateRelogin(for: row)
     }
 
-    /// Issue #542 — the card's credential indicator renders ONLY on a
-    /// verdict of broken, by either measure the shared derivation accepts
-    /// (the proxy's recorded `error`, or a routed-failure streak). The gate
-    /// lives in Core so the tripwire tests the thing the card runs.
-    private var brokenProxyCredential: ProxyReloginRowPresentation? {
-        ProxyRelogin.cardIndicator(proxyRelogin)
-    }
-
-    private var proxyCredentialWarningID: DeckWarningID {
-        DeckWarningID(topic: .proxyCredential, elementID: row.id)
-    }
-
-    /// Whether the repair is actually armed for this member — the popover
-    /// offers its button on exactly this condition, so a repair the daemon
-    /// says it cannot run never renders a dead control.
-    private var proxyRepairIsArmed: Bool {
-        guard case .action(let prominent)? = brokenProxyCredential?.display else { return false }
-        return prominent && onFixProxySignIn != nil
-    }
-
-    /// Dismiss the explanation, then start the repair — the #196/#176
-    /// ordering: a presented-warning slot left set on a vanished anchor
-    /// re-presents the popover the moment the anchor returns.
-    private func fixProxySignIn() {
-        deckModel.setWarningPresented(proxyCredentialWarningID, false)
-        onFixProxySignIn?()
+    /// "Connect directly" for a waiting card, on the subscription's Settings
+    /// row, which shows the progress and any refusal.
+    private func beginConnectDirectly() {
+        deckModel.requestConnectDirectly(for: row)
+        openSettings()
+        SettingsWindowFronting.activateAndFront()
     }
 
     /// Issue #771: how this card offers its "This week" graph (the window it
@@ -2210,18 +1810,6 @@ struct DeckAccountRowView: View {
                     // popover's "Re-log in…" button offers.
                     Button("Re-log in this profile") {
                         beginDuplicateRelogin()
-                    }
-                }
-                // Issue #542: same contract for the credential indicator —
-                // the row button's explicit label suppresses the marker's
-                // own element, so the explanation and the repair are named
-                // actions here.
-                if brokenProxyCredential != nil {
-                    Button("Show proxy sign-in explanation") {
-                        deckModel.toggleWarning(proxyCredentialWarningID)
-                    }
-                    if proxyRepairIsArmed {
-                        Button("Fix sign-in") { fixProxySignIn() }
                     }
                 }
                 // Issue #771: same contract for the graph trigger on the
@@ -2337,7 +1925,7 @@ struct DeckAccountRowView: View {
                 }
                 .foregroundStyle(kind == .busy ? Color.primary : Color.secondary)
                 .help(text)
-            } else if let notice = row.remotePoolNotice(now: Date()) {
+            } else if let notice = row.usagePageNotice(now: Date()) {
                 Text(notice.text)
                     .font(.system(size: 10))
                     .lineLimit(1)
@@ -2346,6 +1934,10 @@ struct DeckAccountRowView: View {
                     .accessibilityLabel(notice.text)
             } else if let recovery = signInRecovery ?? row.signInRecovery {
                 let warningID = DeckWarningID(topic: .signInRequired, elementID: row.id)
+                let connects = recovery.wayOut == .connectDirectly
+                let act = connects ? beginConnectDirectly : beginSignInAgain
+                // A renewal helps only where a sign-in would.
+                let renew = recovery.wayOut == .signIn ? self.renew : nil
                 Button {
                     deckModel.toggleWarning(warningID)
                 } label: {
@@ -2354,7 +1946,9 @@ struct DeckAccountRowView: View {
                         // for a radio glyph — the account is in use and its
                         // numbers are current; only the stored sign-in is
                         // still renewing in the background.
-                        Image(systemName: recovery.tone == .signedOut
+                        Image(systemName: recovery.wayOut != .signIn
+                            ? "exclamationmark.triangle"
+                            : recovery.tone == .signedOut
                             ? "person.crop.circle.badge.exclamationmark"
                             : recovery.tone == .liveIdle
                                 ? "dot.radiowaves.left.and.right"
@@ -2381,9 +1975,6 @@ struct DeckAccountRowView: View {
                 .accessibilityLabel(recovery.accessibilityLabel)
                 // VoiceOver can skip the popover hop: the named action runs
                 // the same one-click path the popover's button offers.
-                .accessibilityAction(named: "Sign in again") {
-                    beginSignInAgain()
-                }
                 // Issue #176: VoiceOver can renew without the popover hop
                 // too — same action the explanation's button runs, INCLUDING
                 // the dismissal (CodeRabbit, PR #196): the notice swaps to
@@ -2391,6 +1982,9 @@ struct DeckAccountRowView: View {
                 // left set on a vanished anchor re-presents the popover the
                 // moment the notice returns.
                 .accessibilityActions {
+                    if recovery.wayOut != .editSettings {
+                        Button(connects ? "Connect directly" : "Sign in again") { act() }
+                    }
                     if renew?.action == .renewNow, let onRenewNow {
                         Button("Renew sign-in now") {
                             deckModel.setWarningPresented(warningID, false)
@@ -2399,26 +1993,36 @@ struct DeckAccountRowView: View {
                     }
                 }
                 .popover(isPresented: deckModel.warningBinding(warningID), arrowEdge: .bottom) {
-                    // Issue #176: the idle explanation carries the renew
-                    // story — the "Renew now" secondary action (with the
-                    // honest tiny-invocation / 5-hour-window disclosure in
-                    // the body and tooltip) when the daemon says it can, or
-                    // the calm authOverride sentence in the body when it
-                    // honestly can't. The #118 sign-in path stays primary.
-                    SignInExplanationView(
-                        explanation: .signIn(recovery, renew: renew),
-                        secondaryTitle: renew?.action == .renewNow ? "Renew now" : nil,
-                        secondaryHelp: "Renews this subscription's sign-in in the background. "
-                            + AccountRenew.disclosure,
-                        secondaryAccessibilityLabel: "Renew sign-in for \(row.account.label)",
-                        onSecondary: renew?.action == .renewNow && onRenewNow != nil
-                            ? {
-                                deckModel.setWarningPresented(warningID, false)
-                                onRenewNow?()
-                            }
-                            : nil
-                    ) {
-                        beginSignInAgain()
+                    if recovery.wayOut == .editSettings {
+                        WarningExplanationView(explanation: .signIn(recovery))
+                    } else {
+                        // Issue #176: the idle explanation carries the renew
+                        // story — the "Renew now" secondary action (with the
+                        // honest tiny-invocation / 5-hour-window disclosure in
+                        // the body and tooltip) when the daemon says it can, or
+                        // the calm authOverride sentence in the body when it
+                        // honestly can't. The #118 sign-in path stays primary.
+                        SignInExplanationView(
+                            explanation: .signIn(recovery, renew: renew),
+                            actionTitle: connects ? "Connect directly" : "Sign in again…",
+                            actionHelp: connects
+                                ? "Opens Settings → Subscriptions and takes this subscription off the old proxy"
+                                : "Opens Settings → Subscriptions and starts this subscription's sign-in flow",
+                            actionAccessibilityLabel: connects
+                                ? "Connect \(row.account.label) directly"
+                                : "Sign in again for this subscription",
+                            secondaryTitle: renew?.action == .renewNow ? "Renew now" : nil,
+                            secondaryHelp: "Renews this subscription's sign-in in the background. "
+                                + AccountRenew.disclosure,
+                            secondaryAccessibilityLabel: "Renew sign-in for \(row.account.label)",
+                            onSecondary: renew?.action == .renewNow && onRenewNow != nil
+                                ? {
+                                    deckModel.setWarningPresented(warningID, false)
+                                    onRenewNow?()
+                                }
+                                : nil,
+                            onSignInAgain: act
+                        )
                     }
                 }
             }
@@ -2577,10 +2181,8 @@ struct DeckAccountRowView: View {
                     )
                 )
             }
-            // Issue #319: the manual Hide/Show line (third line). Enabled in
-            // By-account and By-remaining modes; DISABLED — visible and grayed,
-            // never hidden — in By-zero-weightings, whose hiding is
-            // automatic. Keyed to the stable account id. Manual wins both
+            // Issue #319: the manual Hide/Show line (third line). Keyed to
+            // the stable account id. Manual wins both
             // ways: the label follows the MODE's verdict for this row
             // (master switch aside), so while peeking with the eye off a
             // window-hidden row reads "Show on Deck" — and that Show
@@ -2591,7 +2193,6 @@ struct DeckAccountRowView: View {
                 : "Hide from Deck") {
                 deckModel.toggleManualVisibility(row)
             }
-            .disabled(!deckModel.contextMenuHideShowEnabled)
         }
     }
 
@@ -2755,33 +2356,6 @@ struct DeckAccountRowView: View {
                             provider: row.provider
                         ),
                         onRelogin: { beginDuplicateRelogin() }
-                    )
-                }
-                if let weight = row.proxyWeightPresentation {
-                    // Proxy routing weight: deliberately the quietest element
-                    // on the row — tier-scale, secondary, grouped with the
-                    // title cluster so it never competes with the headline
-                    // percent. Absent field (no proxy) renders nothing.
-                    // Issue #272 (rekeyed by #287): the value follows the
-                    // window the row displays — a Fable-benched account
-                    // shows 0 whenever anything but its general weekly is
-                    // on screen (including the Weekly-focus fallback path);
-                    // its live weight routes only other models.
-                    ProxyWeightBadge(presentation: weight)
-                }
-                if let broken = brokenProxyCredential {
-                    // Issue #542: the card's own word on a dead proxy
-                    // sign-in, sitting right beside the ⑂ weight it
-                    // explains — Tim's 2026-09-17 question was "why does
-                    // this card have no weight and why is nothing asking me
-                    // to sign in?". Deck space is sacred (#537), so this
-                    // adds a glyph and never a row; the whole story lives
-                    // in the popover it opens.
-                    ProxyCredentialMarkerView(
-                        account: row.account,
-                        presentation: broken,
-                        isExplaining: deckModel.warningBinding(proxyCredentialWarningID),
-                        onFix: fixProxySignIn
                     )
                 }
                 Spacer(minLength: 8)
@@ -3413,130 +2987,75 @@ struct MenuBarSourceCheckmark: View {
     }
 }
 
-/// Issue #784: the header's quiet "Remote pool" label, beside the wordmark —
-/// remote role only, so a host deck is unchanged, and no row of its own
-/// (deck space is sacred). Its own accessibility element, and a leaf: it
-/// labels nothing but itself. The tooltip and the VoiceOver hint carry the
-/// daemon's reason, which is also why the pool controls are absent here.
-///
-/// Issue #788: when the daemon reports the pool host's usage page, the label
-/// opens it in the browser, with when the page last answered right after it.
-/// Still one leaf element: the link's explicit label carries the freshness
-/// its children show. On hover, a pointing hand and the faint halo of the
-/// card's graph trigger. A deck too narrow for the freshness (single column)
-/// drops it from view before the wordmark gives up any width; the tooltip
-/// and the spoken label keep it.
-struct RemotePoolHeaderLabel: View {
-    let header: RemotePoolHeader?
+/// Issue #788: on a Mac that shows another computer's usage page, a quiet link
+/// to it beside the wordmark, with when the page last answered right after it.
+/// No row of its own (deck space is sacred), and one leaf element: the link's
+/// explicit label carries the freshness its children show. On hover, a
+/// pointing hand and the faint halo of the card's graph trigger. A deck too
+/// narrow for the freshness (single column) drops it from view before the
+/// wordmark gives up any width; the tooltip and the spoken label keep it.
+struct UsagePageHeaderLabel: View {
+    let link: UsagePageLink?
     @State private var isHovered = false
 
     var body: some View {
-        if let header {
-            switch header {
-            case .label:
-                label
-                    .help(ProxyRoleCopy.remoteReason)
-                    .accessibilityLabel(ProxyRoleCopy.remotePoolAccessibilityLabel)
-                    .accessibilityHint(ProxyRoleCopy.remoteReason)
-            case .link(let page, let hub):
-                // The footer freshness line's timeline: the age keeps moving
-                // while the deck stays open, and the spoken label and tooltip
-                // that repeat it move with it.
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    let freshness = ProxyRoleCopy.hubFreshness(hub, now: context.date)
-                    Button {
-                        header.open(with: WorkspaceBrowserOpener())
-                    } label: {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 4) {
-                                label
-                                if let freshness {
-                                    Text(freshness)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-                            }
+        if let link {
+            // The footer freshness line's timeline: the age keeps moving
+            // while the deck stays open, and the spoken label and tooltip
+            // that repeat it move with it.
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                let freshness = UsagePage.freshness(link.hub, now: context.date)
+                Button {
+                    link.open(with: WorkspaceBrowserOpener())
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
                             label
+                            if let freshness {
+                                Text(freshness)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
                         }
-                        .contentShape(Rectangle())
+                        label
                     }
-                    .buttonStyle(.plain)
-                    .help(ProxyRoleCopy.remotePoolLinkTooltip(page: page, freshness: freshness))
-                    .accessibilityLabel(ProxyRoleCopy.remotePoolLinkAccessibilityLabel(freshness: freshness))
-                    .accessibilityHint(ProxyRoleCopy.opensUsagePageHint)
+                    .contentShape(Rectangle())
                 }
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.primary.opacity(isHovered ? 0.1 : 0))
-                        .padding(.horizontal, -4)
-                        .padding(.vertical, -2)
-                )
-                .onHover { inside in
-                    guard inside != isHovered else { return }
-                    isHovered = inside
-                    if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                }
-                // Keeps the cursor stack balanced if the link goes away
-                // under the pointer.
-                .onDisappear {
-                    if isHovered {
-                        isHovered = false
-                        NSCursor.pop()
-                    }
+                .buttonStyle(.plain)
+                .help(UsagePage.tooltip(page: link.page, freshness: freshness))
+                .accessibilityLabel(UsagePage.accessibilityLabel(freshness: freshness))
+                .accessibilityHint(UsagePage.openHint)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(isHovered ? 0.1 : 0))
+                    .padding(.horizontal, -4)
+                    .padding(.vertical, -2)
+            )
+            .onHover { inside in
+                guard inside != isHovered else { return }
+                isHovered = inside
+                if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            }
+            // Keeps the cursor stack balanced if the link goes away
+            // under the pointer.
+            .onDisappear {
+                if isHovered {
+                    isHovered = false
+                    NSCursor.pop()
                 }
             }
         }
     }
 
     private var label: some View {
-        Text(ProxyRoleCopy.remotePoolLabel)
+        Text(UsagePage.label)
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .fixedSize()
-    }
-}
-
-/// CLIProxyAPI routing weight beside the account title: a small branch
-/// glyph + digit at the tier scale, secondary throughout — ambient context
-/// (which accounts the proxy currently favors), never a headline. The
-/// tooltip explains the number; the glyph is routing, not health, so it
-/// never uses severity color. Weight 0 renders too: "the proxy has parked
-/// this account" is exactly the fact worth seeing.
-struct ProxyWeightBadge: View {
-    let presentation: DeckAccountRow.ProxyWeightPresentation
-
-    private var tooltip: String {
-        // Issue #279: the pool has this machine but not this account — the
-        // quiet fact, stated; the join affordance lives in Settings.
-        if presentation.absentFromPool {
-            return ProxyPool.notInPoolTooltip
-        }
-        return "Proxy routing weight \(presentation.weight) — "
-            + "rebalanced every few minutes from remaining quota"
-    }
-
-    var body: some View {
-        HStack(spacing: 2) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 8.5))
-            // Issue #279: the absent state is glyph-only — a number would
-            // claim a routing weight that doesn't exist.
-            if !presentation.absentFromPool {
-                Text("\(presentation.weight)")
-                    .font(DeckType.tier)
-                    .monospacedDigit()
-            }
-        }
-        .foregroundStyle(presentation.absentFromPool ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
-        .help(tooltip)
-        .accessibilityLabel(
-            presentation.absentFromPool
-                ? ProxyPool.notInPoolTooltip
-                : "Proxy routing weight \(presentation.weight)"
-        )
     }
 }
 
@@ -3649,87 +3168,6 @@ struct DuplicateTokenMarkerView: View {
                     WarningExplanationView(explanation: explanation)
                 }
             }
-    }
-}
-
-/// Issue #542 — the deck card's proxy-credential indicator. Two live
-/// incidents made the case: a repair running with nothing naming its account
-/// (2026-08-19), and a credential the proxy killed before any request could
-/// fail, which left the card reading "100% left · ⑂ 0" with no reason
-/// (2026-09-17). The `key.slash` glyph is the one the Settings row already
-/// uses, and the verdict behind it is the SAME presentation both other
-/// surfaces read.
-///
-/// Built on the `DuplicateTokenMarkerView` idiom, including its hard-won
-/// rule: NOT a Button. The marker sits inside the card's expand/collapse
-/// Button, and nested SwiftUI Buttons are unsupported — a tap gesture on the
-/// deepest view is the supported shape of "clickable region inside a
-/// clickable row".
-struct ProxyCredentialMarkerView: View {
-    let account: DeckAccount
-    let presentation: ProxyReloginRowPresentation
-    var isExplaining: Binding<Bool>
-    let onFix: () -> Void
-
-    /// Whether the repair is armed. The popover offers its one button on
-    /// exactly this condition — the Settings row's gate, so neither surface
-    /// can show a fix the other hides (#515/#516).
-    private var isArmed: Bool {
-        guard case .action(let prominent) = presentation.display else { return false }
-        return prominent
-    }
-
-    var body: some View {
-        marker
-            // The glyph alone is a ~10 pt target; pad the hit area so clicks
-            // land. 15 pt matches the title row's text height, so the row's
-            // vertical rhythm is unchanged — the card must not grow.
-            .frame(width: 15, height: 15)
-            .contentShape(Rectangle())
-            .onTapGesture { isExplaining.wrappedValue.toggle() }
-            .help(presentation.credentialText ?? ProxyRelogin.indicatorLead(for: account))
-            .accessibilityLabel(ProxyRelogin.indicatorAccessibilityLabel(
-                for: account,
-                presentation: presentation
-            ))
-            .accessibilityAction { isExplaining.wrappedValue.toggle() }
-            .popover(isPresented: isExplaining, arrowEdge: .bottom) {
-                let explanation = DeckWarningExplanation.proxyCredential(
-                    for: account,
-                    presentation: presentation
-                )
-                if isArmed {
-                    SignInExplanationView(
-                        explanation: explanation,
-                        actionTitle: ProxyRelogin.actionTitle,
-                        actionHelp: ProxyRelogin.confirmation(label: account.label),
-                        actionAccessibilityLabel: "Fix the proxy sign-in for \(account.label)",
-                        onSignInAgain: onFix
-                    )
-                } else {
-                    // Nothing to arm — a repair already running, a settled
-                    // outcome, or one the proxy says it cannot start. The
-                    // explanation body already carries that sentence, so the
-                    // popover explains instead of offering a dead control.
-                    WarningExplanationView(explanation: explanation)
-                }
-            }
-    }
-
-    @ViewBuilder
-    private var marker: some View {
-        if presentation.display.isRunning {
-            // A sign-in is in flight for this member: the slot shows that it
-            // is working, and the running sentence (which names the account
-            // and provider since #542) stays in the popover.
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.6)
-        } else {
-            Image(systemName: "key.slash")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(severityColor(.warning))
-        }
     }
 }
 

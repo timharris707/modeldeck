@@ -2273,31 +2273,6 @@ struct DeckChangeTrackerTests {
     }
 }
 
-@Suite("Proxy weight badge")
-struct ProxyWeightPresentationTests {
-    private func row(weight: Int? = nil) -> DeckAccountRow {
-        DeckAccountRow(
-            account: DeckAccount(id: "a1", provider: "codex", label: "Studio", proxyWeight: weight),
-            provider: .codex, windows: [], isActive: false
-        )
-    }
-
-    @Test func theBadgeShowsTheWeightAndZeroIsAValue() {
-        #expect(row(weight: 5).proxyWeightPresentation?.weight == 5)
-        // Weight 0 means "the proxy parked the whole account" (#220).
-        #expect(row(weight: 0).proxyWeightPresentation?.weight == 0)
-        #expect(row().proxyWeightPresentation == nil)
-    }
-
-    @Test func theRowLabelSpeaksTheWeightBecauseItSuppressesTheBadge() {
-        // CodeRabbit (PR #273): the row's explicit parent label suppresses
-        // the badge's own element (#65/#113 pattern) — folding the weight in
-        // here is the only way VoiceOver ever hears it.
-        #expect(row(weight: 8).accessibilityLabel(showsIdentity: false).contains("proxy routing weight 8"))
-        #expect(!row().accessibilityLabel(showsIdentity: false).contains("weight"))
-    }
-}
-
 // MARK: - Lead-window picker (issue #746, Tim 2026-10-08)
 
 /// Which window a Claude card leads with: a deck-wide choice (Settings →

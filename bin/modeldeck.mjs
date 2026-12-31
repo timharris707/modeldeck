@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
@@ -8,12 +8,10 @@ import { addAccount, runInTerminal, signin } from '../src/signin-cli.mjs';
 import { resolveMutationToken } from '../src/token.mjs';
 import { configLintFailureFindings, evaluateConfigLint, renderConfigLintTable } from '../src/config-linter.mjs';
 import { collectConfigLintSnapshot, configLintSnapshotOptions } from '../src/config-linter-snapshot.mjs';
-import { LEGACY_CLIENT_KEY_SERVICE, assertClientKeyService, readClientKey } from '../src/client-key-helper.mjs';
 import {
   DB_PATH, PROJECTS_ROOT, CLAUDE_PATH, CLAUDE_PROFILES_DIR, CLAUDE_ACTIVE_LINK,
   CLAUDE_SHELL_ENV_FILE, CLAUDE_STATUSLINE_DIR, CODEX_PATH, CODEX_ACTIVE_LINK, CODEX_PROFILES_DIR,
-  CLIPROXY_AUTH_DIR, CLIPROXY_BASE_URL, CLIPROXY_CONFIG_DIR, CLIPROXY_MANAGEMENT_KEY_PATH,
-  DATA_DIR, HOST, LAUNCHCTL_PATH, PORT, ZSHENV_PATH,
+  CLIPROXY_BASE_URL, DATA_DIR, HOST, LAUNCHCTL_PATH, PORT, ZSHENV_PATH,
 } from '../src/paths.mjs';
 
 function usage() {
@@ -72,10 +70,7 @@ if (command === 'serve') {
         codexPath: CODEX_PATH,
         codexActiveLink: CODEX_ACTIVE_LINK,
         codexProfilesDir: CODEX_PROFILES_DIR,
-        cliproxyAuthDir: CLIPROXY_AUTH_DIR,
-        cliproxyConfigDir: CLIPROXY_CONFIG_DIR,
         cliproxyBaseUrl: CLIPROXY_BASE_URL,
-        cliproxyManagementKeyPath: CLIPROXY_MANAGEMENT_KEY_PATH,
         dataDir: DATA_DIR,
         dbPath: DB_PATH,
         zshenvPath: ZSHENV_PATH,
@@ -197,35 +192,12 @@ if (command === 'serve') {
       if (dryRun) console.log(spec.preview);
       else {
         const env = { ...process.env, ...spec.env };
-        // The MAPPED account decides the credential, not the shell this
-        // command runs from (adversarial review of #278, blocker 1).
-        if (spec.credential === 'cliproxy-pointer') {
-          // Pointer resolved at spawn, value never printed or persisted.
-          // An empty/missing Keychain item exports nothing — an empty
-          // ANTHROPIC_API_KEY would override the profile's stored OAuth —
-          // and a managed key inherited from the launching shell is
-          // cleared rather than left stale.
-          // Issue #522: the profile's OWN item, named by the spec, so the
-          // launcher and the preview it prints can never fetch different
-          // keys. Validated here too — this is a command argument.
-          const keychainService = assertClientKeyService(spec.keychainService || LEGACY_CLIENT_KEY_SERVICE);
-          // #808: the Keychain on macOS, the owner-only key file elsewhere.
-          const key = readClientKey(keychainService, { execFileSync });
-          if (key) {
-            env.ANTHROPIC_API_KEY = key;
-            env.MODELDECK_MANAGED_ANTHROPIC_API_KEY = '1';
-          } else if (env.MODELDECK_MANAGED_ANTHROPIC_API_KEY === '1') {
-            delete env.ANTHROPIC_API_KEY;
-            delete env.MODELDECK_MANAGED_ANTHROPIC_API_KEY;
-          }
-        } else if (spec.credential === 'clear-managed') {
-          // Direct account: ModelDeck's own proxy key must not ride along
-          // from a proxied shell. Guarded on the marker so a key the user
-          // exported for their own tooling is never touched.
-          if (env.MODELDECK_MANAGED_ANTHROPIC_API_KEY === '1') {
-            delete env.ANTHROPIC_API_KEY;
-            delete env.MODELDECK_MANAGED_ANTHROPIC_API_KEY;
-          }
+        // A shell opened under an older ModelDeck can carry its proxy key,
+        // which would override the profile's own sign-in (#278 review). A key
+        // the user exported for their own tooling has no marker and stays.
+        if (spec.provider === 'claude' && env.MODELDECK_MANAGED_ANTHROPIC_API_KEY === '1') {
+          delete env.ANTHROPIC_API_KEY;
+          delete env.MODELDECK_MANAGED_ANTHROPIC_API_KEY;
         }
         const child = spawn(spec.command, spec.args, {
           cwd: spec.cwd,

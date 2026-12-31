@@ -20,10 +20,8 @@ struct SettingsWindowView: View {
     /// Issue #176: per-account "Renew now" flow for expired-idle Claude
     /// accounts (same shared instance the deck popover observes).
     @ObservedObject var renewModel: AccountRenewModel
-    /// Issue #279: per-account proxy pool membership + session routing.
+    /// "Connect directly" for a Claude subscription that still points at a proxy.
     @ObservedObject var proxyPoolModel: ProxyPoolModel
-    /// Issue #396: the in-app fix for an expired pool credential.
-    @ObservedObject var proxyReloginModel: ProxyReloginModel
     /// Issue #280: the seeded pill's on-demand Verify.
     @ObservedObject var identityVerifyModel: IdentityVerifyModel
     @ObservedObject var updateModel: ToolUpdateModel
@@ -37,9 +35,6 @@ struct SettingsWindowView: View {
     @ObservedObject var appUpdateInstallModel: AppUpdateInstallModel
     /// Issue #96: bundled background-service status + legacy takeover.
     @ObservedObject var daemonSetupModel: DaemonSetupModel
-    /// Issue #422: the recorded managed-proxy choice, and Stop Managing.
-    @ObservedObject var proxyOnboardingModel: ManagedProxyOnboardingModel
-    @ObservedObject var managedProxyModel: ManagedProxyModel
     /// Shared launch-at-login state; the SMAppService status read lives in
     /// the model's load(), not in any view-struct initializer.
     @ObservedObject var launchAtLoginModel: LaunchAtLoginModel
@@ -60,8 +55,6 @@ struct SettingsWindowView: View {
                 signInModel: signInModel,
                 renewModel: renewModel,
                 proxyPoolModel: proxyPoolModel,
-                managedProxyModel: managedProxyModel,
-                proxyReloginModel: proxyReloginModel,
                 identityVerifyModel: identityVerifyModel
             )
             .tabItem { Label("Subscriptions", systemImage: "person.2") }
@@ -78,8 +71,6 @@ struct SettingsWindowView: View {
                 appUpdateAutoChecker: appUpdateAutoChecker,
                 appUpdateInstallModel: appUpdateInstallModel,
                 daemonSetupModel: daemonSetupModel,
-                proxyOnboardingModel: proxyOnboardingModel,
-                managedProxyModel: managedProxyModel,
                 launchAtLoginModel: launchAtLoginModel,
                 sharedScopeModel: sharedScopeModel
             )
@@ -113,23 +104,18 @@ struct AccountsSettingsPane: View {
     @ObservedObject var signInModel: AccountSignInModel
     /// Issue #176: "Renew now" for expired-idle Claude rows.
     @ObservedObject var renewModel: AccountRenewModel
-    /// Issue #279: the quiet per-row proxy line (pool membership + session
-    /// routing). Renders nothing at all on a machine without the proxy.
+    /// The quiet line of a Claude row that still points at a proxy, with
+    /// "Connect directly". Renders nothing on every other row.
     @ObservedObject var proxyPoolModel: ProxyPoolModel
-    @ObservedObject var managedProxyModel: ManagedProxyModel
-    /// Issue #396: the in-app fix for an expired pool credential — the
-    /// remedy that used to require a hand-run terminal login.
-    @ObservedObject var proxyReloginModel: ProxyReloginModel
     /// Issue #280: Verify beside the seeded pill.
     @ObservedObject var identityVerifyModel: IdentityVerifyModel
 
     @State private var editingAccount: DeckAccount?
     @State private var removalCandidate: DeckAccount?
     @State private var isAddingAccount = false
-    /// Issue #279 (Tim: "ask each time rather than make it automatic"):
-    /// every proxy action passes through a confirmation naming exactly what
-    /// will happen. Nil = no dialog up.
-    @State private var proxyConfirmation: ProxyPoolConfirmation?
+    /// The subscription "Connect directly" waits to be confirmed for (Tim: "ask
+    /// each time rather than make it automatic"). Nil = no dialog up.
+    @State private var connectDirectlyCandidate: DeckAccount?
 
     private var sections: [AccountsRosterSection] {
         guard let state = statusModel.deckState else { return [] }
@@ -243,41 +229,26 @@ struct AccountsSettingsPane: View {
         } message: {
             Text("Removes only ModelDeck's reference to this subscription. Provider credentials and sign-ins are never touched.")
         }
-        // Issue #279: EVERY proxy action confirms first (Tim: "ask each
-        // time rather than make it automatic"), in one plain sentence. The
-        // join's sentence names the browser sign-in explicitly, because a
-        // browser window opening is the surprising part.
+        // The dialog says in one plain sentence what will happen.
         .confirmationDialog(
-            proxyConfirmation?.title ?? "",
+            "Connect \(connectDirectlyCandidate?.label ?? "subscription") directly?",
             isPresented: Binding(
-                get: { proxyConfirmation != nil },
-                set: { if !$0 { proxyConfirmation = nil } }
+                get: { connectDirectlyCandidate != nil },
+                set: { if !$0 { connectDirectlyCandidate = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let confirmation = proxyConfirmation {
-                Button(confirmation.confirmTitle) {
-                    run(confirmation)
-                    proxyConfirmation = nil
+            Button("Connect Directly") {
+                if let account = connectDirectlyCandidate {
+                    Task { await proxyPoolModel.connectDirectly(account: account) }
                 }
-                Button("Cancel", role: .cancel) { proxyConfirmation = nil }
+                connectDirectlyCandidate = nil
             }
+            Button("Cancel", role: .cancel) { connectDirectlyCandidate = nil }
         } message: {
-            Text(proxyConfirmation?.message ?? "")
+            Text(ProxyPool.connectDirectlyConfirmation(label: connectDirectlyCandidate?.label ?? "subscription"))
         }
         .task { await statusModel.refresh() }
-    }
-
-    /// Issue #279: the confirmed action, dispatched to the shared model.
-    private func run(_ confirmation: ProxyPoolConfirmation) {
-        switch confirmation.action {
-        case .join:
-            proxyPoolModel.beginJoin(account: confirmation.account)
-        case .connectDirectly:
-            Task { await proxyPoolModel.connectDirectly(account: confirmation.account) }
-        case .fixSignIn:
-            proxyReloginModel.begin(account: confirmation.account)
-        }
     }
 
     @ViewBuilder
@@ -327,31 +298,11 @@ struct AccountsSettingsPane: View {
             onSetStatusline: { enabled in
                 Task { await accountsModel.setStatuslineCapture(account: account, enabled: enabled) }
             },
-            // Issue #279: nil on a machine without the proxy — no line, no
-            // menu item, nothing (the #149/#174 discipline). Every action
-            // routes through the confirmation, never straight to the daemon.
-            proxy: proxyPoolModel.presentation(
-                for: account,
-                role: state?.proxyRole ?? .host,
-                proxyNotNeeded: managedProxyModel.phase == .notNeeded
-            ),
-            onProxyJoin: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .join) },
-            onConnectDirectly: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .connectDirectly) },
-            onProxyCancelJoin: { proxyPoolModel.cancelJoinWait(accountID: account.id) },
+            // Nil unless this row still points at a proxy: no line at all. The
+            // button asks first, never straight to the daemon.
+            proxy: proxyPoolModel.presentation(for: account),
+            onConnectDirectly: { connectDirectlyCandidate = account },
             onDismissProxyOutcome: { proxyPoolModel.dismissOutcome(accountID: account.id) },
-            // Issue #396: the in-app repair. Nil on a machine without the
-            // proxy or on a daemon that does not report it — same discipline.
-            // Issue #515: the deck's own routed-failure streak rides along, so
-            // a member serving nothing but 401s promotes its repair here even
-            // while the recorded credential still reads healthy. The deck
-            // banner reads this same derivation.
-            relogin: proxyReloginModel.presentation(
-                for: account,
-                routedFailures: ProxyRelogin.routedFailures(for: account, in: state)
-            ),
-            onProxyFixSignIn: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .fixSignIn) },
-            onProxyCancelRelogin: { proxyReloginModel.cancel(account: account) },
-            onDismissReloginOutcome: { proxyReloginModel.dismissOutcome(accountID: account.id) },
             // Issue #280: nil unless the account is seeded (or an attempt
             // is still unanswered) — the button lives and dies with the pill.
             verify: identityVerifyModel.presentation(for: account),
@@ -394,44 +345,6 @@ struct AccountsSettingsPane: View {
               let state = statusModel.deckState
         else { return .unknown }
         return state.activationState(for: provider)
-    }
-}
-
-/// Issue #279: one pending proxy confirmation — which account, which of the
-/// three actions, and the plain sentence Core wrote for it. A value type so
-/// the dialog can never drift out of sync with the row it came from.
-struct ProxyPoolConfirmation: Identifiable {
-    enum Action { case join, connectDirectly, fixSignIn }
-
-    let account: DeckAccount
-    let action: Action
-
-    var id: String { "\(account.id)-\(action)" }
-
-    var title: String {
-        switch action {
-        case .join: return "Add \(account.label) to the proxy pool?"
-        case .connectDirectly: return "Connect \(account.label) directly?"
-        case .fixSignIn: return "Fix the proxy sign-in for \(account.label)?"
-        }
-    }
-
-    var confirmTitle: String {
-        switch action {
-        case .join: return "Add to Pool"
-        case .connectDirectly: return "Connect Directly"
-        case .fixSignIn: return "Open Sign-in"
-        }
-    }
-
-    /// Product copy lives in Core, tested — these are the sentences Tim's
-    /// "ask each time" rule makes load-bearing, not view scratch.
-    var message: String {
-        switch action {
-        case .join: return ProxyPool.joinConfirmation(label: account.label)
-        case .connectDirectly: return ProxyPool.connectDirectlyConfirmation(label: account.label)
-        case .fixSignIn: return ProxyRelogin.confirmation(label: account.label)
-        }
     }
 }
 
@@ -673,20 +586,10 @@ struct AccountRosterRow: View {
     var isRosterMutationInFlight: Bool = false
     /// Enables (true) or disables (false) statusline capture for this profile.
     var onSetStatusline: ((Bool) -> Void)?
-    /// Issue #279: this row's proxy line. Nil renders NOTHING
-    /// — no line, no menu item — which is exactly what a machine without the
-    /// proxy (and an old daemon) must show.
+    /// Why this row still points at a proxy. Nil renders NOTHING.
     var proxy: ProxyPoolRowPresentation?
-    var onProxyJoin: (() -> Void)?
     var onConnectDirectly: (() -> Void)?
-    var onProxyCancelJoin: (() -> Void)?
     var onDismissProxyOutcome: (() -> Void)?
-    /// Issue #396: this row's in-app credential repair. Nil renders NOTHING
-    /// — the same discipline as `proxy` above.
-    var relogin: ProxyReloginRowPresentation?
-    var onProxyFixSignIn: (() -> Void)?
-    var onProxyCancelRelogin: (() -> Void)?
-    var onDismissReloginOutcome: (() -> Void)?
     /// Issue #280: the seeded pill's Verify affordance. Nil renders nothing.
     var verify: IdentityVerifyPresentation?
     var onVerifyIdentity: (() -> Void)?
@@ -793,14 +696,9 @@ struct AccountRosterRow: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            // Issue #279: the quiet proxy line, under the identity line and
-            // in the same muted voice. The DECK stays calm — this surface
-            // is Settings → Accounts, where managing an account is the job.
+            // The quiet proxy line, under the identity line and in the same
+            // muted voice.
             proxyLine
-            // Issue #396: the repair line, directly under the pool line it
-            // is about. It appears only when there is something to say — a
-            // broken credential, a flow in progress, or its outcome.
-            reloginLine
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
@@ -899,26 +797,6 @@ struct AccountRosterRow: View {
                 ? StatuslineCaptureControl.installedHelp
                 : StatuslineCaptureControl.enableHelp)
         }
-        // Issue #396: the repair stays reachable even for a member the proxy
-        // still believes in — the row only PROMOTES it to a visible button
-        // when the credential is actually broken. A user who knows a sign-in
-        // is stale should never have to break it first to fix it.
-        if let relogin, let onProxyFixSignIn {
-            switch relogin.display {
-            case .action:
-                Divider()
-                Button(ProxyRelogin.menuTitle, action: onProxyFixSignIn)
-                    .disabled(isBusy)
-                    .help(ProxyRelogin.confirmation(label: account.label))
-            case .unavailable(let reason):
-                Divider()
-                Button(ProxyRelogin.menuTitle) {}
-                    .disabled(true)
-                    .help(reason)
-            default:
-                EmptyView()
-            }
-        }
         Button("Remove…", role: .destructive, action: onRemove)
             .disabled(isBusy)
     }
@@ -972,9 +850,9 @@ struct AccountRosterRow: View {
         }
     }
 
-    /// Issue #279: "In pool" and, when the account has earned one,
-    /// exactly ONE quiet action beside it. The trailing slot follows the
-    /// #199 precedence tested in Core: progress → unread outcome → action.
+    /// Why this row still points at a proxy and, where that can work, "Connect
+    /// directly" beside it. The trailing slot follows the #199 precedence
+    /// tested in Core: progress → unread outcome → action.
     @ViewBuilder
     private var proxyLine: some View {
         if let proxy {
@@ -986,23 +864,11 @@ struct AccountRosterRow: View {
                     Text(proxy.statusText)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        // With nothing beside it, a sentence that names a
-                        // setting to take out has to be readable in full.
-                        .lineLimit(proxy.display == .quiet ? nil : 1)
+                        // Wraps: a sentence that names a setting to take out,
+                        // or what is broken, has to be readable in full.
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 switch proxy.display {
-                case .joinWaiting:
-                    ProgressView().controlSize(.small)
-                    Text(ProxyPool.joinWaitingText)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    if let onProxyCancelJoin {
-                        Button("Stop waiting", action: onProxyCancelJoin)
-                            .controlSize(.small)
-                            .help(ProxyPool.joinWaitStopTooltip)
-                            .accessibilityLabel("Stop waiting for \(account.label) sign-in")
-                    }
                 case .connectingDirectly:
                     ProgressView().controlSize(.small)
                     Text(ProxyPool.connectingDirectlyText)
@@ -1012,17 +878,7 @@ struct AccountRosterRow: View {
                     proxyOutcome(text, isFailure: false)
                 case .error(let text):
                     proxyOutcome(text, isFailure: true)
-                case .action(.join):
-                    if let onProxyJoin {
-                        Button("Add to proxy pool…", action: onProxyJoin)
-                            .controlSize(.small)
-                            .disabled(isBusy)
-                            .help("Signs this subscription in to the local proxy so it can serve "
-                                + "pooled traffic. A browser sign-in opens; nothing changes until "
-                                + "it completes.")
-                            .accessibilityLabel("Add \(account.label) to the proxy pool")
-                    }
-                case .action(.connectDirectly):
+                case .connectDirectly:
                     if let onConnectDirectly {
                         Button("Connect directly…", action: onConnectDirectly)
                             .controlSize(.small)
@@ -1039,108 +895,7 @@ struct AccountRosterRow: View {
         }
     }
 
-    /// Issue #396: the in-app fix for an expired pool credential. Minimal by
-    /// design — a broken credential says so and offers ONE button, and every
-    /// calmer state (a healthy member, a repair that is merely available)
-    /// keeps the affordance in the ⋯ menu instead of adding a second control
-    /// to a quiet row.
-    @ViewBuilder
-    private var reloginLine: some View {
-        if let relogin, reloginLineIsVisible(relogin) {
-            HStack(spacing: 6) {
-                Image(systemName: "key.slash")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.tertiary)
-                if let credentialText = relogin.credentialText {
-                    Text(credentialText)
-                        .font(.system(size: 10))
-                        // Issue #515: the presentation already decided this on
-                        // BOTH measures (recorded credential, routed-failure
-                        // streak) — the row must not re-derive it and reach a
-                        // calmer conclusion than the deck's banner.
-                        .foregroundStyle(relogin.credentialIsBroken ? .orange : .secondary)
-                        .lineLimit(1)
-                        .help(reloginCredentialHelp(relogin, base: credentialText))
-                }
-                switch relogin.display {
-                case .running(let text, let canCancel):
-                    ProgressView().controlSize(.small)
-                    Text(text)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    if canCancel, let onProxyCancelRelogin {
-                        Button("Stop", action: onProxyCancelRelogin)
-                            .controlSize(.small)
-                            .help(ProxyRelogin.cancelTooltip)
-                            .accessibilityLabel("Stop the proxy sign-in for \(account.label)")
-                    }
-                case .note(let text):
-                    reloginOutcome(text, isFailure: false)
-                case .error(let text):
-                    reloginOutcome(text, isFailure: true)
-                case .action(let prominent):
-                    if prominent, let onProxyFixSignIn {
-                        Button(ProxyRelogin.actionTitle, action: onProxyFixSignIn)
-                            .controlSize(.small)
-                            .disabled(isBusy)
-                            .help(ProxyRelogin.confirmation(label: account.label))
-                            .accessibilityLabel("Fix the proxy sign-in for \(account.label)")
-                    }
-                case .unavailable, .quiet:
-                    EmptyView()
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 1)
-        }
-    }
-
-    /// CodeRabbit (PR #435): an unavailable repair otherwise explains itself
-    /// only in the disabled ⋯ menu item — the credential line's tooltip also
-    /// carries the reason, so the broken row explains itself in place.
-    private func reloginCredentialHelp(
-        _ relogin: ProxyReloginRowPresentation,
-        base: String
-    ) -> String {
-        guard case .unavailable(let reason) = relogin.display else { return base }
-        return base + "\n" + reason
-    }
-
-    /// The line earns its space only when it carries news: a non-ok
-    /// credential, a flow in progress, or an outcome to read.
-    private func reloginLineIsVisible(_ relogin: ProxyReloginRowPresentation) -> Bool {
-        switch relogin.display {
-        case .running, .note, .error: return true
-        case .action(let prominent): return prominent || relogin.credentialText != nil
-        case .unavailable, .quiet: return relogin.credentialText != nil
-        }
-    }
-
-    /// A settled repair outcome — held until dismissed, like every other
-    /// click answer in this row (#199).
-    @ViewBuilder
-    private func reloginOutcome(_ text: String, isFailure: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: isFailure ? "exclamationmark.triangle" : "checkmark.circle")
-                .font(.system(size: 9, weight: .semibold))
-            Text(text)
-                .font(.system(size: 10))
-                .lineLimit(2)
-                .help(text)
-            if let onDismissReloginOutcome {
-                Button(action: onDismissReloginOutcome) {
-                    Image(systemName: "xmark").font(.system(size: 8))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("Dismiss proxy sign-in result for \(account.label)")
-            }
-        }
-        .font(.system(size: 10))
-        .foregroundStyle(isFailure ? Color.orange : Color.secondary)
-    }
-
-    /// A settled join/routing outcome — the daemon's sentence verbatim, held
+    /// A settled "Connect directly" outcome — the daemon's sentence verbatim, held
     /// until dismissed (the #199 rule: a click's answer lands at the click
     /// site, not only in a state refresh).
     @ViewBuilder
@@ -1522,10 +1277,6 @@ struct GeneralSettingsPane: View {
     /// Issue #96: bundled background-service status + the only home of the
     /// legacy-LaunchAgent takeover action.
     @ObservedObject var daemonSetupModel: DaemonSetupModel
-    /// Issue #422: the managed-proxy choice, and the "stop managing"
-    /// rollback with its restore steps.
-    @ObservedObject var proxyOnboardingModel: ManagedProxyOnboardingModel
-    @ObservedObject var managedProxyModel: ManagedProxyModel
     /// Shared with the popover gear menu — one status read at load(), one
     /// published value behind both toggles.
     @ObservedObject var launchAtLoginModel: LaunchAtLoginModel
@@ -1563,8 +1314,6 @@ struct GeneralSettingsPane: View {
             return "Nothing hides until you hide a subscription."
         case .byRemaining:
             return deckModel.byRemainingCaption
-        case .byZeroWeightings:
-            return "Subscriptions whose row shows routing weight 0 hide automatically. Claude has no weights, so it never hides this way. The right-click Hide line is off in this mode."
         }
     }
 
@@ -1715,14 +1464,14 @@ struct GeneralSettingsPane: View {
             }
 
             // Issue #319 (Tim, 2026-08-08): the Hide/Show system — a master
-            // switch (default ON) over three mutually exclusive modes. Same
+            // switch (default ON) over two mutually exclusive modes. Same
             // state as the deck footer's eye toggle (one flag, two
             // surfaces). Everything here is display-only: hidden accounts
-            // keep routing, refreshing, and feeding the menu bar, and the
-            // deck's counts keep stating roster totals.
+            // keep refreshing and feeding the menu bar, and the deck's counts
+            // keep stating roster totals.
             Section("Hide/Show Subscriptions") {
                 Toggle("Hide subscriptions from the deck", isOn: $deckModel.hideShowEnabled)
-                    .help("The master switch for hiding — the deck footer's eye toggles the same thing. Display only: hidden subscriptions still count for routing, health, and the menu bar.")
+                    .help("The master switch for hiding. The deck footer's eye toggles the same thing. Display only: hidden subscriptions still count for health and the menu bar.")
                 Picker("Mode", selection: $deckModel.hideMode) {
                     ForEach(DeckPopoverModel.DeckHideMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
@@ -1731,20 +1480,11 @@ struct GeneralSettingsPane: View {
                 .pickerStyle(.radioGroup)
                 .disabled(!deckModel.hideShowEnabled)
                 // Issue #321 decision 4 (Settings parity): a static caption
-                // for the By-account gesture, copy verbatim per the grilling
-                // record. Rendered exactly while the right-click Hide line
-                // is enabled (By account and By remaining) — the SAME
-                // `contextMenuHideShowEnabled` condition the deck's context
-                // menu keys on, referenced not duplicated. In By zero
-                // weightings the gesture is off, and an instruction sitting
-                // beside the dynamic caption's "the right-click Hide line
-                // is off in this mode" would contradict it (PR #322
-                // adversarial review, minor finding).
-                if deckModel.contextMenuHideShowEnabled {
-                    Text("Right-click a subscription on the deck to hide it.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                // for the right-click gesture, copy verbatim per the grilling
+                // record.
+                Text("Right-click a subscription on the deck to hide it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if deckModel.hideMode == .byRemaining {
                     // Issue #330 Variant A: each criterion owns its dropdown
                     // and a trailing mini switch. Turning one off leaves its
@@ -2047,25 +1787,6 @@ struct GeneralSettingsPane: View {
             // LaunchAgent install exists this section is the ONLY place the
             // takeover can be triggered (explicit, confirmed action).
             BackgroundServiceSection(model: daemonSetupModel)
-
-            // Issue #422: the only home of the rollback that prints the
-            // user's own launchd restore steps. Decision 0047: and of the
-            // old Claude sign-ins.
-            ManagedProxySection(
-                model: proxyOnboardingModel,
-                proxyModel: managedProxyModel,
-                facts: statusModel.deckState?.managedProxy,
-                onSigninsChanged: { await statusModel.refresh() }
-            )
-
-            // Issue #524: whether receipts can name the profile that spent a
-            // request, plus the consented config-write flow when one is in
-            // progress. Both inputs are nil until the per-profile key path has
-            // an owner in the app, and the surface is silent until then by
-            // decision (ClientKeyAttributionSurface) rather than by accident —
-            // a permanent row about a feature nothing can reach yet is the
-            // nagging #445 ruled out.
-            ClientKeyAttributionSection(wiring: nil, consentModel: nil)
 
             Section {
                 Toggle("Launch at login", isOn: Binding(

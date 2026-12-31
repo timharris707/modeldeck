@@ -1,10 +1,7 @@
-import fs from 'node:fs';
-import pinnedPriceSnapshot from '../data/litellm-prices-2026-08-11.json' with { type: 'json' };
 import { evaluateWorstCapacity } from './capacity.mjs';
 import { tagSessionsWithLaneRuns } from './lane-manifest.mjs';
 import { apportionMeasuredTotal, CLAUDE_POOL_ID, MIN_FIT_QUALITY } from './usage-estimate.mjs';
 
-const PRICE_LABEL = '* if billed at full API rate';
 const TOKEN_CLASSES = ['inputUncached', 'inputCacheRead', 'inputCacheWrite', 'outputTotal'];
 const ACTIVITY_BUCKETS = [
   { key: 'lane', label: 'Build lanes' },
@@ -464,79 +461,5 @@ export function activityBreakdownReport(store, { since, until, provider = null, 
     buckets: [...buckets.values()],
     sessions: rows,
     truncated: leaderboard.truncated,
-  };
-}
-
-function loadPrices(overridePath) {
-  const pinned = pinnedPriceSnapshot;
-  if (!overridePath) return { ...pinned, overridePath: null };
-  const override = JSON.parse(fs.readFileSync(overridePath, 'utf8'));
-  return {
-    ...pinned,
-    models: { ...pinned.models, ...(override.models || {}) },
-    aliases: { ...pinned.aliases, ...(override.aliases || {}) },
-    overridePath,
-  };
-}
-
-function pricedFlow(prices, model, flow) {
-  const resolved = prices.models[model] ? model : prices.aliases[model];
-  const rate = prices.models[resolved];
-  if (!rate) return { usd: 0, priced: false, via: null };
-  return {
-    usd: flow.inputUncached * rate.input + flow.inputCacheRead * rate.cacheRead
-      + flow.inputCacheWrite * rate.cacheWrite + flow.outputTotal * rate.output,
-    priced: true,
-    via: resolved === model ? null : resolved,
-  };
-}
-
-export function costReport(store, { since, until, provider = null, precision = 4, priceOverridePath = process.env.MODELDECK_PRICE_OVERRIDE_FILE } = {}) {
-  const range = rangeOf(since, until, 'usage cost');
-  if (provider != null && !['claude', 'codex'].includes(provider)) throw new Error('usage cost provider must be claude or codex');
-  const prices = loadPrices(priceOverridePath);
-  const summaries = (provider ? [provider] : ['claude', 'codex']).map((name) => ({
-    provider: name,
-    summary: store.usageSummary({ since, until, provider: name, groupBy: 'model' }),
-  }));
-  const models = summaries.flatMap(({ provider: modelProvider, summary }) => summary.groups.map((group) => {
-    const cost = pricedFlow(prices, group.model, group);
-    return { model: group.model, provider: modelProvider, tokens: group.total, ...cost };
-  }));
-  const rawTotal = models.reduce((sum, model) => sum + model.usd, 0);
-  const modelAllocation = apportionMeasuredTotal(models.map((model, index) => ({
-    id: String(index), tokenFlows: { inputUncached: model.usd },
-  })), rawTotal, null, { precision });
-  const printedModels = models.map((model, index) => ({
-    ...model,
-    units: modelAllocation.allocations[index].units,
-    usd: modelAllocation.allocations[index].value,
-    printed: modelAllocation.allocations[index].printed,
-  }));
-  const burn = store.projectBurn({ since, until, provider, limit: 200 });
-  const projectItems = burn.projects.map((project) => ({ id: project.key, tokenFlows: project.tokenFlows }));
-  if (burn.remainder) projectItems.push({ id: '__remainder', tokenFlows: burn.remainder.tokenFlows });
-  if (rawTotal > 0 && (!projectItems.length || projectItems.every((item) => flowIsZero(item.tokenFlows)))) {
-    projectItems.splice(0, projectItems.length, { id: 'unattributed', tokenFlows: { inputUncached: 1 } });
-  }
-  const allocation = apportionMeasuredTotal(projectItems, rawTotal, null, { precision });
-  return {
-    range, provider,
-    label: PRICE_LABEL,
-    measured: true,
-    source: 'request_usage provider-truth token classes',
-    pricing: { source: prices.source, snapshotDate: prices.snapshotDate, overrideFile: prices.overridePath != null },
-    totalUsd: allocation.total,
-    totalUnits: allocation.totalUnits,
-    printed: allocation.totalPrinted,
-    models: printedModels,
-    projects: allocation.allocations.map((item) => ({
-      key: item.id, units: item.units, usd: item.value, printed: item.printed,
-    })),
-    derivation: { method: 'measured-model-cost-then-project-token-share', rounding: `largest-remainder-${precision}-decimal` },
-    coverage: {
-      pricedTokens: printedModels.filter((model) => model.priced).reduce((sum, model) => sum + model.tokens, 0),
-      unpricedTokens: printedModels.filter((model) => !model.priced).reduce((sum, model) => sum + model.tokens, 0),
-    },
   };
 }

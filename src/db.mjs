@@ -157,8 +157,8 @@ export const SQLITE_RUNTIME_BUSY_TIMEOUT_MS = 5_000;
 export const OTEL_QUARANTINE_RETENTION_DAYS = 7;
 export const OTEL_QUARANTINE_MAX_ROWS = 50_000;
 export const OTEL_QUARANTINE_PRUNE_BATCH_SIZE = 500;
-export const REQUEST_USAGE_RETENTION_DAYS = 400;
-export const REQUEST_USAGE_PRUNE_BATCH_SIZE = 500;
+// Rows are kept for good. This only bounds the limit reset time a row may name.
+const REQUEST_USAGE_RETENTION_DAYS = 400;
 // Issue #701: the OTLP metric and event tables had no retention at all
 // (382k rows in five weeks on one machine). Nothing reads them yet (#342
 // scoped views out); the receipts arc's 13-month rule (charter 0033) is the
@@ -218,12 +218,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   // deliberately opt-in. The engine never infers consent from shared files
   // left behind by an earlier enable/disable cycle.
   sharedUserScopeEnabled: false,
-  // Issue #338/#388: usage-queue reads drain the proxy queue. This stays an
-  // operator-owned cutover switch: release day retires both old consumers,
-  // then enables the guarded daemon consumer in the same motion.
+  // Unused since the built-in proxy left. Still accepted and kept as stored,
+  // so going back to 1.1.31 finds it unchanged.
   usageQueueConsumerEnabled: false,
-  // Issue #784: only the pool host manages proxy state. Older installs keep
-  // today's host behavior until the operator selects a remote pool.
+  // Issue #788: 'remote' shows the usage page at poolHubUrl; 'host' does not.
   proxyRole: 'host',
   poolHubUrl: '',
   layout: 'two-column',
@@ -1575,12 +1573,10 @@ export class Store {
         updated_at TEXT NOT NULL
       );
 
-      -- Issue #520 / decision 0036 D1: the app-owned client key -> profile
-      -- mapping, keyed by SHA-256 of a ModelDeck-generated 256-bit random
-      -- key. These hashes are NOT credentials and no raw key ever lands here;
-      -- the discard-hardening invariant (a request's api_key never reaches
-      -- SQLite) is unchanged. Ingest attribution reads this table (build
-      -- item 6); this schema and its write path are build item 3.
+      -- The three client key tables were written by versions up to 1.1.31 and
+      -- are only read now (issue #520 / decision 0036 D1). This one maps the
+      -- SHA-256 of a key ModelDeck made to its profile. The hashes are not
+      -- credentials, and a request's api_key never reaches SQLite.
       CREATE TABLE IF NOT EXISTS client_key_map (
         key_sha256 TEXT PRIMARY KEY,
         profile_id TEXT NOT NULL,
@@ -1599,10 +1595,7 @@ export class Store {
         revoked_at TEXT
       );
 
-      -- The last report generation applied. The app persists a monotonic
-      -- generation and re-reports full state on every handshake; recording
-      -- what we applied is what lets a replayed or out-of-order report be
-      -- rejected instead of resurrecting a rotated key or a removed profile.
+      -- The number of the app's last key report that was applied.
       CREATE TABLE IF NOT EXISTS client_key_map_state (
         id INTEGER PRIMARY KEY CHECK(id = 1),
         generation INTEGER NOT NULL,
@@ -1614,7 +1607,7 @@ export class Store {
     `).run(now());
     this.migrateAccountProviders();
     // Take the write lock BEFORE probing the schema: two Stores opening
-    // concurrently (daemon + CLI refit) could otherwise both see the legacy
+    // concurrently (daemon + CLI) could otherwise both see the legacy
     // table, and the second would re-migrate the already-migrated table,
     // downgrading a fresh fit to 'not-assessed'.
     this.db.exec('BEGIN IMMEDIATE');
@@ -1663,8 +1656,7 @@ export class Store {
       );
       if (!estimateFitColumns.has('pool_id')) {
         // Account-grain weights are invalid for a pooled provider and cannot
-        // be promoted. Drop them during the idempotent shape migration; the
-        // recurring ingest immediately writes fresh pool-grain fits.
+        // be promoted. Drop them during the idempotent shape migration.
         this.db.exec(`
         ALTER TABLE usage_estimate_fits RENAME TO usage_estimate_fits_legacy;
         CREATE TABLE usage_estimate_fits (
@@ -1745,9 +1737,8 @@ export class Store {
   }
 
   saveAccount(input) {
-    // Decision 0035: Grok is the third provider. The enum widens here (and
-    // only here) for the quota probe — request_usage stays claude|codex until
-    // the wire/pool stage, because nothing routes Grok through the proxy yet.
+    // Decision 0035: Grok is the third provider. request_usage stays
+    // claude|codex: it never held Grok rows.
     if (!CORPUS_PROVIDERS.includes(input.provider)) throw new Error('provider must be claude, codex, or grok');
     if (!input.label?.trim()) throw new Error('account label is required');
     if (!input.profileRef?.trim()) throw new Error('profile reference is required');
@@ -2003,28 +1994,6 @@ export class Store {
     return this.db.prepare('PRAGMA freelist_count').get().freelist_count;
   }
 
-  /// Delete at most one bounded batch of request evidence strictly older than
-  /// the retention cutoff. Boundary and future clock-skew rows remain intact.
-  pruneRequestUsageBatch({ cutoff, batchSize = REQUEST_USAGE_PRUNE_BATCH_SIZE }) {
-    const cutoffMs = typeof cutoff === 'string' ? Date.parse(cutoff) : NaN;
-    if (!Number.isFinite(cutoffMs) || new Date(cutoffMs).toISOString() !== cutoff) {
-      throw new Error('request usage prune cutoff must be a canonical ISO timestamp');
-    }
-    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > REQUEST_USAGE_PRUNE_BATCH_SIZE) {
-      throw new Error(`request usage prune batchSize must be an integer from 1 to ${REQUEST_USAGE_PRUNE_BATCH_SIZE}`);
-    }
-    return this.db.prepare(`
-      DELETE FROM request_usage
-      WHERE id IN (
-        SELECT id
-        FROM request_usage INDEXED BY request_usage_observed
-        WHERE observed_at < ?
-        ORDER BY observed_at, id
-        LIMIT ?
-      )
-    `).run(cutoff, batchSize).changes;
-  }
-
   walAutoCheckpointPages() {
     return this.db.prepare('PRAGMA wal_autocheckpoint').get().wal_autocheckpoint;
   }
@@ -2227,11 +2196,6 @@ export class Store {
     }
   }
 
-  /// Read the chronologically trailing failure streak for one routed member.
-  /// Queue batches can arrive late or be replayed, so this is derived from the
-  /// durable request archive instead of trusting ingest order or process memory.
-  /// parseUsageRecord canonicalizes observed_at to UTC ISO, so indexed text
-  /// ordering is chronological here.
   // -------------------------------------------------------------------------
   // Issue #377 — per-session model state (see the session_model_state DDL).
 
@@ -2301,55 +2265,6 @@ export class Store {
     return this.db.prepare(`
       DELETE FROM session_model_state WHERE observed_at < ?
     `).run(before).changes;
-  }
-
-  requestFailureStreak({ provider, source } = {}) {
-    if (typeof source !== 'string' || !source.trim()) {
-      throw new Error('request failure streak source is required');
-    }
-    const selector = 'account_id IS NULL AND provider = ? AND source_raw = ? COLLATE NOCASE';
-    const selectorParameters = [provider, source.trim()];
-
-    const latestSuccess = this.db.prepare(`
-      SELECT observed_at, id
-      FROM request_usage
-      WHERE ${selector} AND failed = 0
-      ORDER BY observed_at DESC, id DESC
-      LIMIT 1
-    `).get(...selectorParameters);
-    const afterSuccess = latestSuccess
-      ? `AND (
-          observed_at > ?
-          OR (observed_at = ? AND id > ?)
-        )`
-      : '';
-    const afterSuccessParameters = latestSuccess
-      ? [latestSuccess.observed_at, latestSuccess.observed_at, latestSuccess.id]
-      : [];
-    const row = this.db.prepare(`
-      WITH failures AS (
-        SELECT id, observed_at, status_code
-        FROM request_usage
-        WHERE ${selector} AND failed = 1 ${afterSuccess}
-      )
-      SELECT
-        COUNT(*) AS consecutive_failures,
-        MIN(observed_at) AS first_failure_at,
-        MAX(observed_at) AS last_failure_at,
-        (
-          SELECT status_code
-          FROM failures
-          ORDER BY observed_at DESC, id DESC
-          LIMIT 1
-        ) AS latest_status_code
-      FROM failures
-    `).get(...selectorParameters, ...afterSuccessParameters);
-    return {
-      consecutiveFailures: Number(row.consecutive_failures || 0),
-      firstFailureAt: row.first_failure_at || null,
-      lastFailureAt: row.last_failure_at || null,
-      statusCode: row.latest_status_code == null ? null : Number(row.latest_status_code),
-    };
   }
 
   getIngestFileState(filePath) {
@@ -5062,22 +4977,9 @@ export class Store {
     return { ...validated, updatedAt };
   }
 
-  // --- Client key map (issue #520, design §2.1/§2.2, decision 0036 D1) ---
-
-  // The last report generation applied, 0 before any report.
-  clientKeyMapGeneration() {
-    const row = this.db.prepare('SELECT generation FROM client_key_map_state WHERE id = 1').get();
-    return row ? Number(row.generation) : 0;
-  }
-
-  clientKeyMapEntries() {
-    return this.db.prepare('SELECT * FROM client_key_map ORDER BY key_sha256').all().map((row) => ({
-      keySha256: row.key_sha256,
-      profileId: row.profile_id,
-      profileLabel: row.profile_label,
-      createdAt: row.created_at,
-    }));
-  }
+  // --- Client key map (issue #520) ---
+  // Written by versions up to 1.1.31 and only read now, so usage files read
+  // later still land on the right profile.
 
   // Resolve a hashed client key to its profile, or null. Unknown keys
   // resolve to null so attribution stays honest (design §2.2) — an unknown
@@ -5088,84 +4990,6 @@ export class Store {
     const remote = this.db.prepare('SELECT profile_label, machine FROM pool_client_keys WHERE key_sha256 = ?')
       .get(String(keySha256 || ''));
     return remote ? { profileLabel: remote.profile_label, machine: remote.machine } : null;
-  }
-
-  // Inputs are validated by the service; repeated adds never reassign or
-  // resurrect an existing hash. Only hashes and attribution reach SQLite.
-  addPoolClientKey({ keySha256, machine, profileSlug = null, profileLabel = null }, createdAt = now()) {
-    this.db.prepare(`
-      INSERT INTO pool_client_keys(key_sha256, machine, profile_slug, profile_label, created_at)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT(key_sha256) DO NOTHING
-    `).run(keySha256, machine, profileSlug, profileLabel, createdAt);
-  }
-
-  revokePoolClientKey(keySha256, revokedAt = now()) {
-    this.db.prepare('UPDATE pool_client_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE key_sha256 = ?')
-      .run(revokedAt, keySha256);
-  }
-
-  poolClientKeys() {
-    return this.db.prepare('SELECT * FROM pool_client_keys ORDER BY machine, profile_slug, key_sha256').all()
-      .map((row) => ({ keySha256: row.key_sha256, machine: row.machine,
-        profileSlug: row.profile_slug, profileLabel: row.profile_label,
-        createdAt: row.created_at, revokedAt: row.revoked_at }));
-  }
-
-  // Apply one app report as an ATOMIC FULL REPLACEMENT (design §2.1).
-  //
-  // Entries absent from the report are deleted, so a rotation or a profile
-  // removal takes effect at this report and a removed key thereafter
-  // resolves to honest NULL. The generation is checked INSIDE the same
-  // transaction that writes, so two racing reports cannot interleave into a
-  // mixed state: a report at or below the applied generation is rejected
-  // (replay, out-of-order delivery) and changes nothing.
-  //
-  // Entries are pre-validated by the caller (ModelDeckService.reportClientKeys);
-  // this method owns atomicity and the generation gate only.
-  replaceClientKeyMap({ generation, entries, maximumGenerationJump = Infinity }) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const applied = this.clientKeyMapGeneration();
-      // A report may move the ratchet forward, not teleport it (CodeRabbit,
-      // PR #529). Checked here rather than in the caller because `applied` is
-      // only authoritative inside this transaction. A refusal is not fatal:
-      // the app's resync adopts the real generation and retries from there.
-      if (generation > applied + maximumGenerationJump) {
-        this.db.exec('ROLLBACK');
-        return {
-          applied: false,
-          reason: 'generation-jump-refused',
-          generation: applied,
-          entries: this.clientKeyMapEntries().length,
-        };
-      }
-      if (!(generation > applied)) {
-        this.db.exec('ROLLBACK');
-        // Nothing was written; the caller reports the mapping as it stands.
-        return {
-          applied: false,
-          reason: 'stale-generation',
-          generation: applied,
-          entries: this.clientKeyMapEntries().length,
-        };
-      }
-      this.db.prepare('DELETE FROM client_key_map').run();
-      const insert = this.db.prepare(`
-        INSERT INTO client_key_map(key_sha256, profile_id, profile_label, created_at)
-        VALUES (?, ?, ?, ?)
-      `);
-      const at = now();
-      for (const entry of entries) insert.run(entry.keySha256, entry.profileId, entry.profileLabel, at);
-      this.db.prepare(`
-        INSERT INTO client_key_map_state(id, generation, updated_at) VALUES (1, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, updated_at = excluded.updated_at
-      `).run(generation, at);
-      this.db.exec('COMMIT');
-      return { applied: true, generation, entries: entries.length };
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
   }
 
   recordLaunch({ accountId, projectId, provider, commandPreview, dryRun = false }) {

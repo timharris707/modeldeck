@@ -1,5 +1,4 @@
 import test from 'node:test';
-import { LEGACY_CLIENT_KEY_SERVICE, clientKeyShellFetch } from '../src/client-key-helper.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -324,7 +323,7 @@ test('Claude secure-storage activation handles darwin success, failure, non-darw
   });
 });
 
-test('Claude activation pins proxy credentials by Keychain pointer and removes the export per unproxied switch', async (t) => {
+test('Claude activation pins the folder, hands out no key and leaves settings.json alone', async (t) => {
   const data = fixture();
   t.after(() => data.close());
   const proxiedSettings = `${JSON.stringify({
@@ -342,77 +341,27 @@ test('Claude activation pins proxy credentials by Keychain pointer and removes t
   const firstReal = fs.realpathSync(data.firstHome);
   assert.ok(content.includes(`export CLAUDE_CONFIG_DIR='${firstReal}'`));
   assert.ok(content.includes('unset CLAUDE_SECURESTORAGE_CONFIG_DIR') && !content.includes('export CLAUDE_SECURESTORAGE_CONFIG_DIR'));
-  // #278 review, major 1: guarded pointer — only a non-empty lookup exports.
-  assert.ok(content.includes(`__modeldeck_key="$(${clientKeyShellFetch(LEGACY_CLIENT_KEY_SERVICE)} 2>/dev/null || true)"`));
-  assert.ok(content.includes('export ANTHROPIC_API_KEY="$__modeldeck_key"'));
+  assert.doesNotMatch(content, /export ANTHROPIC_API_KEY|find-generic-password|pool-client-key/);
   assert.equal((fs.statSync(envFile).mode & 0o777), 0o600);
-  // The activation path only reads routing from settings. The credential
-  // remains a shell-time Keychain pointer and never enters settings.json,
-  // where it would disable managed renewal (#199/#224/#263).
-  const settingsAfterActivation = fs.readFileSync(path.join(data.firstHome, 'settings.json'), 'utf8');
-  assert.equal(settingsAfterActivation, proxiedSettings);
-  assert.equal(Object.hasOwn(JSON.parse(settingsAfterActivation).env, 'ANTHROPIC_API_KEY'), false);
+  assert.equal(fs.readFileSync(path.join(data.firstHome, 'settings.json'), 'utf8'), proxiedSettings);
 
   // Activation must refresh the exported path so new shells pick up the
-  // newly active profile while already-pinned sessions stay insulated. A
-  // complete rewrite also removes the proxy key export for an unproxied
-  // profile, where that key would take precedence over stored OAuth.
+  // newly active profile while already-pinned sessions stay insulated.
   await data.service.activateAccount(second.id);
   content = fs.readFileSync(envFile, 'utf8');
   const secondReal = fs.realpathSync(data.secondHome);
   assert.ok(content.includes(`export CLAUDE_CONFIG_DIR='${secondReal}'`));
   assert.ok(!content.includes(firstReal));
-  // No EXPORT for an unproxied profile — but the guarded clear must be
-  // present, or a nested shell keeps the key it inherited from the proxied
-  // profile that was active a moment ago (CodeRabbit, PR #278).
-  assert.ok(!/^\s*export ANTHROPIC_API_KEY=/m.test(content));
+  // The guarded clear must be present, or a nested shell keeps a key it
+  // inherited from an older ModelDeck (CodeRabbit, PR #278).
   assert.ok(content.includes('unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY'));
   assert.equal(fs.readFileSync(path.join(data.firstHome, 'settings.json'), 'utf8'), proxiedSettings);
   assert.equal(fs.existsSync(path.join(data.secondHome, 'settings.json')), false);
-
-  // Issue #522: activation resolves the Keychain item from the ACTIVATED
-  // profile's own recorded helper state. A profile with no record keeps the
-  // shared item (asserted above); a profile with a per-profile record must
-  // get its own, or activation would hand a migrated profile another
-  // profile's key — the mis-attribution blocker 1 exists to prevent.
-  // Per-profile items are macOS-only; elsewhere the Mac app never writes one (#808).
-  if (process.platform === 'darwin') {
-    const service = `cli-proxy-api-client.${first.id}`;
-    data.store.saveAccount({ ...data.store.getAccount(first.id), metadata: { clientKeyHelper: {
-      mode: 'per-profile',
-      service,
-      helper: `security find-generic-password -s ${service} -w`,
-      writtenAt: new Date().toISOString(),
-    } } });
-    await data.service.activateAccount(first.id);
-    content = fs.readFileSync(envFile, 'utf8');
-    assert.ok(content.includes(`find-generic-password -s ${service} -w`));
-    assert.ok(!content.includes('-s cli-proxy-api-client -w'));
-  }
-  await data.service.activateAccount(second.id);
 
   // Codex activation must not touch the Claude pin.
   const codex = data.store.saveAccount({ provider: 'codex', label: 'Codex', profileRef: data.firstHome, isDefault: true });
   await data.service.activateAccount(codex.id);
   assert.ok(fs.readFileSync(envFile, 'utf8').includes(secondReal));
-});
-
-test('a non-loopback base URL never receives the CLIProxy client key', async (t) => {
-  // Adversarial review of #277: base-URL PRESENCE is not CLIProxy routing.
-  // A corporate gateway (or an explicit api.anthropic.com) must not be
-  // handed ModelDeck's Keychain client key.
-  const data = fixture();
-  t.after(() => data.close());
-  const gatewaySettings = `${JSON.stringify({
-    env: { ANTHROPIC_BASE_URL: 'https://llm-gateway.corp.example' },
-  }, null, 2)}\n`;
-  fs.writeFileSync(path.join(data.firstHome, 'settings.json'), gatewaySettings, { mode: 0o600 });
-  const account = data.store.saveAccount({ provider: 'claude', label: 'Gateway', profileRef: data.firstHome, isDefault: true });
-  await data.service.activateAccount(account.id);
-  const content = fs.readFileSync(path.join(data.root, 'claude-env.sh'), 'utf8');
-  assert.ok(!/^export ANTHROPIC_API_KEY=/m.test(content));
-  // The guarded clear still applies, exactly as for an unrouted profile.
-  assert.ok(content.includes('unset ANTHROPIC_API_KEY MODELDECK_MANAGED_ANTHROPIC_API_KEY'));
 });
 
 test('Claude activation reports running unpinned sessions and never blocks on detection', async (t) => {

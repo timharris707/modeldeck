@@ -215,12 +215,11 @@ struct ModelDropTests {
             contentsOf: Self.packageRoot.appendingPathComponent("Sources/ModelDeckMac/DeckPopoverView.swift"),
             encoding: .utf8
         )
-        // Ordered, not adjacent (#395's lesson: a same-night merge can insert
-        // a banner between two that used to be neighbours). The claim is
+        // Ordered, not adjacent (a merge can insert a banner between two that
+        // used to be neighbours). The claim is
         // placement in the HEADER stack, above the account content.
         let anchors = [
             "connectionBanner",
-            "memberBlackoutBanner",
             "modelDropBanner",
             "installProgressLine\n            DeckCardScroller { content }",
         ]

@@ -53,18 +53,6 @@
     "zshenv": { "status": "ok", "path": "/fixture/home/.zshenv", "hasClaudeBlock": true, "hasCodexBlock": true },
     "claudeEnv": { "status": "ok", "path": "/fixture/data/claude-env.sh", "configDir": "/fixture/claude-profiles/a", "secureStorageConfigDir": "/fixture/claude-profiles/a" }
   },
-  "proxy": {
-    "managed": true,
-    "authFiles": {
-      "status": "ok",
-      "files": [
-        { "path": "/fixture/proxy/auth/claude-a.json", "provider": "claude", "identity": "claude-a@example.invalid", "weight": 50, "claimedAccountId": "claude-placeholder-a" },
-        { "path": "/fixture/proxy/auth/codex-a.json", "provider": "codex", "identity": "acct-placeholder-a", "weight": 50, "claimedAccountId": "codex-placeholder-a" }
-      ]
-    },
-    "managementKey": { "status": "ok", "path": "/fixture/proxy/.mgmt-key", "exists": true, "mode": 384 },
-    "usageQueue": { "status": "ok", "consumerEnabled": true, "path": "/fixture/proxy/config.yaml", "retentionSeconds": 3600, "retentionSource": "config" }
-  },
   "sharedScope": {
     "enabled": true,
     "sharedMemoryDir": "/fixture/shared/memory",

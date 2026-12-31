@@ -12,8 +12,6 @@ cd "$RELEASE_WORKTREE"
 npm install
 npm test
 scripts/build-daemon-binary.sh
-scripts/build-cliproxyapi.sh --fetch-go --handshake-port 18317
-npm run test:cliproxyapi-pin
 scripts/release-dmg.sh --check-only
 mkdir -p dist
 curl --fail --location https://github.com/timharris707/modeldeck/releases/latest/download/appcast.xml -o dist/previous-appcast.xml
@@ -22,19 +20,7 @@ scripts/release-dmg.sh --merge-existing-stable dist/previous-appcast.xml --merge
 
 xcrun stapler validate dist/ModelDeck.app
 xcrun stapler validate "dist/ModelDeck-$(tr -d '\n' < VERSION).dmg"
-scripts/build-cliproxyapi.sh --handshake-only \
-  dist/ModelDeck.app/Contents/Resources/cliproxyapi/cliproxyapi \
-  --handshake-port 18318
 ```
-
-The proxy build only ever uses the checksum-verified official Go toolchain
-from the pin (`--allow-unpinned-go` is a dev-only escape hatch and never
-feeds a release artifact).
-
-For the coordinated 0.4.6 install and analytics cutover after the artifact is
-built, follow [`docs/0.4.6-GO-LIVE.md`](0.4.6-GO-LIVE.md). It is deliberately
-separate from artifact creation: launchd retirement and live settings remain
-release-day, Tim-gated operations.
 
 Run on a Mac provisioned with the signing identity and notary profile (see
 "One-time provisioning" below). After publishing, remove the dedicated
@@ -69,111 +55,9 @@ The repository guard fetches `origin`, rejects tracked changes outside
 `--allow-dirty` and `--ref <ref>` print prominent warning banners and should
 only be used when the release decision explicitly calls for them.
 
-## Bundled CLIProxyAPI
+## Third-party notices (NOTICES + Credits.rtf)
 
-[`scripts/cliproxyapi-pin.json`](../scripts/cliproxyapi-pin.json) is the one
-authority for the stock upstream repository, release tag, full commit SHA,
-pinned Go version and official-toolchain checksum, and the in-app path
-`Contents/Resources/cliproxyapi/cliproxyapi`. The build fetches that exact
-source commit and tag—never an upstream release binary—then refuses a
-floating tag, a tag/SHA mismatch, a different checked-out HEAD, or any dirty
-fetched source. The current target is darwin/arm64; universal packaging needs
-a follow-up rather than being inferred by this script.
-
-`scripts/build-cliproxyapi.sh --fetch-go --handshake-port <unused-port>` uses
-the pinned official Go archive when Go is absent, verifies its recorded
-SHA-256, builds with fixed source-derived version metadata, and signs with the
-same `MD_SIGN_IDENTITY` used by `release-dmg.sh`. It then launches the signed
-binary with isolated placeholder-only config and verifies `/healthz` plus an
-authenticated `/v0/management/config` response. `--handshake-only <binary>`
-reruns that live check without rebuilding. Port 8317 is rejected so the check
-cannot collide with the normal CLIProxyAPI service by accident. The generated
-`dist/cliproxyapi/manifest.json` binds the signed artifact's SHA-256 and build
-inputs back to the current pin; `release-dmg.sh` refuses a stale or changed
-artifact.
-
-After `release-dmg.sh` completes, exercise the exact binary that was staged,
-re-signed, and carried through notarization:
-
-```sh
-scripts/build-cliproxyapi.sh --handshake-only \
-  dist/ModelDeck.app/Contents/Resources/cliproxyapi/cliproxyapi \
-  --handshake-port 18318
-```
-
-A pin bump rides an app release; changing the embedded binary outside that
-flow would invalidate the outer signature and notarization ticket. For a bump:
-
-1. Resolve the selected upstream release tag to its full 40-character commit,
-   review its changelog/security impact, and update only the pin file (including
-   Go version/checksum if upstream changed them).
-2. Run `npm test`, build the pinned binary with the live handshake above, then
-   run the pin-bump compatibility suite with one command:
-
-   ```sh
-   npm run test:cliproxyapi-pin
-   ```
-
-   The suite discovers `MD_CLIPROXYAPI_BINARY` when set, otherwise
-   `dist/cliproxyapi/cliproxyapi`. It starts only its own placeholder-configured
-   instance on port 18319 (override with `MD_CLIPROXYAPI_TEST_PORT`; ports 8317
-   and 3867 are refused), destructively reads only that instance's empty usage
-   queue, and writes a safe live-capture receipt to
-   `dist/cliproxyapi/compatibility.json`. `release-checks.mjs` binds that receipt
-   to the current pin and exact binary SHA-256; a fixture-only pass, skipped
-   live test, stale pin, or rebuilt binary cannot ship. The CVE expedite path
-   uses the same command and gate while accelerating the app release; it does
-   not create an out-of-band binary swap.
-3. Run `release-dmg.sh` normally so the embedded binary rides the existing
-   inner-sign → app-notarize/staple → DMG-notarize/staple flow.
-
-### Upstream watch + CVE-only expedite (issue #425)
-
-Every release includes one checklist step: check the pin against upstream
-(`gh release list -R router-for-me/CLIProxyAPI` or the releases page),
-decide bump-or-hold, and record the decision — tag reviewed, verdict, one
-line of reasoning — on the release's tracking issue. The verdict answers two
-questions, not one:
-
-1. **Security**: does any skipped release carry a security fix? (This was
-   the original, sole lens.)
-2. **Compatibility**: does any skipped release carry a change staying behind
-   would break — a bumped client fingerprint or minimum client version,
-   support for a new provider model, or a CLI protocol change? Holding is
-   only safe when both answers are no. Only Codex counts here since
-   decision 0047: Claude does not go through the proxy, so a new Claude model
-   or client is no reason to bump.
-
-A compatibility-relevant finding converts the hold into a bump that rides
-the next app release, pulled forward on the calendar when the incompatibility
-already bites current CLIs or models. That is a normal release in every gate;
-the out-of-cycle expedite path stays security-only ("CVE-only", below and in
-decision 0012) and does not widen.
-
-"Checked v7.2.130 → hold, nothing security-relevant, nothing
-compatibility-relevant" is a complete record; the point is that every
-release either moved the pin deliberately or kept it deliberately, never by
-omission. Decision 0039 added the second lens after a hold that was
-security-clean still left the proxy unable to speak for a new Codex CLI and
-a new Anthropic model (2026-09-01). Compatibility findings that affect Tim's
-live machine (not just the bundle) also go to the pairing policy in the
-private live-proxy ops doc (`docs/live-proxy-ops.md`, mirror-stripped).
-
-Outside the release cadence there is exactly one reason to bump the pin: a
-security fix in the bundled binary — a published CVE or an upstream security
-advisory ("CVE-only" is this path's recorded shorthand for security-only;
-an advisory without a CVE number qualifies, a feature or bugfix release
-never does). An
-expedited bump is a normal app release in every respect — pin-file edit,
-`npm run test:cliproxyapi-pin`, full `release-dmg.sh` flow — compressed in
-calendar time, not in gates. The compatibility suite is the bar; urgency
-does not waive it, and there is no out-of-band binary-swap path (an
-unsigned swap would invalidate the notarization ticket anyway). Feature
-releases upstream wait for the next ModelDeck release.
-
-### Third-party notices (NOTICES + Credits.rtf)
-
-The bundled components' MIT notices ship through two channels that must
+The bundled components' notices ship through two channels that must
 both exist: the repo-root `NOTICES` file (covers the public source mirror)
 and `macos/ModelDeckMac/Resources/Credits.rtf`, which `release-dmg.sh`
 stages into the app bundle where the standard About panel renders it
@@ -181,14 +65,10 @@ stages into the app bundle where the standard About panel renders it
 file is staged into the bundle too (`Contents/Resources/NOTICES`) so the
 vendored components' complete texts travel with the binary. `release-checks.mjs`
 fails if either file is missing, empty, or lacking its required component
-markers. A pin bump that changes upstream's
-copyright/license text must update both files in the same commit.
-
-CLIProxyAPI starts with **no entitlements**: its codesign commands deliberately
-have no `--entitlements` argument. An entitlement may be added only after a
-hardened-runtime launch failure demonstrates the need and the reason is
-recorded beside the signing step. The Node/V8 daemon entitlements are not a
-precedent for this Go binary.
+markers. A new version of Sparkle, React or Recharts that changes its copyright
+or license text must update them in the same commit. Node.js's LICENSE in
+`NOTICES` names its version: when the release Mac builds the daemon with another
+one, replace that text with the LICENSE of that version.
 
 ## What the script does
 
@@ -197,16 +77,15 @@ precedent for this Go binary.
    Node daemon, embeds it in a Node >=24 single executable application,
    ad-hoc signs it, writes `dist/daemon/manifest.json`, and smoke-checks
    `GET /api/health`. The smoke daemon runs under a scratch HOME so it can never
-   see the operator's real profiles. It also requires the signed pinned-source CLIProxyAPI at
-   `dist/cliproxyapi/cliproxyapi`, produced by the command above.
+   see the operator's real profiles.
 2. Runs `swift build -c release` in `macos/ModelDeckMac`.
 3. Assembles `dist/ModelDeck.app` (bundle id `app.modeldeck.mac`,
    `LSUIElement` menu-bar app, macOS 14+), stages the daemon at
-   `Contents/Resources/daemon/modeldeckd`, stages CLIProxyAPI at its pinned
-   bundle path, and stamps the version.
-4. Re-signs both embedded executables and then the app with the Developer ID
-   identity—hardened runtime (`--options runtime`) and secure timestamp, as
-   notarization requires. CLIProxyAPI is signed with no entitlements.
+   `Contents/Resources/daemon/modeldeckd`, embeds `Sparkle.framework`, and stamps
+   the version.
+4. Re-signs the daemon and Sparkle and then the app with the Developer ID
+   identity, with hardened runtime (`--options runtime`) and secure timestamp, as
+   notarization requires.
 5. Zips the app, submits to Apple with
    `xcrun notarytool submit --keychain-profile <profile> --wait`
    (typically 1–5 minutes), then staples the ticket to the app.
@@ -295,6 +174,15 @@ renders; a version without that file still gets an appcast, just with no
 notes in the dialog.
 
 ## Publishing
+
+[Sync the public source](#syncing-the-public-mirror) **first**, for a beta too:
+`gh release create` puts the version's tag on whatever the public repository
+holds at that moment. Releases up to 1.1.31 were synced afterwards, so each of
+their tags holds the source of the version before. This must print `ready`:
+
+```sh
+[[ "$(gh api repos/timharris707/modeldeck/contents/VERSION -H 'Accept: application/vnd.github.raw')" == "$(cat VERSION)" ]] && echo ready
+```
 
 Attach **all four** build outputs to every stable GitHub Release:
 
@@ -419,16 +307,13 @@ in sync with it:
 - `docs/HANDOFF.md`
 - `docs/ACCOUNT_ONBOARDING.md`
 - `docs/lane-routing-policy.md`
-- `docs/live-proxy-ops.md`
 - `docs/linux-install.md` (private until Tim decides to publish Linux support)
 - `docs/incidents/`
 - `scripts/lane-codex.sh`
 - `scripts/lane-watch.mjs`
-- `scripts/live-proxy-swap.sh`
 - `test/lane-codex-args.test.mjs`
 - `design/mac-app-roadmap.md`
-- `ops` (the pool host's operator scripts, e.g. the rebalancer)
-- `.github/workflows/test-linux.yml` (the Linux test job runs the `ops` rebalancer selftest)
+- `.github/workflows/test-linux.yml` (private for the same reason as `docs/linux-install.md`)
 - The scrub-pattern file named by `MD_SCRUB_PATTERNS` when it is inside the
   source repository.
 

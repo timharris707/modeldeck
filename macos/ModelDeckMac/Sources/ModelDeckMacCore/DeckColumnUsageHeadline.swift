@@ -18,7 +18,7 @@ import Foundation
 //
 // The decision lives here, pure, so "what does the header claim, and is the
 // claim honest" is a unit test rather than a screenshot (house style:
-// StatuslineCaptureControl, ProxyCoexistNotice).
+// StatuslineCaptureControl).
 
 /// The aggregate "% left" a provider column's header shows beside its
 /// subscription count.

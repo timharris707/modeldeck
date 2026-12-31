@@ -1,5 +1,8 @@
 # Issue #336 findings — proxy request ID ↔ Claude transcript requestId
 
+_The script behind these numbers read the proxy's files. It was removed with the
+proxy (decision 0048)._
+
 ## VERDICT
 
 **PARTIAL — the available historical sources produce a 0% exact join, but the

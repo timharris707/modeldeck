@@ -36,14 +36,14 @@ struct Issue665NoEstDryLineTests {
     /// there is nothing about running dry to say.
     @Test func theRowLabelNeverSpeaksADryTime() {
         let row = DeckAccountRow(
-            account: DeckAccount(id: "a1", provider: "claude", label: "Studio", proxyWeight: 8),
+            account: DeckAccount(id: "a1", provider: "claude", label: "Studio"),
             provider: .claude,
             windows: [],
             isActive: false,
             activationState: .unknown
         )
         let label = row.accessibilityLabel(showsIdentity: false, isMenuBarSource: true)
-        #expect(label == "Studio, shown in menu bar, proxy routing weight 8")
+        #expect(label == "Studio, shown in menu bar")
         #expect(!label.lowercased().contains("dry"))
     }
 }

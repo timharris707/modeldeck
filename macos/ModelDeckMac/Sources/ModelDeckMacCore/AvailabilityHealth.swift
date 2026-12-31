@@ -408,9 +408,8 @@ public enum AvailabilityHealthEngine {
     /// "weekly"), codex → "weekly" only. Matching is case-insensitive with
     /// the daemon's generic-weekly synonyms ("week"/"7d"); model-scoped
     /// weeklies like "GPT-5-Codex weekly" never match the generic scope.
-    /// Since 2026-10-08 (decision 0044) the proxy-rebalance policy drives
-    /// on the general weekly, and the app passes `generalWeekly: true`
-    /// unless the deck leads with the model window; this no-argument form
+    /// The app passes `generalWeekly: true` unless the deck leads with the
+    /// model window (decision 0044); this no-argument form
     /// keeps the Fable basis for callers that ask for it by name.
     static func driverScopes(for provider: DeckProvider) -> (primary: String, fallback: String?) {
         driverScopes(for: provider, generalWeekly: false)

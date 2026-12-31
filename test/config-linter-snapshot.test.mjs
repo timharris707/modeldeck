@@ -57,9 +57,6 @@ function estate(t) {
     claudeShellEnvFile: path.join(root, 'data', 'claude-env.sh'),
     zshenvPath: path.join(root, 'home', '.zshenv'),
     sharedScopeDir: path.join(root, 'shared'),
-    cliproxyConfigDir: path.join(root, 'proxy'),
-    cliproxyAuthDir: path.join(root, 'proxy', 'auth'),
-    cliproxyManagementKeyPath: path.join(root, 'proxy', '.mgmt-key'),
   };
   for (const directory of [
     paths.claudeProfilesDir,
@@ -68,8 +65,6 @@ function estate(t) {
     path.join(paths.claudeProfilesDir, 'b'),
     path.join(paths.codexProfilesDir, 'a'),
     path.join(paths.codexProfilesDir, 'b'),
-    paths.cliproxyConfigDir,
-    paths.cliproxyAuthDir,
   ]) fs.chmodSync(directory, 0o700);
   for (const file of [
     path.join(paths.claudeProfilesDir, 'a', 'settings.json'),
@@ -78,7 +73,6 @@ function estate(t) {
     path.join(paths.claudeProfilesDir, 'b', '.claude.json'),
     path.join(paths.codexProfilesDir, 'a', 'auth.json'),
     path.join(paths.codexProfilesDir, 'b', 'auth.json'),
-    paths.cliproxyManagementKeyPath,
   ]) fs.chmodSync(file, 0o600);
   fs.chmodSync(path.join(root, 'bin', 'claude'), 0o700);
   fs.mkdirSync(path.dirname(paths.claudeActiveLink), { recursive: true, mode: 0o700 });
@@ -113,10 +107,7 @@ function estate(t) {
     ...paths,
     dataDir: root,
     claudePath: path.join(root, 'bin', 'claude'),
-    childEnv: {
-      PATH: path.join(root, 'bin'),
-      MODELDECK_CLIPROXY_CONFIG_DIR: paths.cliproxyConfigDir,
-    },
+    childEnv: { PATH: path.join(root, 'bin') },
     platform: 'linux',
     listProviderProcesses: async () => [],
   });
@@ -125,7 +116,6 @@ function estate(t) {
     value: { tools: { claude: { version: '2.1.223' }, codex: { version: '0.87.0' } } },
     expiresAt: Date.now() + 60_000,
   };
-  service.managedProxyAppReport = { managed: true };
 
   t.after(() => {
     store.close();
@@ -157,8 +147,6 @@ test('collector turns a clean file estate into a no-finding snapshot without exp
     'another-placeholder-secret-must-not-surface',
     'placeholder-access-token-must-not-surface',
     'another-placeholder-access-token-must-not-surface',
-    'placeholder-proxy-token-must-not-surface',
-    'placeholder-management-key-never-read',
   ]) assert.ok(!serialized.includes(forbidden), forbidden);
 });
 
@@ -216,7 +204,7 @@ test('a profile is called ModelDeck\'s own only when address and key setting are
     const snapshot = await collectConfigLintSnapshot(data.collectOptions);
     assert.ok(!JSON.stringify(snapshot).includes('must-not-surface'));
     return evaluateConfigLint(snapshot).filter((finding) => /MD-L0[13]/.test(finding.ruleId))
-      .map((finding) => /^Sign in to this subscription/.test(finding.suggestedFix));
+      .map((finding) => /^ModelDeck connects this subscription directly/.test(finding.suggestedFix));
   };
   const record = { clientKeyHelper: { helper: recorded, writtenAt: '2026-12-01T00:00:00.000Z' } };
   const ours = [true, true];
@@ -227,6 +215,12 @@ test('a profile is called ModelDeck\'s own only when address and key setting are
   assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: `${old}/` } }, record), own, 'not the exact address');
   assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: 'https://gateway.example.invalid' } }, record), own);
   assert.deepEqual(await lint({ apiKeyHelper: recorded, env: { ANTHROPIC_BASE_URL: old, ANTHROPIC_AUTH_TOKEN: 'x' } }, record), own, 'a credential of the person\'s own');
+  // No key setting at all is ModelDeck's too: older versions gave that one its
+  // key through the shell file.
+  assert.deepEqual(await lint({ env: { ANTHROPIC_BASE_URL: old } }), [true]);
+  assert.deepEqual(await lint({ env: { ANTHROPIC_BASE_URL: old, CLAUDE_CODE_OAUTH_TOKEN: 'x' } }), [false]);
+  assert.deepEqual(await lint({ env: { ANTHROPIC_BASE_URL: old } }, { claudeDirect: { movedAt: '2026-12-02T00:00:00.000Z' } }), [false], 'put back after the move');
+  assert.deepEqual(await lint({ apiKeyHelper: LEGACY_CLIENT_KEY_HELPER }), [false], 'no address');
   if (process.platform === 'darwin') {
     const ownId = clientKeyHelperCommand(clientKeyService(account.id));
     const otherId = clientKeyHelperCommand(clientKeyService(data.accounts.claudeB.id));
@@ -397,9 +391,6 @@ test('unregistered Codex homes still participate in MD-L06 and MD-L08', async (t
   const findings = evaluateConfigLint(snapshot);
   assert.ok(findings.some((finding) => finding.ruleId === 'MD-L06'));
   assert.ok(findings.some((finding) => finding.ruleId === 'MD-L08' && finding.scope === `path:${unregistered}`));
-  assert.equal(findings.some((finding) => (
-    finding.ruleId === 'MD-L13' && finding.scope.endsWith('/proxy/auth/codex-a.json')
-  )), false);
 });
 
 test('unreadable settings become could-not-evaluate findings instead of a crash or skip', async (t) => {
@@ -485,17 +476,6 @@ test('non-JSON trailing whitespace in settings becomes could-not-evaluate', asyn
   assert.ok(findings.every((finding) => finding.severity !== 'error'));
 });
 
-test('non-JSON trailing whitespace in proxy metadata becomes could-not-evaluate', async (t) => {
-  const data = estate(t);
-  const authFile = path.join(data.paths.cliproxyAuthDir, 'trailing-placeholder.json');
-  fs.writeFileSync(authFile, '{"type":"claude","email":"retired@example.invalid","weight":20}\u00a0\n', { mode: 0o600 });
-
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  const finding = evaluateConfigLint(snapshot).find((item) => item.ruleId === 'MD-L13' && item.scope === `path:${authFile}`);
-  assert.match(finding?.message || '', /could not evaluate/i);
-  assert.notEqual(finding?.severity, 'error');
-});
-
 test('unreadable shared-scope backup markers become could-not-evaluate', async (t) => {
   const data = estate(t);
   const unreadable = path.join(data.paths.sharedScopeDir, 'backups', data.accounts.claudeA.id, '.claude.json');
@@ -522,83 +502,6 @@ test('malformed shared-scope manifest evidence never includes source bytes', asy
 
   assert.match(finding?.message || '', /could not evaluate/i);
   assert.ok(!serialized.includes('never-echo'));
-});
-
-test('one malformed proxy auth file cannot hide behind readable peers', async (t) => {
-  const data = estate(t);
-  fs.writeFileSync(path.join(data.paths.cliproxyAuthDir, 'broken-placeholder.json'), '{not-json\n', { mode: 0o600 });
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  const findings = evaluateConfigLint(snapshot).filter((item) => item.ruleId === 'MD-L13');
-  assert.ok(findings.some((finding) => /could not evaluate/i.test(finding.message)));
-});
-
-test('proxy auth symlinks are not followed outside the auth directory', async (t) => {
-  const data = estate(t);
-  const outside = path.join(data.root, 'outside-proxy-auth.json');
-  const link = path.join(data.paths.cliproxyAuthDir, 'linked-placeholder.json');
-  fs.writeFileSync(outside, JSON.stringify({
-    type: 'claude',
-    email: 'outside-proxy-marker@example.invalid',
-    weight: 25,
-    access_token: 'outside-proxy-secret-marker',
-  }), { mode: 0o600 });
-  fs.symlinkSync(outside, link);
-
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  const serialized = JSON.stringify(snapshot);
-  assert.ok(!serialized.includes('outside-proxy-marker'));
-  assert.ok(!serialized.includes('outside-proxy-secret-marker'));
-  const finding = evaluateConfigLint(snapshot).find((item) => item.ruleId === 'MD-L13' && item.scope === `path:${link}`);
-  assert.match(finding?.message || '', /could not evaluate/i);
-});
-
-test('proxy auth files cannot be swapped to outside symlinks between metadata and content reads', async (t) => {
-  const data = estate(t);
-  const target = path.join(data.paths.cliproxyAuthDir, 'claude-a.json');
-  const held = `${target}.held`;
-  const outside = path.join(data.root, 'outside-swapped-proxy-auth.json');
-  fs.writeFileSync(outside, JSON.stringify({
-    type: 'claude',
-    email: 'outside-proxy-read-marker@example.invalid',
-    weight: 25,
-    access_token: 'outside-proxy-secret-marker',
-  }), { mode: 0o600 });
-  let swapped = false;
-  data.service.proxyAuthOpen = async (file, flags) => {
-    if (file === target && !swapped) {
-      fs.renameSync(target, held);
-      fs.symlinkSync(outside, target);
-      swapped = true;
-    }
-    return fs.promises.open(file, flags);
-  };
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-
-  assert.equal(swapped, true);
-  assert.ok(!JSON.stringify(snapshot).includes('outside-proxy-read-marker'));
-});
-
-test('MD-L13 sees every positive-weight auth file even when credential fields are absent', async (t) => {
-  const data = estate(t);
-  const retired = path.join(data.paths.cliproxyAuthDir, 'retired-placeholder.json');
-  fs.writeFileSync(retired, JSON.stringify({
-    type: 'claude', email: 'retired-placeholder@example.invalid', weight: 20,
-  }), { mode: 0o600 });
-
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  const finding = evaluateConfigLint(snapshot).find((item) => item.ruleId === 'MD-L13' && item.scope === `path:${retired}`);
-  assert.equal(finding?.severity, 'warn');
-  assert.doesNotMatch(finding?.message || '', /could not evaluate/i);
-});
-
-test('an empty readable proxy auth directory is a deterministic MD-L13 no-fire', async (t) => {
-  const data = estate(t);
-  for (const name of fs.readdirSync(data.paths.cliproxyAuthDir)) {
-    fs.rmSync(path.join(data.paths.cliproxyAuthDir, name), { recursive: true, force: true });
-  }
-
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  assert.equal(evaluateConfigLint(snapshot).some((finding) => finding.ruleId === 'MD-L13'), false);
 });
 
 test('shared-scope manifest IDs cannot drive backup probes outside backups', async (t) => {
@@ -659,16 +562,6 @@ test('healthy full launchctl dump remains an MD-L12 no-fire', () => {
   assert.equal(evaluateConfigLint(snapshot).some((item) => item.ruleId === 'MD-L12'), false);
 });
 
-test('proxy launchd state is explicit when the managed proxy is app-owned', async (t) => {
-  const data = estate(t);
-  const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  assert.deepEqual(snapshot.launchd.proxy, {
-    status: 'ok',
-    state: 'not-launchd-managed',
-    source: 'managed proxy app report',
-  });
-});
-
 test('runtime override lint covers every path pair that can split an install', async (t) => {
   const data = estate(t);
   const outside = path.join(path.dirname(data.root), `${path.basename(data.root)}-other-install`);
@@ -676,7 +569,6 @@ test('runtime override lint covers every path pair that can split an install', a
   const claudeProfilesDir = path.join(outside, 'claude-profiles');
   const codexProfilesDir = path.join(outside, 'codex-profiles');
   const claudeShellEnvFile = path.join(outside, 'claude-env.sh');
-  const cliproxyManagementKeyPath = path.join(outside, '.mgmt-key');
   const snapshot = await collectConfigLintSnapshot({
     ...data.collectOptions,
     dataDir: data.root,
@@ -684,40 +576,34 @@ test('runtime override lint covers every path pair that can split an install', a
     claudeProfilesDir,
     codexProfilesDir,
     claudeShellEnvFile,
-    cliproxyManagementKeyPath,
     runtimeEnv: {
       PATH: path.join(data.root, 'bin'),
       MODELDECK_DB_PATH: dbPath,
       MODELDECK_CLAUDE_PROFILES_DIR: claudeProfilesDir,
       MODELDECK_CODEX_PROFILES_DIR: codexProfilesDir,
       MODELDECK_CLAUDE_SHELL_ENV_FILE: claudeShellEnvFile,
-      MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH: cliproxyManagementKeyPath,
     },
   });
   const findings = evaluateConfigLint(snapshot).filter((finding) => finding.ruleId === 'MD-L15');
-  assert.equal(findings.length, 5);
+  assert.equal(findings.length, 4);
   assert.deepEqual(
     findings.map((finding) => finding.evidence[0].path).sort(),
     [
       'MODELDECK_CLAUDE_PROFILES_DIR',
       'MODELDECK_CLAUDE_SHELL_ENV_FILE',
-      'MODELDECK_CLIPROXY_MANAGEMENT_KEY_PATH',
       'MODELDECK_CODEX_PROFILES_DIR',
       'MODELDECK_DB_PATH',
     ],
   );
 });
 
-test('runtime override lint reports a data-dir split when proxy paths are unset', async (t) => {
+test('runtime override lint reports a data-dir split', async (t) => {
   const data = estate(t);
   const dbPath = path.join(path.dirname(data.root), 'other-install', 'modeldeck.sqlite');
   const snapshot = await collectConfigLintSnapshot({
     ...data.collectOptions,
     dataDir: data.root,
     dbPath,
-    cliproxyConfigDir: null,
-    cliproxyAuthDir: null,
-    cliproxyManagementKeyPath: null,
     runtimeEnv: {
       PATH: path.join(data.root, 'bin'),
       MODELDECK_DB_PATH: dbPath,
@@ -781,67 +667,4 @@ test('launchd inspection honors the injected executable and never touches live l
   });
   assert.deepEqual(executables, [launchctlFixture]);
   assert.equal(executables.includes('/bin/launchctl'), false);
-});
-
-// Issue #785: with the usage-queue consumer on, the linter reads only the
-// retention number from the proxy's config.yaml, which also holds secrets.
-test('MD-L17 reads only the retention number from the proxy config', async (t) => {
-  const data = estate(t);
-  data.store.saveSettings({ usageQueueConsumerEnabled: true });
-  const configFile = path.join(data.paths.cliproxyConfigDir, 'config.yaml');
-  const secrets = [
-    'remote-management:',
-    '  secret-key: "placeholder-config-secret-must-not-surface"',
-    'api-keys:',
-    '  - "placeholder-client-key-must-not-surface"',
-  ];
-  fs.writeFileSync(configFile, `${secrets.join('\n')}\n`, { mode: 0o600 });
-
-  let snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  let findings = evaluateConfigLint(snapshot).filter((item) => item.ruleId === 'MD-L17');
-  assert.deepEqual(snapshot.proxy.usageQueue, {
-    status: 'ok', consumerEnabled: true, path: configFile, retentionSeconds: 60, retentionSource: 'default',
-  });
-  assert.equal(findings.length, 1);
-  assert.equal(findings[0].severity, 'warn');
-  const serialized = JSON.stringify({ snapshot, findings });
-  for (const forbidden of ['placeholder-config-secret-must-not-surface', 'placeholder-client-key-must-not-surface']) {
-    assert.ok(!serialized.includes(forbidden), forbidden);
-  }
-
-  fs.writeFileSync(configFile, `${secrets.join('\n')}\nredis-usage-queue-retention-seconds: 3600\n`, { mode: 0o600 });
-  snapshot = await collectConfigLintSnapshot(data.collectOptions);
-  assert.equal(snapshot.proxy.usageQueue.retentionSeconds, 3600);
-  assert.deepEqual(evaluateConfigLint(snapshot).filter((item) => item.ruleId === 'MD-L17'), []);
-});
-
-test('MD-L17 never opens the proxy config while the usage-queue consumer is off', async (t) => {
-  const data = estate(t);
-  const configFile = path.join(data.paths.cliproxyConfigDir, 'config.yaml');
-  fs.writeFileSync(configFile, 'host: "127.0.0.1"\n', { mode: 0o600 });
-  const opened = [];
-  const snapshot = await collectConfigLintSnapshot({
-    ...data.collectOptions,
-    open: async (file, flags) => { opened.push(file); return fs.promises.open(file, flags); },
-  });
-  assert.deepEqual(snapshot.proxy.usageQueue, { status: 'ok', consumerEnabled: false });
-  assert.ok(!opened.includes(configFile));
-});
-
-test('MD-L17 cannot evaluate a missing or symlinked proxy config', async (t) => {
-  const data = estate(t);
-  data.store.saveSettings({ usageQueueConsumerEnabled: true });
-  const configFile = path.join(data.paths.cliproxyConfigDir, 'config.yaml');
-  const outside = path.join(data.root, 'outside.yaml');
-  fs.writeFileSync(outside, 'redis-usage-queue-retention-seconds: 3600\n', { mode: 0o600 });
-
-  for (const prepare of [() => {}, () => fs.symlinkSync(outside, configFile)]) {
-    fs.rmSync(configFile, { force: true });
-    prepare();
-    const snapshot = await collectConfigLintSnapshot(data.collectOptions);
-    assert.equal(snapshot.proxy.usageQueue.status, 'unknown');
-    const findings = evaluateConfigLint(snapshot).filter((item) => item.ruleId === 'MD-L17');
-    assert.equal(findings.length, 1);
-    assert.match(findings[0].message, /could not evaluate/i);
-  }
 });
