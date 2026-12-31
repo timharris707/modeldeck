@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 // ---------------------------------------------------------------------------
 
 // The SEA daemon binary doubles as the statusline executable via this argv
-// marker (same pattern as modeldeck-internal-claude-usage-probe); it is also
+// marker (same pattern as modeldeck-internal-grok-usage-probe); it is also
 // the substring install/uninstall use to recognize ModelDeck's own command in
 // a profile's settings.json.
 export const STATUSLINE_SEA_COMMAND = 'modeldeck-internal-claude-statusline';

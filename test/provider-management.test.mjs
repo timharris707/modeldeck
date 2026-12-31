@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { createApp } from '../src/server.mjs';
-import { fetchClaudeUsage, resolveClaudeCodeVersion } from '../src/adapters/claude.mjs';
+import { askClaudeUsage } from '../src/adapters/claude-usage-ask.mjs';
 import { fetchCodexRateLimits } from '../src/adapters/codex.mjs';
 import { enumerateTranscriptFiles } from '../src/transcript-ingest.mjs';
 import assert from 'node:assert/strict';
@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
+import { fakeClaude } from './fixtures/fake-claude.mjs';
 
 function fixture(t, options = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-management-')));
@@ -97,15 +98,15 @@ for (const provider of ['claude', 'codex']) {
     assert.equal((await service.loginSpec(account.id)).requiresActivation ?? false, false);
     let probedHome;
     if (provider === 'claude') {
-      await resolveClaudeCodeVersion(async () => ({ stdout: '2.2.0' }));
-      service.fetchClaude = (options) => fetchClaudeUsage({ ...options,
-        lstat: async () => ({ isFile: () => true, isSymbolicLink: () => false, mode: 0o600 }),
-        run: async (_binary, _args, invocation) => {
-          probedHome = invocation.env.CLAUDE_CONFIG_DIR;
-          return { stdout: JSON.stringify({ five_hour: { utilization: 12 } }) };
-        },
-      });
+      const fake = fakeClaude(t);
+      service.fetchClaude = (options) => {
+        probedHome = options.claudeConfigDir;
+        return askClaudeUsage({ ...options, claudePath: fake.file, cwd: fake.folder, sourceEnv: { HOME: path.dirname(home) } });
+      };
       assert.equal((await service.refreshClaude())[0].ok, true);
+      // The plain home is the one folder Claude Code must find by itself.
+      const { env } = fake.starts()[0];
+      assert.deepEqual([env.HOME, env.CLAUDE_CONFIG_DIR, env.CLAUDE_SECURESTORAGE_CONFIG_DIR], [path.dirname(home), undefined, undefined]);
       const files = await enumerateTranscriptFiles(service.claudeProfilesDir, [{ path: home, profileSlug: account.id }]);
       assert.equal(files.files[0].path, transcript);
     } else {
@@ -430,12 +431,10 @@ test('unmanaged Claude restore, adoption, and config writers refuse before write
   const account = await service.createClaudeAccount({ label: 'Personal' });
   for (const operation of [
     () => service.adoptClaudeLegacyHome(account.id),
-    () => service.restoreClaudeActivation({ state: 'unlinked' }),
     () => service.restoreClaudeScopePins({ shellPin: null }),
     () => service.scopeClaudeSecureStorage(home),
     () => service.writeClaudeProfileSettings(path.join(home, 'settings.json'), '{}'),
     () => service.installClaudeStatusline(account.id),
-    () => service.performClaudeFlipRenewal(account, new Date().toISOString()),
     () => service.importClaudeSwapProfiles([]),
   ]) await assert.rejects(operation, { code: 'not-managed', statusCode: 409 });
   assert.equal(await service.claudeRenewalConfigDir(home), home);
@@ -574,7 +573,7 @@ test('Claude unmanage refusal preserves the profile during metadata identity loo
   assert.equal(fs.realpathSync(home), managedProfile);
 });
 
-test('moving a Claude home requires identity verification before quota or renewal', async (t) => {
+test('moving a Claude home requires identity verification before its numbers are asked for', async (t) => {
   let probes = 0;
   const { service, store } = fixture(t, {
     platform: 'darwin',
@@ -587,12 +586,10 @@ test('moving a Claude home requires identity verification before quota or renewa
     assert.equal(await service.accountAuthState(store.getAccount(account.id)), 'signin-required');
     assert.equal(service.signinReason(store.getAccount(account.id), 'signin-required'), 'missing');
     assert.equal((await service.refreshClaude())[0].ok, false);
-    assert.equal((await service.refreshClaudeAccount(account.id)).ok, false);
     assert.equal(probes, 0);
-    assert.equal((await service.renewClaudeAccount(account.id)).outcome, 'signin-required');
     service.readClaudeAuth = async () => ({ authenticated: true, identity: 'other@example.invalid' });
     assert.ok((await service.verifyAccount(account.id)).identityMismatch);
-    assert.equal((await service.refreshClaudeAccount(account.id)).ok, false);
+    assert.equal((await service.refreshClaude())[0].ok, false);
     assert.equal(probes, 0);
     service.readClaudeAuth = async () => ({ authenticated: true });
     assert.equal((await service.verifyAccount(account.id)).authenticated, false);
@@ -602,7 +599,7 @@ test('moving a Claude home requires identity verification before quota or renewa
     assert.equal((await service.verifyAccount(account.id)).authenticated, true);
     assert.equal(store.getAccount(account.id).metadata.claudeHomeNeedsVerification, undefined);
   }
-  assert.equal((await service.refreshClaudeAccount(account.id)).ok, true);
+  assert.equal((await service.refreshClaude())[0].ok, true);
   assert.equal(probes, 1);
 });
 

@@ -7,11 +7,19 @@ entry scoped to that profile's real path. Claude Code itself creates and
 manages those entries. ModelDeck never writes one and never renews a token
 itself.
 
-It does read them, for one purpose: to show usage, the daemon opens a profile's
-saved sign-in (the Keychain entry, or `.credentials.json` in the profile), asks
-Anthropic for the percentages with it, and keeps no copy. Bringing an existing
-Claude folder into ModelDeck copies that folder on the same Mac, which can
-include a sign-in file.
+It does not open them either. It asks macOS whether an entry exists, without its
+content (else whether `.credentials.json` is in the profile). For the usage
+numbers it starts the person's own `claude` with that profile's folder and sends
+the request `get_usage`, no prompt (decision 0049). Claude Code answers with its
+own sign-in and may renew it while doing so. Two programs renewing one sign-in can
+lose it, so the service takes turns in a folder: this request and every
+`claude auth status` wait for each other. Bringing an existing Claude folder into
+ModelDeck copies that folder on the same Mac, which can include a sign-in file.
+
+A plain `~/.claude` that ModelDeck does not manage is asked with neither
+`CLAUDE_CONFIG_DIR` nor `CLAUDE_SECURESTORAGE_CONFIG_DIR` set. With either one,
+even set to `~/.claude`, Claude Code looks for another Keychain entry and seems
+signed out.
 
 ModelDeck sets Claude up with the profile's own sign-in and nothing else: no
 proxy address and no proxy key (decision 0047). A profile an older version routed
@@ -145,8 +153,8 @@ The last row is new for a window that used to have the pair. The Keychain item i
 named after the text of the path, and a link is not followed. So leave the
 variable out to run on the active subscription, or name the real folder.
 
-A process ModelDeck starts itself (sign-in, renewal, `modeldeck launch`) still
-gets both, always the same string.
+A process ModelDeck starts itself for a managed profile (sign-in, the usage
+request, `modeldeck launch`) still gets both, always the same string.
 
 A terminal app hands every new window the environment it was opened with, so
 an inherited launchd pin would keep all of them on the profile that was active
@@ -201,13 +209,13 @@ What is NOT protected:
 
   So for a NEW child process the credential READ follows
   `CLAUDE_SECURESTORAGE_CONFIG_DIR`, and the identity fields come from
-  `.claude.json` in `CLAUDE_CONFIG_DIR` — the two are separable, which is what
-  #263's renewal fix depends on. Whether the token WRITE (a refresh) follows
-  the same variable is not directly measured here; the supporting evidence is
-  the field record — non-active profiles renew via the no-flip rung and are
-  verified afterward by re-probing that profile's OWN credential
-  (`probeClaudeRenewal`), which is the authoritative check and reports
-  `failed` if a refresh ever landed elsewhere.
+  `.claude.json` in `CLAUDE_CONFIG_DIR` — the two are separable. The check of
+  who is signed in depends on that for a profile that still has ModelDeck's old
+  key setting. Whether the token WRITE (Claude Code renewing its sign-in) follows
+  the same variable was not measured here. Up to 1.1.32 ModelDeck renewed idle
+  profiles without switching to them, and checked each one afterwards by reading
+  usage with that profile's own sign-in. It renews nothing any more (decision
+  0049).
 
   This qualification exists because issue #252's stated premise leans on the
   unqualified sentence. Re-derive #252's hazard model against the table above
@@ -331,4 +339,5 @@ them: env-derived on 2.1.215 (the known-good minimum for scoped
 verification, older versions degrade), resolved-`~/.claude`-derived from
 2.1.216 on (issue #99 — sign-ins become activation-driven there). Every one
 of these behaviors is version-fragile: revalidate all of this on every
-Claude Code upgrade.
+Claude Code upgrade. The same goes for `get_usage`, which Anthropic calls
+experimental.

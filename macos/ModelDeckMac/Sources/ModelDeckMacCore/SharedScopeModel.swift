@@ -98,7 +98,7 @@ public struct SharedScopeSkippedItem: Codable, Equatable, Sendable {
 /// The decided body of `POST /api/shared-scope/{enable|disable}`
 /// (`{"sharedScope": {enabled, merged, conflicts, skipped}}`) and of
 /// `/api/state`'s `sharedScope.lastOutcome`. Decoding is deliberately
-/// shape-tolerant (the `renew`/`activation` policy): unknown outcome fields
+/// shape-tolerant (the `activation` policy): unknown outcome fields
 /// are ignored, absent arrays read as empty, and an unexpected shape reads
 /// as the inert disabled outcome rather than failing the caller's decode.
 public struct SharedScopeOutcome: Codable, Equatable, Sendable {
@@ -139,7 +139,7 @@ public struct SharedScopeOutcome: Codable, Equatable, Sendable {
 
 /// `/api/state` top-level `sharedScope: {enabled, lastOutcome|null}`. The
 /// WHOLE object is optional on `DeckState` for daemon-version skew (the #174
-/// claudeStatusline / #196 renew decoding precedents): a pre-#204 daemon
+/// claudeStatusline decoding precedent): a pre-#204 daemon
 /// omits it entirely and the Settings section renders nothing at all.
 public struct SharedScopeStatus: Codable, Equatable, Sendable {
     public var enabled: Bool
@@ -182,7 +182,7 @@ extension DaemonClient: SharedScopeControlling {}
 // MARK: - Pinned strings + outcome presentation
 
 /// Single-source calm strings and pure derivations for the shared-scope
-/// surfaces (the `AccountRenew` pattern) — the Settings section, the
+/// surfaces — the Settings section, the
 /// confirmation sheets, and the inline outcome can never drift apart.
 public enum SharedScope {
     public static let toggleTitle = "Share tools & memory across Claude subscriptions"
@@ -265,7 +265,7 @@ public enum SharedScope {
 
 // MARK: - State machine
 
-/// Enable/disable state machine (issue #204), the `AccountRenewModel` shape:
+/// Enable/disable state machine (issue #204):
 /// idle → confirming → running → finished(outcome), plus calm slots for the
 /// 409 "already in progress" refusal and transport failures. State honesty
 /// (the #68 echo-loop lesson applied to a toggle): the switch always renders

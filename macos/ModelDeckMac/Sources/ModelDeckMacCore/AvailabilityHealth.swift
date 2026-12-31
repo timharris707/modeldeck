@@ -516,7 +516,7 @@ public enum AvailabilityHealthEngine {
             // flagged account whose live session is producing fresh
             // server-truth (statusline captures, #174) is real capacity and
             // must count; the auth flag stays untouched on the account so
-            // renewal candidacy and the card notice keep their own stories.
+            // the card notice keeps its own story.
             // `duplicate-token` is the one hard authState exclusion left:
             // two profiles holding the SAME login would double-count one
             // subscription's capacity no matter how fresh the data is.
@@ -579,7 +579,6 @@ public enum AvailabilityHealthEngine {
     private static func authReason(_ authState: String) -> String {
         switch authState {
         case "signin-required": return "sign in needed"
-        case "keychain-denied": return "needs Keychain access"
         case "duplicate-token": return "duplicate login"
         default: return "auth state \(authState)"
         }

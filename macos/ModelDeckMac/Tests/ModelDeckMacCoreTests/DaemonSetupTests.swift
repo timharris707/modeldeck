@@ -1085,7 +1085,7 @@ final class KeychainPromptCoachingTests: XCTestCase {
         await model.consentToInstall()
         XCTAssertEqual(model.phase, .quiet)
         XCTAssertTrue(model.keychainPromptCoachingActive,
-                      "a fresh registration means the daemon is not yet in the credential ACLs")
+                      "the service's first start reads its own key, and macOS asks")
     }
 
     func testCoachingStaysActiveThroughApprovalWait() async {
@@ -1096,8 +1096,8 @@ final class KeychainPromptCoachingTests: XCTestCase {
         XCTAssertEqual(model.phase, .awaitingApproval)
         XCTAssertTrue(model.keychainPromptCoachingActive)
 
-        // "Check Again" re-evaluates; the coaching must survive — the first
-        // refresh (and its Keychain prompts) still hasn't happened.
+        // "Check Again" re-evaluates; the coaching must survive — the service
+        // still hasn't started and read its key.
         registrar.statusValue = .enabled
         marker.registeredCommit = "new"
         await model.retry()
@@ -1139,10 +1139,8 @@ final class KeychainPromptCoachingTests: XCTestCase {
     }
 
     func testCoachingCopyCarriesTheLoadBearingGuidance() {
-        XCTAssertTrue(SystemPromptCoaching.keychainBody.contains("Always Allow"))
-        XCTAssertTrue(SystemPromptCoaching.keychainBody.contains("one prompt per subscription"))
-        XCTAssertTrue(SystemPromptCoaching.keychainBody.contains("from macOS itself"))
-        XCTAssertTrue(SystemPromptCoaching.keychainBody.contains("won't re-prompt"))
+        // One prompt, for ModelDeck's own key: Claude Code reads its own sign-in.
+        XCTAssertEqual(SystemPromptCoaching.keychainHeadline, "Next: a Keychain permission prompt")
         XCTAssertTrue(SystemPromptCoaching.loginItemsConsentNote.contains("macOS, not ModelDeck"))
     }
 
@@ -1163,15 +1161,6 @@ final class KeychainPromptCoachingTests: XCTestCase {
         XCTAssertTrue(body.contains("Always Allow"))
         XCTAssertTrue(body.contains("login password"),
                       "the prompt asks for the login keychain password — say so ahead of time")
-    }
-
-    /// The prompts fire in a fixed order — service token at daemon startup,
-    /// per-subscription only after an account exists — and the card renders
-    /// `keychainBodiesInPromptOrder` verbatim, so this pins the UI order.
-    func testServiceTokenExplanationRendersBeforeThePerSubscriptionOne() {
-        XCTAssertEqual(SystemPromptCoaching.keychainBodiesInPromptOrder,
-                       [SystemPromptCoaching.serviceTokenBody,
-                        SystemPromptCoaching.keychainBody])
     }
 
     /// Issue #588's mandate, pinned structurally: by the time the install

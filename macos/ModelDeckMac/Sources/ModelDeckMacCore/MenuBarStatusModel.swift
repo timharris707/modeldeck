@@ -773,7 +773,7 @@ public final class MenuBarStatusModel: ObservableObject {
             "Usage data is older than expected — Refresh forces a fresh provider poll."
         /// Tooltip for the neutral explained-staleness summary (issue #168).
         public static let explainedTooltip =
-            "Idle, signed-out, or Keychain-blocked subscriptions pause their usage data; live subscriptions are up to date. Click for details."
+            "Idle or signed-out subscriptions pause their usage data; live subscriptions are up to date. Click for details."
 
         public var text: String
         public var isStale: Bool
@@ -797,8 +797,8 @@ public final class MenuBarStatusModel: ObservableObject {
     /// (older daemons); nil before the first load.
     /// Issue #168 (Tim's decision): the amber alarm fires ONLY for
     /// unexplained staleness. When every stale enabled account's age is
-    /// explained by its card state (idle-decay #149, signed-out #114/#164,
-    /// Keychain-blocked #98), the footer renders a neutral summary instead
+    /// explained by its card state (idle-decay #149, signed-out #114/#164),
+    /// the footer renders a neutral summary instead
     /// ("Live subscriptions current · 3 idle") — an idle deck surviving Refresh
     /// is expected behavior, not a contradiction.
     public func footerStatus(now: Date? = nil) -> FooterStatus? {
@@ -855,15 +855,5 @@ public final class MenuBarStatusModel: ObservableObject {
         // Issue #90: same effective-cadence basis as the footer — the cap
         // slowing refresh must never falsely mark cards stale.
         row.staleness(now: now ?? clock(), autoRefreshInterval: stalenessInterval)
-    }
-
-    /// Issue #264: the sign-in notice for one deck card, computed against
-    /// the same effective cadence as `cardStaleness` — the `.idle` tone
-    /// upgrades to `.liveIdle` while the account's data is fresh (a running
-    /// session's statusline captures), instead of claiming the data is
-    /// paused. The one clock decides both the stale marker and this tone,
-    /// so a card can never say "live" and "stale" at once.
-    public func signInRecovery(for row: DeckAccountRow, now: Date? = nil) -> DeckFreshness.SignInRecovery? {
-        row.signInRecovery(now: now ?? clock(), autoRefreshInterval: stalenessInterval)
     }
 }

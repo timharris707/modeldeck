@@ -6,7 +6,7 @@ export const DEFAULT_DAEMON_ERROR_LOG_CHECK_INTERVAL_MS = 30_000;
 
 const BOOTSTRAP_PID_ENV = 'MODELDECK_DAEMON_STDERR_BOOTSTRAP_PID';
 export const INTERNAL_SEA_COMMANDS = new Set([
-  'modeldeck-internal-claude-usage-probe',
+  'modeldeck-internal-claude-usage-probe', // asked for by services up to 1.1.32
   'modeldeck-internal-claude-statusline',
   'modeldeck-internal-grok-usage-probe',
 ]);

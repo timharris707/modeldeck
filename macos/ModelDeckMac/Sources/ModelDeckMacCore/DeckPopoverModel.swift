@@ -515,35 +515,39 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// Issue #89: this card's staleness marker, or nil while its data is
     /// fresh. Pure derivation so the threshold math is unit-testable; the
     /// view calls this with the app's effective auto-refresh interval.
-    /// Issue #98: suppressed while the keychain recovery notice is up — one
-    /// notice per card, and the actionable one wins over the bare age line
-    /// (the denial is WHY the data is aging).
-    /// Issue #114: likewise suppressed while the sign-in recovery notice is
-    /// up — one notice per card, and "Sign in needed" explains the aging
-    /// data better than the age itself.
+    /// Issue #114: suppressed while the sign-in recovery notice is up — one
+    /// notice per card, and "Sign in needed" explains the aging data better
+    /// than the age itself.
     /// Issue #149 (Tim directive): the calm idle tone suppresses it the
     /// same way — the split changes wording/tone/color on the ONE notice
     /// line, never the card's footprint or notice count.
     /// A notice about the settings does not say the numbers are old, so there
     /// the age stays, and the column total leaves the card out.
     public func staleness(now: Date, autoRefreshInterval: TimeInterval) -> DeckFreshness.CardStaleness? {
-        guard keychainRecovery == nil, signInRecovery?.explainsOldNumbers != true,
-              !DeckFreshness.usagePageCovers(account, proxy: proxy) else { return nil }
+        guard !anotherLineSaysWhy else { return nil }
         return DeckFreshness.cardStaleness(
             newestObservedAt: newestObservedAt,
             lastRefreshError: account.lastRefreshError,
             now: now,
-            autoRefreshInterval: autoRefreshInterval
+            autoRefreshInterval: DeckFreshness.ageInterval(
+                for: account.provider, autoRefreshInterval: autoRefreshInterval
+            )
         )
     }
 
-    /// Issue #98: non-nil when macOS denied the daemon's read of this
-    /// account's existing Keychain credentials (dismissed prompt). The card
-    /// renders it as an actionable warning line — "ModelDeck needs Keychain
-    /// access" with the Refresh + Always Allow coaching in the tooltip —
-    /// instead of silently stale-looking data.
-    public var keychainRecovery: DeckFreshness.KeychainAccessRecovery? {
-        DeckFreshness.keychainRecovery(for: account)
+    /// The sign-in notice or the usage page line already says why the numbers
+    /// are old or missing.
+    private var anotherLineSaysWhy: Bool {
+        signInRecovery?.explainsOldNumbers == true || DeckFreshness.usagePageCovers(account, proxy: proxy)
+    }
+
+    /// What the open card says when it has no window to show. A card that never
+    /// had a reading has no age line, so the last refresh error goes here.
+    public var noWindowsText: String {
+        guard newestObservedAt == nil, !anotherLineSaysWhy,
+              let message = account.lastRefreshError?.message, !message.isEmpty
+        else { return "No usage windows reported" }
+        return DeckFreshness.refreshErrorIndicatesMissingHelper(message) ? DeckFreshness.helperMissingReason : message
     }
 
     /// The usage page, rather than a local sign-in, explains these cards (#832).
@@ -565,37 +569,14 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     }
 
     /// Issue #114: non-nil when the daemon reported `signin-required` — the
-    /// stored sign-in is missing or expired (for Claude, the structural fate
-    /// of every non-active account under CLI ≥ 2.1.216). The card renders an
-    /// actionable "Sign in needed" line instead of a bare stale age.
-    /// Mutually exclusive with `keychainRecovery` (single-valued authState).
+    /// stored sign-in is missing or expired. The card renders an actionable
+    /// "Sign in needed" line instead of a bare stale age.
     /// Issue #149: carries `tone` — `.idle` (reason "expired": calm
     /// idle-decay copy, neutral styling) vs `.signedOut` (reason "missing"
     /// or an old daemon: today's alarm verbatim). Same slot, same #118
     /// one-click path either way.
     public var signInRecovery: DeckFreshness.SignInRecovery? {
         DeckFreshness.signInRecovery(for: account, proxy: proxy)
-    }
-
-    /// Issue #264: the clocked variant the deck card renders — upgrades the
-    /// `.idle` tone to `.liveIdle` while this account's newest observation
-    /// is fresh by the same 2×-interval rule as `staleness(now:...)` (a
-    /// running session's statusline captures are server-truth; the card
-    /// must not claim the data is paused). Nil-ness matches the clock-free
-    /// `signInRecovery` exactly, so warning-slot reconciliation
-    /// (`liveWarningIDs`) and the notice-suppression logic never disagree
-    /// with what the card shows.
-    public func signInRecovery(
-        now: Date,
-        autoRefreshInterval: TimeInterval
-    ) -> DeckFreshness.SignInRecovery? {
-        DeckFreshness.signInRecovery(
-            for: account,
-            newestObservedAt: newestObservedAt,
-            now: now,
-            autoRefreshInterval: autoRefreshInterval,
-            proxy: proxy
-        )
     }
 
     /// How this row's active marker renders when `isActive`: the full
@@ -1746,8 +1727,8 @@ public final class DeckPopoverModel: ObservableObject {
     /// Issue #113 (CodeRabbit): SwiftUI does NOT reset an `isPresented`
     /// binding when the anchoring `.popover` leaves the hierarchy — if a
     /// warning affordance disappears while its explanation is up (a stale
-    /// account refreshes, keychain access is granted, the cadence cap
-    /// lifts), `presentedWarning` would stay set and desync the
+    /// account refreshes, the cadence cap lifts), `presentedWarning` would
+    /// stay set and desync the
     /// one-at-a-time slot. Every fresh deck state runs this reconcile: a
     /// presented warning whose affordance is no longer live is cleared.
     public func reconcileWarnings(
@@ -1813,9 +1794,6 @@ public final class DeckPopoverModel: ObservableObject {
         for row in rows {
             if row.account.hasDuplicateToken {
                 live.insert(DeckWarningID(topic: .duplicateToken, elementID: row.id))
-            }
-            if row.keychainRecovery != nil {
-                live.insert(DeckWarningID(topic: .keychainAccess, elementID: row.id))
             }
             if row.signInRecovery != nil {
                 live.insert(DeckWarningID(topic: .signInRequired, elementID: row.id))
@@ -2241,7 +2219,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// remaining. It is a PURE presentation filter applied only in `columns(for:)`
     /// / `interleavedRows(for:)` — the deck's render path. Every functional
     /// consumer (menu-bar %, Availability Health, notifications,
-    /// /api/capacity, refresh, renewal) reads `DeckState`/snapshots directly
+    /// /api/capacity, refresh) reads `DeckState`/snapshots directly
     /// and never consults any of this, so a hidden account still counts
     /// everywhere non-visual (pinned by the #319 suite).
     /// App-local (UserDefaults, the #73 pattern), never synced to the

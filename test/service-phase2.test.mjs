@@ -1256,76 +1256,12 @@ test('Claude refresh isolates per-profile failures and never rotates accounts', 
   } finally { data.close(); }
 });
 
-test('Claude refresh keeps credential expiry private while threading it to the scheduler (issue #265)', async () => {
-  const expiresAt = Date.parse('2097-06-05T04:03:02.100Z');
-  const data = fixture({
-    claudeCredentialsPresent: async () => true,
-    fetchClaude: async () => {
-      const snapshots = [{ scope: 'weekly', usedPercent: 15, source: 'fixture' }];
-      Object.defineProperty(snapshots, 'expiresAt', { value: expiresAt, enumerable: false });
-      return snapshots;
-    },
-  });
-  try {
-    const account = data.store.saveAccount({ provider: 'claude', label: 'Work', profileRef: data.firstHome });
-    const results = await data.service.refreshClaude();
-    assert.deepEqual(results, [{ accountId: account.id, ok: true, snapshotCount: 1 }]);
-    assert.equal(data.service.claudeCredentialExpiries.get(account.id), expiresAt);
-
-    for (const payload of [results, await data.service.state()]) {
-      const serialized = JSON.stringify(payload);
-      assert.doesNotMatch(serialized, new RegExp(String(expiresAt)));
-      assert.doesNotMatch(serialized, /"expiresAt"/);
-    }
-    assert.equal(await data.service.deleteAccount(account.id), true);
-    assert.equal(data.service.claudeCredentialExpiries.has(account.id), false);
-  } finally { data.close(); }
-});
-
 // Issue #89 — per-account refresh failures must surface instead of being
 // dropped by refreshAll, and a credentials-expired failure must flip the
 // account's auth chip even though the presence probe still sees credentials.
 
-const EXPIRED_OAUTH_ERROR = 'Claude usage refresh failed: stored OAuth credentials have expired; sign in explicitly before refreshing';
-
-// Issue #98 — the probe's denied-Keychain-read message as it arrives through
-// the fetchClaude stderr wrapping (see KEYCHAIN_DENIED_ERROR in
-// src/adapters/claude-usage-probe.mjs).
-const KEYCHAIN_DENIED_REFRESH_ERROR = "Claude usage refresh failed: Claude usage probe failed: macOS Keychain blocked ModelDeck's background service from reading this account's stored sign-in (a dismissed permission prompt does this); click Refresh and choose Always Allow when macOS asks again";
-
-test('denied Keychain read flips the account chip to keychain-denied, not signin-required (issue #98)', async () => {
-  let deny = true;
-  const data = fixture({
-    // The item exists, so the presence probe keeps saying "ok" — exactly
-    // the state a dismissed prompt leaves behind.
-    claudeCredentialsPresent: async () => true,
-    fetchClaude: async ({ claudeConfigDir }) => {
-      if (deny && claudeConfigDir === data.secondHome) throw new Error(KEYCHAIN_DENIED_REFRESH_ERROR);
-      return [{ scope: 'weekly', usedPercent: 15, source: 'fixture' }];
-    },
-  });
-  try {
-    const first = data.store.saveAccount({ provider: 'claude', label: 'First', profileRef: data.firstHome, isDefault: true });
-    const second = data.store.saveAccount({ provider: 'claude', label: 'Second', profileRef: data.secondHome });
-    await data.service.refreshAll();
-
-    let state = await data.service.state();
-    assert.equal(state.accounts.find((account) => account.id === first.id).authState, 'ok');
-    const denied = state.accounts.find((account) => account.id === second.id);
-    assert.equal(denied.authState, 'keychain-denied');
-    assert.match(denied.lastRefreshError.message, /Keychain blocked ModelDeck/);
-    assert.match(denied.lastRefreshError.message, /Always Allow/);
-
-    // The user clicked Refresh and chose Always Allow: the next successful
-    // pass clears both the error and the chip.
-    deny = false;
-    await data.service.refreshAll();
-    state = await data.service.state();
-    const recovered = state.accounts.find((account) => account.id === second.id);
-    assert.equal(recovered.authState, 'ok');
-    assert.equal(recovered.lastRefreshError, undefined);
-  } finally { data.close(); }
-});
+// Only the Grok probe still says this; the rule is the same for every account.
+const EXPIRED_OAUTH_ERROR = 'stored OAuth credentials have expired; sign in explicitly before refreshing';
 
 test('per-account refresh failures propagate into state and clear on the next success', async () => {
   let failSecond = true;
@@ -1386,12 +1322,11 @@ test('expired stored OAuth flips the account auth chip to signin-required despit
 });
 
 // Issue #149 — the ADDITIVE `signinReason` beside authState: "expired" is
-// idle-decay (credentials present, Claude Code renews them on next use, the
-// deck renders the calm idle notice); "missing" is the only genuine sign-out
-// (today's alarm). Both probe messages are pinned VERBATIM here and in
-// adapters.test.mjs so probe wording drift fails loudly instead of silently
-// re-alarming every idle account. authState values themselves are unchanged.
-const MISSING_OAUTH_ERROR = 'Claude usage refresh failed: stored OAuth credentials are unavailable; sign in explicitly before refreshing';
+// idle-decay (credentials present, the CLI renews them on next use, the deck
+// renders the calm idle notice); "missing" is the only genuine sign-out
+// (today's alarm). Claude is never "expired": Claude Code renews its own
+// sign-in while answering (decision 0049). authState values are unchanged.
+const MISSING_OAUTH_ERROR = 'This subscription is signed out; sign in explicitly before refreshing';
 
 test('expired-credentials refresh failure carries signinReason "expired" (issue #149)', async () => {
   const data = fixture({
@@ -1543,25 +1478,6 @@ test('re-login after token_invalidated clears the alarm without waiting for the 
     const recovered = (await data.service.state()).accounts[0];
     assert.equal(recovered.authState, 'ok');
     assert.equal(recovered.lastRefreshError, undefined);
-  } finally { data.close(); }
-});
-
-test('keychain-denied precedence is untouched: no signinReason rides along (issues #98/#149)', async () => {
-  const data = fixture({
-    claudeCredentialsPresent: async () => true,
-    fetchClaude: async ({ claudeConfigDir }) => {
-      if (claudeConfigDir === data.secondHome) throw new Error(KEYCHAIN_DENIED_REFRESH_ERROR);
-      return [{ scope: 'weekly', usedPercent: 15, source: 'fixture' }];
-    },
-  });
-  try {
-    data.store.saveAccount({ provider: 'claude', label: 'First', profileRef: data.firstHome, isDefault: true });
-    const second = data.store.saveAccount({ provider: 'claude', label: 'Second', profileRef: data.secondHome });
-    await data.service.refreshAll();
-
-    const account = (await data.service.state()).accounts.find((item) => item.id === second.id);
-    assert.equal(account.authState, 'keychain-denied');
-    assert.equal('signinReason' in account, false);
   } finally { data.close(); }
 });
 

@@ -65,7 +65,7 @@ instead of asserting.
 
 | id | check | severity | incident source |
 | --- | --- | --- | --- |
-| MD-L01 | `apiKeyHelper` present in a managed profile's `settings.json` (kills the identity read, so auto-renewal silently dies) | error | #263 |
+| MD-L01 | `apiKeyHelper` present in a managed profile's `settings.json` (Claude Code then uses that key instead of the profile's own sign-in) | error | #263 |
 | MD-L02 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` set in a managed profile's `settings.json` env. An empty string counts as not set, as it does for Claude Code | error | #224 |
 | MD-L03 | `ANTHROPIC_BASE_URL` in `settings.json` pointing anywhere but `https://api.anthropic.com` | warn | #224 (the classification half), decision 0047 |
 | MD-L04 | `~/.claude` missing, not a symlink, or resolving outside the managed profiles dir while managed accounts exist; same for `~/.codex` vs `<DATA_DIR>/codex-profiles` (or its override), including a stale legacy target after migration | error | #62, #66, #647, onboarding runbook |

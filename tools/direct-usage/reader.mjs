@@ -1,20 +1,23 @@
 // Direct usage reader (#834): what Claude Code itself reported about an
 // account's plan limits, read on the machine where the account is signed in.
 //
-// Sources, both documented by Anthropic and both handed over by Claude Code:
+// Sources, all handed over by Claude Code. Anthropic documents the first two:
 //   - T3 conversations (Agent SDK): the `rate_limit_event` message, which T3
 //     saves in ~/.t3/userdata/logs/provider/*.log. Each line names the T3
 //     entry; T3's settings.json gives that entry's account folder.
 //   - terminal `claude`: the status line payload's `rate_limits`, which
 //     statusline.mjs saves per folder under ~/.cache/modeldeck/direct-usage/
 //     terminal/ (#838).
+//   - Claude Code's own last answer about the limits, which it keeps in the
+//     account folder's .claude.json, with its time and account, whoever asked
+//     for it: T3, a terminal, ModelDeck or the usage page.
 // With MD_DIRECT_CODEX=1, also what Codex reported about a ChatGPT account:
 // the `rate_limits` it saves in its own session files (#871).
 //
 // Safety contract: this file never opens a credential file or the Keychain
 // and never makes a network call. From each account folder's .claude.json it
-// keeps only the account uuid and plan name. It is self-contained (Node
-// built-ins only) so the Studio's page can pipe it over SSH:
+// keeps only the account and organization ids, the plan name and the limits. It is
+// self-contained (Node built-ins only) so the Studio's page can pipe it over SSH:
 //   ssh host 'MD_DIRECT_READER_MAIN=1 node --input-type=module' < reader.mjs
 // It prints one JSON object. A small cache under ~/.cache/modeldeck lets each
 // run read only new log bytes; MD_DIRECT_NO_CACHE=1 reads everything and
@@ -30,6 +33,7 @@ export const KEEP_MS = 8 * DAY;          // a weekly window plus a day
 export const MAX_READINGS = 4000;
 const UNATTRIBUTED = 'unattributed';
 const CHUNK = 8 * 1024 * 1024;
+const CLOCK_SKEW_MS = 5 * 60_000;
 const LINE_HEAD = /^\[([^\]]{10,40})\] [A-Z]{1,12}: /;
 const INSTANCE = /provider-instance:([A-Za-z0-9._-]{1,80})/;
 // #866 (Tim, 2026-11-21: "use it"): T3's undocumented second weekly window,
@@ -52,7 +56,8 @@ export function defaultPaths(home = os.homedir(), env = process.env) {
 
 // The account folders: every directory under ~/.claude-accounts whose
 // .claude.json names an account. Only identity-free display fields leave.
-export function readFolders(accountsDir) {
+// `saved` gets Claude Code's own last answer about the limits, per folder.
+export function readFolders(accountsDir, saved = new Map()) {
   let names;
   // No accounts folder means no direct sign-ins; any other failure must reach
   // the page as a failed read, so it keeps its last cards and warns (#834 review).
@@ -63,17 +68,20 @@ export function readFolders(accountsDir) {
   const folders = [];
   for (const d of names) {
     if (!d.isDirectory() || d.name.startsWith('.')) continue;
-    const f = folderAccount(path.join(accountsDir, d.name), d.name);
+    const f = folderAccount(path.join(accountsDir, d.name), d.name, saved);
     if (f) folders.push(f);
   }
   return folders.sort((a, b) => a.folder.localeCompare(b.folder));
 }
 
 // One account folder's identity-free display fields, or null.
-function folderAccount(dir, folder) {
-  let oauth;
-  try { oauth = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')).oauthAccount; } catch { return null; }
+function folderAccount(dir, folder, saved) {
+  let file;
+  try { file = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')); } catch { return null; }
+  const oauth = file?.oauthAccount;
   if (!oauth || typeof oauth.accountUuid !== 'string') return null;
+  const answer = file.cachedUsageUtilization;
+  if (answer?.accountUuid === oauth.accountUuid) saved.set(folder, answer); // not one from an account before
   return {
     folder,
     accountUuid: oauth.accountUuid,
@@ -89,7 +97,7 @@ function folderAccount(dir, folder) {
 // #853: account folders outside the accounts directory that a terminal capture
 // names by absolute path (agent homes). Their account is read at read time,
 // like every other folder's, so a reading stays with the account that made it.
-export function captureFolders(terminalDir, known) {
+export function captureFolders(terminalDir, known, saved = new Map()) {
   let names;
   try { names = fs.readdirSync(terminalDir).filter((n) => n.endsWith('.json')); } catch { return []; }
   const out = [];
@@ -98,7 +106,7 @@ export function captureFolders(terminalDir, known) {
     try { c = JSON.parse(fs.readFileSync(path.join(terminalDir, name), 'utf8')); } catch { continue; }
     if (typeof c?.dir !== 'string' || !path.isAbsolute(c.dir) || `${c.folder}.json` !== name
       || path.basename(c.dir).replace(/^\.+/, '') !== c.folder || known.has(c.folder)) continue;
-    const f = folderAccount(c.dir, c.folder);
+    const f = folderAccount(c.dir, c.folder, saved);
     if (f) { out.push(f); known.add(c.folder); }
   }
   return out;
@@ -175,6 +183,37 @@ export function activityFromLine(line, entryFolders) {
   if (!head || !entry || !entryFolders.has(entry)) return null;
   const at = Date.parse(head[1]);
   return Number.isNaN(at) ? null : { at, folder: entryFolders.get(entry) };
+}
+
+// Claude Code's own last answer per folder -> readings. It names a model's own
+// week ("Fable"), so that row is confirmed. It does not name the organization, so
+// one from before its folder moved to another plan of the same login is skipped.
+export function savedReadings(folders, saved, orgSince, now) {
+  const out = [];
+  for (const { folder, accountUuid, organizationUuid } of folders) {
+    const { fetchedAtMs, utilization } = saved.get(folder) ?? {};
+    const at = finite(fetchedAtMs);
+    if (at == null || at > now + CLOCK_SKEW_MS || at < (orgSince.get(folder) ?? 0)) continue;
+    const rows = [['5-hour', 'five_hour'], ['weekly', 'seven_day']]
+      .map(([scope, key]) => [scope, utilization?.[key]?.utilization, utilization?.[key]?.resets_at]);
+    for (const w of Array.isArray(utilization?.limits) ? utilization.limits : []) {
+      const name = w?.kind === 'weekly_scoped' ? w.scope?.model?.display_name : null;
+      const model = typeof name === 'string' ? name.trim().slice(0, 40) : '';
+      if (model) rows.push([`${model[0].toUpperCase()}${model.slice(1)} weekly`, w.percent, w.resets_at]);
+    }
+    for (const [scope, percent, resetsAt] of rows) {
+      const used = finite(percent);
+      if (used == null || used < 0) continue;
+      out.push({
+        folder, accountUuid, organizationUuid, entry: null, source: 'claude-code', scope,
+        usedPercent: Math.min(100, Math.round(used * 10) / 10),
+        resetsAt: isoSec(Date.parse(resetsAt) / 1000),
+        status: null,
+        observedAt: new Date(at).toISOString(),
+      });
+    }
+  }
+  return out;
 }
 
 // #838: the terminal status line's last capture per folder -> readings. Each
@@ -369,8 +408,9 @@ function readNewLines(file, offset, size, onLine) {
 
 export function collect({ paths = defaultPaths(), now = Date.now(), useCache = true, codex = false } = {}) {
   const cache = useCache ? loadCache(paths.cacheFile) : loadCache('');
-  const folders = readFolders(paths.accountsDir);
-  folders.push(...captureFolders(paths.terminalDir, new Set(folders.map((f) => f.folder))));
+  const saved = new Map();
+  const folders = readFolders(paths.accountsDir, saved);
+  folders.push(...captureFolders(paths.terminalDir, new Set(folders.map((f) => f.folder)), saved));
   const uuidOf = new Map(folders.map((f) => [f.folder, f.accountUuid]));
   const orgOf = new Map(folders.map((f) => [f.folder, f.organizationUuid]));
   // #859 review: remember each folder's organization between runs; when it
@@ -420,11 +460,25 @@ export function collect({ paths = defaultPaths(), now = Date.now(), useCache = t
   }
   for (const name of Object.keys(cache.files)) if (!seen.has(name)) delete cache.files[name];
   for (const r of readTerminal(paths.terminalDir)) cache.readings.push(r);
+  for (const r of savedReadings(folders, saved, orgSince, now)) cache.readings.push(r);
 
   const cutoff = now - KEEP_MS;
-  const keyOf = (r) => `${r.folder}|${r.scope}|${r.source}|${r.observedAt}|${r.usedPercent}`;
+  // Idle accounts are asked about too, so saved answers keep two readings per
+  // percent of each window and do not fill the cap: the newest, and the first,
+  // which is when the graph moved. To the minute, as one window's reset can
+  // differ by a second.
+  const keyOf = (r) => (r.source === 'claude-code'
+    ? `${r.folder}|${r.accountUuid}|${r.organizationUuid}|${r.scope}|${r.source}|${Math.round(Date.parse(r.resetsAt) / 60_000)}|${r.usedPercent}`
+    : `${r.folder}|${r.scope}|${r.source}|${r.observedAt}|${r.usedPercent}`);
   const unique = new Map();
-  for (const r of cache.readings) if (Date.parse(r.observedAt) >= cutoff) unique.set(keyOf(r), r);
+  const first = new Map();
+  for (const r of cache.readings) {
+    if (Date.parse(r.observedAt) < cutoff) continue;
+    const key = keyOf(r);
+    if (!(unique.get(key)?.observedAt > r.observedAt)) unique.set(key, r);
+    if (r.source === 'claude-code' && !(first.get(key)?.observedAt <= r.observedAt)) first.set(key, r);
+  }
+  for (const [key, r] of first) if (r.observedAt !== unique.get(key).observedAt) unique.set(`${key}|first`, r);
   // The cap trims history, never a window's latest reading (#834 review).
   const sorted = [...unique.values()].sort((a, b) => a.observedAt.localeCompare(b.observedAt));
   const latest = new Map(sorted.map((r) => [`${r.folder}|${r.scope}`, r]));

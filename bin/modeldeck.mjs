@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
 import { evaluateCapacity } from '../src/capacity.mjs';
-import { addAccount, runInTerminal, signin } from '../src/signin-cli.mjs';
+import { addAccount, refresh, runInTerminal, signin } from '../src/signin-cli.mjs';
 import { resolveMutationToken } from '../src/token.mjs';
 import { configLintFailureFindings, evaluateConfigLint, renderConfigLintTable } from '../src/config-linter.mjs';
 import { collectConfigLintSnapshot, configLintSnapshotOptions } from '../src/config-linter-snapshot.mjs';
@@ -148,7 +148,9 @@ if (command === 'serve') {
       if (result.status === 'critical') process.exitCode = 2;
       else if (['stale', 'unknown'].includes(result.status)) process.exitCode = 3;
     } else if (command === 'refresh') {
-      console.log(JSON.stringify(await service.refreshAll(), null, 2));
+      const { token } = resolveMutationToken();
+      const result = await refresh({ daemonUrl: `http://127.0.0.1:${PORT}`, token }) ?? await service.refreshAll();
+      console.log(JSON.stringify(result, null, 2));
     } else if (command === 'account' && args[0] === 'add') {
       const [, provider, label, ...tail] = args;
       const profileRef = tail[0]?.startsWith('--') ? undefined : tail.shift();

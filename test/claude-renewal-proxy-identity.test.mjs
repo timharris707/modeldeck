@@ -9,36 +9,28 @@ import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
 import { createApp } from '../src/server.mjs';
 
-// Issue #263 (Tim, 2026-08-05). Four of his six Claude accounts went idle every
-// ~8h and stayed idle until he signed in by hand; the other two healed
-// themselves inside one 5-minute tick. The four were exactly the four whose
-// profile settings.json carries an `apiKeyHelper` for the CLIProxyAPI route.
-//
-// Hand-tested against CLI 2.1.223 — the test #176 specified and closed
-// "by construction" without running:
+// Issue #263 (Tim, 2026-08-05). A profile whose settings.json carries an
+// `apiKeyHelper` — ModelDeck up to 1.1.30 wrote one for the proxy — hides who is
+// signed in there. Hand-tested against CLI 2.1.223:
 //
 //   profile WITHOUT apiKeyHelper → {"loggedIn":true,"authMethod":"claude.ai",
 //                                   "email":"…","subscriptionType":"max"}
 //   profile WITH    apiKeyHelper → {"loggedIn":true,"authMethod":"api_key_helper"}
 //
 // The helper outranks the stored OAuth credential, so `claude auth status
-// --json` names NOBODY. claudeRenewalIdentityMatches is fail-closed, declines
-// the cheap no-flip rung, and every attempt falls to the flip rung — which is
-// refused whenever any `claude` process is alive. For an always-on user that
-// is never, so those accounts recorded outcome "busy" every 5 minutes with
-// `attempts: []` — zero completed renewals in 24h.
+// --json` names NOBODY, and Verify and the move off the proxy need the name.
 //
-// The fix: CLAUDE_CONFIG_DIR (which supplies settings.json) and
+// CLAUDE_CONFIG_DIR (which supplies settings.json) and
 // CLAUDE_SECURESTORAGE_CONFIG_DIR (which selects the Keychain item) are
-// independent knobs. The renewal child now reads a scratch config dir that
+// independent knobs. The question is asked from a scratch config dir that
 // carries only a link to the profile's .claude.json, so no apiKeyHelper and no
 // proxy base URL can reach it, while credential scoping still names the real
 // profile.
 //
 // These tests pin the SEPARATION, because that is the property the field
-// depends on. Placeholder identities only.
+// depends on. The names in the source still say "renewal": the renewal that
+// first needed this is gone (decision 0049). Placeholder identities only.
 
-const EXPIRED = 'Claude usage refresh failed: stored OAuth credentials have expired; sign in explicitly before refreshing';
 const SNAPSHOTS = [{ scope: 'weekly', usedPercent: 10, source: 'fixture' }];
 const TARGET_EMAIL = 'target@example.invalid';
 const TARGET_UUID = 'uuid-target';
@@ -92,13 +84,13 @@ function fixture(options = {}) {
     dataDir: path.join(root, 'data'),
     platform: 'linux',
     claudeCredentialsPresent: async () => true,
-    // A Claude session is running for every test in this file. That is the
-    // whole point: the fix must work in the state Tim is actually in.
+    // A Claude session is running for every test in this file: the question
+    // must work in the state Tim is actually in.
     listProviderProcesses: async () => ['claude'],
     childEnv: {
       PATH: '/fixture/bin',
-      ANTHROPIC_API_KEY: 'ambient-key-must-not-reach-renewal-child',
-      ANTHROPIC_AUTH_TOKEN: 'ambient-token-must-not-reach-renewal-child',
+      ANTHROPIC_API_KEY: 'ambient-key-must-not-reach-child',
+      ANTHROPIC_AUTH_TOKEN: 'ambient-token-must-not-reach-child',
       ANTHROPIC_BASE_URL: 'https://must-not-reach-child.invalid',
     },
     userInfo: () => ({ username: 'fixture-user' }),
@@ -153,9 +145,7 @@ function fixture(options = {}) {
 
   return {
     root, priorHome, targetHome, activeLink, store, service, calls, target,
-    expire() {
-      service.recordAccountRefreshResults([{ accountId: target.id, ok: false, error: EXPIRED }]);
-    },
+    verify: () => service.verifyClaudeIdentity(target.id),
     close() {
       store.close();
       fs.rmSync(root, { recursive: true, force: true });
@@ -207,17 +197,12 @@ function assertVerifyNeverInvokedInference(data) {
   );
 }
 
-test('a proxy-routed profile renews on the no-flip rung while Claude is running', async (t) => {
-  await t.test('the helper never reaches the renewal child, so the identity rung names the account', async () => {
+test('a proxy-routed profile names its account while Claude is running', async (t) => {
+  await t.test('the helper never reaches the child, so the answer names the account', async () => {
     const data = fixture();
     try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      // Before #263 this was outcome 'busy', path 'flip', forever.
-      assert.equal(renew.outcome, 'renewed');
-      assert.equal(renew.path, 'no-flip');
+      assert.deepEqual(await data.verify(), { outcome: 'verified' });
       const authCall = data.calls.find((call) => call.args[0] === 'auth');
-      assert.ok(authCall, 'the identity rung ran');
       assert.notEqual(authCall.options.env.CLAUDE_CONFIG_DIR, data.targetHome);
       assert.equal(authCall.options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, data.targetHome);
     } finally { data.close(); }
@@ -226,87 +211,73 @@ test('a proxy-routed profile renews on the no-flip rung while Claude is running'
   await t.test('the scratch config dir carries the profile identity but not its settings', async () => {
     const data = fixture();
     try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
+      await data.verify();
       const configDir = data.calls[0].options.env.CLAUDE_CONFIG_DIR;
       assert.equal(fs.existsSync(path.join(configDir, 'settings.json')), false);
+      // The link, not a copy: the CLI's writes still land in the profile.
+      assert.equal(fs.lstatSync(path.join(configDir, '.claude.json')).isSymbolicLink(), true);
       assert.equal(
         fs.readlinkSync(path.join(configDir, '.claude.json')),
         path.join(data.targetHome, '.claude.json'),
       );
-      // The link, not a copy: the CLI's writes still land in the profile.
-      assert.equal(fs.lstatSync(path.join(configDir, '.claude.json')).isSymbolicLink(), true);
     } finally { data.close(); }
   });
 
   await t.test('the config dir is per-account and stable across attempts', async () => {
     const data = fixture();
     try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
-      const first = data.calls[0].options.env.CLAUDE_CONFIG_DIR;
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
-      const second = data.calls[data.calls.length - 1].options.env.CLAUDE_CONFIG_DIR;
+      await data.verify();
+      await data.verify();
+      const [first, second] = data.calls.map((call) => call.options.env.CLAUDE_CONFIG_DIR);
       assert.equal(second, first);
       assert.match(path.basename(first), /^cfg-[0-9a-f]{12}$/);
-    } finally { data.close(); }
-  });
-
-  await t.test('a settings.json appearing in the scratch dir is removed before the child runs', async () => {
-    // The invariant is the fix. If anything ever wrote settings into the
-    // scratch dir the bug would return silently, so assert it rather than
-    // trust it.
-    const data = fixture();
-    try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
-      const configDir = data.calls[0].options.env.CLAUDE_CONFIG_DIR;
-      fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify({ apiKeyHelper: 'echo x' }));
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      assert.equal(fs.existsSync(path.join(configDir, 'settings.json')), false);
-      assert.equal(renew.outcome, 'renewed');
-      assert.equal(renew.path, 'no-flip');
     } finally { data.close(); }
   });
 
   await t.test('a .claude.json link replaced by a regular file is repaired, never clobbering the profile', async () => {
     const data = fixture();
     try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
+      await data.verify();
       const link = path.join(data.calls[0].options.env.CLAUDE_CONFIG_DIR, '.claude.json');
       fs.rmSync(link);
       fs.writeFileSync(link, JSON.stringify({ oauthAccount: { emailAddress: 'stale@example.invalid' } }));
 
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
+      assert.deepEqual(await data.verify(), { outcome: 'verified' });
       assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
       assert.equal(fs.readlinkSync(link), path.join(data.targetHome, '.claude.json'));
-      assert.equal(renew.outcome, 'renewed');
       // The profile's own file is untouched by the detour.
       const profileJson = JSON.parse(fs.readFileSync(path.join(data.targetHome, '.claude.json'), 'utf8'));
       assert.equal(profileJson.oauthAccount.emailAddress, TARGET_EMAIL);
     } finally { data.close(); }
   });
 
-  await t.test('a profile with no .claude.json leaves no dangling link and stays fail-closed', async () => {
+  await t.test('a profile with no .claude.json leaves no dangling link and names nobody', async () => {
     const data = fixture({ claudeJson: false });
     try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
+      assert.equal((await data.verify()).outcome, 'unavailable');
       const configDir = data.calls[0].options.env.CLAUDE_CONFIG_DIR;
       assert.equal(fs.existsSync(path.join(configDir, '.claude.json')), false);
-      // No identity to carry: the matcher stays fail-closed exactly as before,
-      // so this lands on the flip rung and defers to the running session.
-      assert.equal(renew.outcome, 'busy');
-      assert.equal(renew.identityDecline, 'absent');
+    } finally { data.close(); }
+  });
+
+  await t.test('a scratch folder ModelDeck cannot prepare is an answer nobody could read, and no child starts', async () => {
+    const data = fixture();
+    try {
+      await data.verify();
+      const configDir = data.calls[0].options.env.CLAUDE_CONFIG_DIR;
+      fs.rmSync(configDir, { recursive: true, force: true });
+      fs.chmodSync(path.dirname(configDir), 0o500);
+      try {
+        assert.deepEqual(await data.verify(), {
+          outcome: 'unavailable', detail: 'ModelDeck could not read this account’s Claude identity.',
+        });
+        assert.equal(data.calls.length, 1);
+      } finally { fs.chmodSync(path.dirname(configDir), 0o700); }
     } finally { data.close(); }
   });
 });
 
-test('a profile 1.1.30 routed keeps the #263 renewal isolation pin', async () => {
+test('a profile 1.1.30 routed keeps the #263 isolation pin', async () => {
   const data = fixture({
     settings: {
       opaque: {
@@ -318,25 +289,14 @@ test('a profile 1.1.30 routed keeps the #263 renewal isolation pin', async () =>
     },
   });
   try {
+    // Asking who is signed in must treat these bytes as read-only.
     const settingsPath = path.join(data.targetHome, 'settings.json');
-    // Renewal must treat
-    // these bytes as read-only: its settings-free scratch config is the #263
-    // boundary that keeps apiKeyHelper from blinding the identity rung.
     const wiredSettings = fs.readFileSync(settingsPath, 'utf8');
-    const parsed = JSON.parse(wiredSettings);
-    assert.equal(parsed.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8317');
-    assert.equal(parsed.env.KEEP_ME, 'unrelated-value');
-    assert.equal(parsed.apiKeyHelper, LEGACY_CLIENT_KEY_HELPER);
-
-    data.expire();
-    const renew = await data.service.renewClaudeAccount(data.target.id);
-    assert.equal(renew.outcome, 'renewed');
-    assert.equal(renew.path, 'no-flip');
-    assert.ok(data.calls.length > 0, 'renewal spawned at least one Claude child');
-
+    assert.deepEqual(await data.verify(), { outcome: 'verified' });
+    assert.equal(data.calls.length, 1);
     for (const call of data.calls) {
       for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']) {
-        assert.equal(Object.hasOwn(call.options.env, key), false, `${key} stayed out of the renewal child`);
+        assert.equal(Object.hasOwn(call.options.env, key), false, `${key} stayed out of the child`);
       }
       const scratchConfig = call.options.env.CLAUDE_CONFIG_DIR;
       assert.notEqual(scratchConfig, data.targetHome);
@@ -614,32 +574,6 @@ test('POST verify-identity returns 409 for same-account work already in flight (
     }
   });
 
-  await t.test('a renewal for the account', async () => {
-    let releaseAuth;
-    const authGate = new Promise((resolve) => { releaseAuth = resolve; });
-    let markAuthStarted;
-    const authStarted = new Promise((resolve) => { markAuthStarted = resolve; });
-    const data = fixture({ authGate, onAuthCall: markAuthStarted });
-    const app = verifyApi(data);
-    let renewal;
-    try {
-      data.expire();
-      renewal = data.service.renewClaudeAccount(data.target.id);
-      await authStarted;
-      const conflict = await verifyApiRequest(app, `/api/accounts/${data.target.id}/verify-identity`);
-      assert.equal(conflict.status, 409);
-      assert.match(conflict.body.error, /in-flight operation/i);
-      releaseAuth();
-      assert.equal((await renewal).outcome, 'renewed');
-      assert.deepEqual(data.calls.map((call) => call.args), [['auth', 'status', '--json']]);
-    } finally {
-      releaseAuth?.();
-      if (renewal) await renewal.catch(() => {});
-      assertVerifyNeverInvokedInference(data);
-      data.close();
-    }
-  });
-
   await t.test('an activation for the account', async () => {
     let releaseActivation;
     const activationGate = new Promise((resolve) => { releaseActivation = resolve; });
@@ -673,98 +607,26 @@ test('POST verify-identity returns 409 for same-account work already in flight (
   });
 });
 
-test('renewal records why the cheap rung was declined (#263 visibility)', async (t) => {
-  await t.test('an identity naming nobody is recorded as absent, not a bare busy', async () => {
-    const data = fixture({ statusOutput: JSON.stringify({ loggedIn: true, authMethod: 'none' }) });
-    try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      assert.equal(renew.outcome, 'busy');
-      assert.equal(renew.identityDecline, 'absent');
-      const account = (await data.service.state()).accounts.find((item) => item.id === data.target.id);
-      assert.equal(account.renew.lastAttempt.identityDecline, 'absent');
-      assert.equal(account.renew.lastAttempt.path, 'flip');
-    } finally { data.close(); }
-  });
-
-  await t.test('an identity naming a different account is recorded as mismatched', async () => {
-    const data = fixture({ statusOutput: OTHER_ACCOUNT_STATUS });
-    try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      assert.equal(renew.outcome, 'busy');
-      assert.equal(renew.identityDecline, 'mismatched');
-    } finally { data.close(); }
-  });
-
-  await t.test('a successful no-flip renewal records no decline at all', async () => {
-    const data = fixture();
-    try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      assert.equal(renew.outcome, 'renewed');
-      assert.equal(Object.hasOwn(renew, 'identityDecline'), false);
-    } finally { data.close(); }
-  });
-
-  await t.test('a failed invocation is "error", never the "absent" that means the helper won', async () => {
-    // Adversarial review of #263: collapsing these two is the exact confusion
-    // the field spent four releases in. A timeout must not read as "the CLI
-    // ran and named nobody".
-    const data = fixture({ authThrows: true });
-    try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      assert.equal(renew.outcome, 'busy');
-      assert.equal(renew.identityDecline, 'error');
-    } finally { data.close(); }
-  });
-
-  await t.test('a failure of ModelDeck’s own setup is "setup-failed", not "absent"', async () => {
-    const data = fixture();
-    try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
-      const scratchRoot = path.dirname(data.calls[0].options.env.CLAUDE_CONFIG_DIR);
-      // Make the config dir unpreparable: mkdir of the per-account subdir
-      // fails EACCES under a read-only parent.
-      fs.rmSync(data.calls[0].options.env.CLAUDE_CONFIG_DIR, { recursive: true, force: true });
-      fs.chmodSync(scratchRoot, 0o500);
-      try {
-        data.expire();
-        const renew = await data.service.renewClaudeAccount(data.target.id);
-        assert.equal(renew.identityDecline, 'setup-failed');
-      } finally {
-        fs.chmodSync(scratchRoot, 0o700);
-      }
-    } finally { data.close(); }
-  });
-});
-
 test('the settings-free invariant is enforced, not assumed (#263)', async (t) => {
   await t.test('settings.local.json is swept alongside settings.json', async () => {
     const data = fixture();
     try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
+      await data.verify();
       const configDir = data.calls[0].options.env.CLAUDE_CONFIG_DIR;
       for (const name of ['settings.json', 'settings.local.json']) {
         fs.writeFileSync(path.join(configDir, name), JSON.stringify({ apiKeyHelper: 'echo x' }));
       }
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
+      assert.deepEqual(await data.verify(), { outcome: 'verified' });
       for (const name of ['settings.json', 'settings.local.json']) {
         assert.equal(fs.existsSync(path.join(configDir, name)), false);
       }
-      assert.equal(renew.outcome, 'renewed');
     } finally { data.close(); }
   });
 
   await t.test('cwd stays the shared scratch root, so no new project settings path appears', async () => {
     const data = fixture();
     try {
-      data.expire();
-      await data.service.renewClaudeAccount(data.target.id);
+      await data.verify();
       const call = data.calls[0];
       assert.equal(call.options.cwd, path.join(data.root, 'data', 'claude-renewal'));
       assert.notEqual(call.options.cwd, call.options.env.CLAUDE_CONFIG_DIR);
@@ -784,41 +646,39 @@ test('the settings-free invariant is enforced, not assumed (#263)', async (t) =>
   });
 });
 
-test('apiKeyHelper is reported but never blocks renewal (#263)', async (t) => {
-  await t.test('helperRouted is surfaced while the account stays renewable', async () => {
-    const data = fixture();
+test('an account is verified by a matching email or account UUID, never by a missing or contradictory one', async () => {
+  const UNREAD = 'Claude did not report an identity for this account.';
+  const CONFLICT = 'Claude reported conflicting identity details for this account.';
+  for (const [name, answer, target, expected] of [
+    ['a nested email in other letters', { account: { emailAddress: '  TARGET@EXAMPLE.INVALID  ' } }, {}, { outcome: 'verified' }],
+    ['a UUID when no emails are comparable', { oauthAccount: { account_uuid: TARGET_UUID } }, { targetIdentity: '' }, { outcome: 'verified' }],
+    ['a matching UUID does not excuse another email', { email: 'other@example.invalid', accountUuid: TARGET_UUID }, {}, { outcome: 'mismatch', reported: 'other@example.invalid' }],
+    ['an old name in a signed-out answer', { loggedIn: false, email: TARGET_EMAIL }, {}, { outcome: 'unavailable', detail: CONFLICT }],
+    ['nothing', {}, {}, { outcome: 'unavailable', detail: UNREAD }],
+    ['no JSON', 'signed in without JSON', {}, { outcome: 'unavailable', detail: UNREAD }],
+  ]) {
+    const data = fixture({ statusOutput: typeof answer === 'string' ? answer : JSON.stringify(answer), ...target });
     try {
-      data.expire();
-      const account = (await data.service.state()).accounts.find((item) => item.id === data.target.id);
-      assert.equal(account.renew.helperRouted, true);
-      // The distinction that matters: an apiKeyHelper is NOT an auth override.
-      // Marking it one would remove the capability this issue restores.
-      assert.equal(account.renew.authOverride, false);
-      assert.equal(account.renew.available, true);
+      assert.deepEqual(await data.verify(), expected, name);
+      assert.equal(data.calls.length, 1, name);
+      assert.equal(data.calls[0].options.env.USER, 'fixture-user', name);
     } finally { data.close(); }
-  });
+  }
+});
 
-  await t.test('a profile without a helper omits the key entirely', async () => {
-    const data = fixture({ settings: { env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' } } });
-    try {
-      data.expire();
-      const account = (await data.service.state()).accounts.find((item) => item.id === data.target.id);
-      assert.equal(Object.hasOwn(account.renew, 'helperRouted'), false);
-      assert.equal(account.renew.available, true);
-    } finally { data.close(); }
+test('a match promotes only a seeded identity, and an ambiguous UUID is never stored (#280)', async () => {
+  const data = fixture({
+    statusOutput: JSON.stringify({ email: TARGET_EMAIL, accountUuid: 'uuid-first-placeholder', nested: { account_uuid: 'uuid-second-placeholder' } }),
+    targetMetadata: { identitySource: 'seed' },
   });
-
-  await t.test('a real credential override still blocks renewal, helper or not', async () => {
-    const data = fixture({
-      settings: { apiKeyHelper: 'echo sk-placeholder', env: { ANTHROPIC_API_KEY: 'placeholder' } },
-    });
-    try {
-      data.expire();
-      const renew = await data.service.renewClaudeAccount(data.target.id);
-      assert.equal(renew.outcome, 'auth-overridden');
-      const account = (await data.service.state()).accounts.find((item) => item.id === data.target.id);
-      assert.equal(account.renew.authOverride, true);
-      assert.equal(account.renew.available, false);
-    } finally { data.close(); }
-  });
+  const unseeded = fixture({ targetMetadata: {} });
+  try {
+    assert.deepEqual(await data.verify(), { outcome: 'verified' });
+    assert.deepEqual(data.store.getAccount(data.target.id).metadata, { identitySource: 'verified' });
+    assert.deepEqual(await unseeded.verify(), { outcome: 'verified' });
+    assert.deepEqual(unseeded.store.getAccount(unseeded.target.id).metadata, {});
+  } finally {
+    data.close();
+    unseeded.close();
+  }
 });

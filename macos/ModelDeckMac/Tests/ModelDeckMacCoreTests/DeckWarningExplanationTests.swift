@@ -101,8 +101,8 @@ struct WarningPresentationStateTests {
 
     @Test func reconcileClearsAWarningWhoseAffordanceDisappeared() {
         let model = model()
-        // Keychain access was granted between refreshes: the notice is gone.
-        model.toggleWarning(DeckWarningID(topic: .keychainAccess, elementID: "acct-1"))
+        // Someone signed in between refreshes: the notice is gone.
+        model.toggleWarning(DeckWarningID(topic: .signInRequired, elementID: "acct-1"))
         let (fresh, _) = row(id: "acct-1", authState: "ok")
         model.reconcileWarnings(rows: [fresh], staleness: { _ in nil }, cadenceNoticeVisible: false)
         #expect(model.presentedWarning == nil)
@@ -217,14 +217,6 @@ struct WarningExplanationContentTests {
         let explanation = DeckWarningExplanation.stale(staleness)
         #expect(explanation.title == "Stale data")
         #expect(explanation.body == staleness.tooltip)
-    }
-
-    @Test func keychainReusesNoticeTextAndTooltip() {
-        let account = DeckAccount(id: "a", provider: "claude", label: "Studio", authState: "keychain-denied")
-        let recovery = DeckFreshness.keychainRecovery(for: account)!
-        let explanation = DeckWarningExplanation.keychain(recovery)
-        #expect(explanation.title == recovery.text)
-        #expect(explanation.body == recovery.tooltip)
     }
 
     @Test func signInReusesNoticeTextAndTooltip() {

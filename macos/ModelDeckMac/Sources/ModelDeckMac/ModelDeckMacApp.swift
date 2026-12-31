@@ -10,9 +10,6 @@ struct ModelDeckMacApp: App {
     @StateObject private var toolsModel: ToolsStatusModel
     @StateObject private var addAccountModel: AddAccountModel
     @StateObject private var signInModel: AccountSignInModel
-    /// Issue #176: "Renew now" for expired-idle Claude accounts — one shared
-    /// state behind the deck cards and the Settings roster rows.
-    @StateObject private var renewModel: AccountRenewModel
     /// "Connect directly" for a Claude subscription that still points at a
     /// proxy — one shared state machine, so its outcome belongs to the account,
     /// not to whichever view happens to be on screen.
@@ -132,11 +129,6 @@ struct ModelDeckMacApp: App {
             stateProvider: client,
             activator: client
         )
-        // Issue #176: the daemon owns the guarded renew op end to end
-        // (process guard → activation flip → trivial invocation → restore →
-        // verify); the model only asks, shows progress, and relays the
-        // decided outcome calmly.
-        let renewModel = AccountRenewModel(renewer: client, stateProvider: client)
         // "Connect directly" is the daemon's op end to end (an atomic settings
         // write); the model asks AFTER the user confirms, shows the wait, and
         // relays the decided outcome. Issue #280's identity check has the
@@ -342,7 +334,7 @@ struct ModelDeckMacApp: App {
             // isPresented binding when its anchor leaves the hierarchy, so
             // every fresh state reconciles the presented-warning slot —
             // a warning whose affordance just cleared (stale account
-            // refreshed, keychain granted, cadence cap lifted) is dismissed
+            // refreshed, cadence cap lifted) is dismissed
             // at the model, and the one-at-a-time slot can never desync.
             if let statusModel, let deckModel, let state {
                 // Issue #244: every fresh state feeds the burn-rate window
@@ -423,12 +415,6 @@ struct ModelDeckMacApp: App {
         // /api/state with per-account authState) and the General pane's
         // cached CLI probe. Cached reads only — no forced provider probes.
         signInModel.onStateChanged = { [weak statusModel] state in
-            statusModel?.apply(deckState: state)
-        }
-        // Issue #176: every finished renew attempt lands its fresh state in
-        // the deck immediately — a renewed account simply turns healthy
-        // (chip + notice clear themselves), which IS the success feedback.
-        renewModel.onStateChanged = { [weak statusModel] state in
             statusModel?.apply(deckState: state)
         }
         // A settled "Connect directly" lands its fresh state immediately — the
@@ -578,7 +564,6 @@ struct ModelDeckMacApp: App {
             AnyView(DeckPopoverView(
                 statusModel: statusModel,
                 deckModel: deckModel,
-                renewModel: renewModel,
                 signInModel: signInModel,
                 appUpdateModel: appUpdateModel,
                 appUpdateInstallModel: appUpdateInstallModel,
@@ -619,7 +604,6 @@ struct ModelDeckMacApp: App {
         _toolsModel = StateObject(wrappedValue: toolsModel)
         _addAccountModel = StateObject(wrappedValue: addAccountModel)
         _signInModel = StateObject(wrappedValue: signInModel)
-        _renewModel = StateObject(wrappedValue: renewModel)
         _proxyPoolModel = StateObject(wrappedValue: proxyPoolModel)
         _identityVerifyModel = StateObject(wrappedValue: identityVerifyModel)
         _sharedScopeModel = StateObject(wrappedValue: sharedScopeModel)
@@ -670,7 +654,6 @@ struct ModelDeckMacApp: App {
                 DeckPopoverView(
                     statusModel: statusModel,
                     deckModel: deckModel,
-                    renewModel: renewModel,
                     signInModel: signInModel,
                     appUpdateModel: appUpdateModel,
                     appUpdateInstallModel: appUpdateInstallModel,
@@ -758,7 +741,6 @@ struct ModelDeckMacApp: App {
                 addAccountModel: addAccountModel,
                 deckModel: deckModel,
                 signInModel: signInModel,
-                renewModel: renewModel,
                 proxyPoolModel: proxyPoolModel,
                 identityVerifyModel: identityVerifyModel,
                 updateModel: toolUpdateModel,

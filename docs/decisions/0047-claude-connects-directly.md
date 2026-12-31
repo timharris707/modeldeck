@@ -219,9 +219,10 @@ It keeps these, because people skip versions:
 | 0045 | Keys for Claude on other machines, and one key per machine. Codex keys stay |
 | 0046 | The proxy key as one of the Linux secrets. The mutation token stays |
 
-The usage cards still open the stored Claude sign-in to ask Anthropic for the
-percentages. That is a separate question with its own plan. This record does not
-settle it.
+Up to 1.1.32 the usage cards still opened the stored Claude sign-in to ask
+Anthropic for the percentages. This record does not settle that.
+[0049](0049-claude-code-answers-for-its-own-usage.md) does: ModelDeck asks Claude
+Code instead.
 
 ## Tripwires
 

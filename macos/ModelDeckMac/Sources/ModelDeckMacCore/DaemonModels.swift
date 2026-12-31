@@ -81,12 +81,6 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// an old daemon (or a Codex account) omits it and Settings simply shows
     /// no statusline control.
     public var claudeStatusline: ClaudeStatuslineOptIn?
-    /// Issue #176: the daemon's renewal capability report for this Claude
-    /// account (`renew: {available, authOverride, lastAttempt}`). Optional by
-    /// design — the #174 claudeStatusline precedent: an old daemon (or a
-    /// Codex account) omits the object entirely and no renew affordance
-    /// renders anywhere.
-    public var renew: AccountRenewCapability?
     /// Where this Claude subscription stands in the move off the proxy.
     /// Absent for one that never used it, for every other provider, and on an
     /// older daemon.
@@ -124,7 +118,6 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         lastRefreshError: AccountRefreshError? = nil,
         signinReason: String? = nil,
         claudeStatusline: ClaudeStatuslineOptIn? = nil,
-        renew: AccountRenewCapability? = nil,
         proxyMove: ProxyMove? = nil,
         proxyMoveSignedInAs: String? = nil,
         proxyMoveInTheWay: [String] = []
@@ -143,7 +136,6 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         self.lastRefreshError = lastRefreshError
         self.signinReason = signinReason
         self.claudeStatusline = claudeStatusline
-        self.renew = renew
         self.proxyMove = proxyMove
         self.proxyMoveSignedInAs = proxyMoveSignedInAs
         self.proxyMoveInTheWay = proxyMoveInTheWay
@@ -152,13 +144,13 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, provider, label, identity, purpose, color, profileRef
         case enabled, isDefault, metadata, authState, lastRefreshError
-        case signinReason, claudeStatusline, renew
+        case signinReason, claudeStatusline
         case proxyMove, proxyMoveSignedInAs, proxyMoveInTheWay
     }
 
     /// Custom decode, byte-compatible with the synthesized one; the proxy move
-    /// fields use the shape-tolerant `try?` pattern (`AccountRenewAttempt`
-    /// policy) so an unexpected value there can never fail the whole account.
+    /// fields use the shape-tolerant `try?` pattern so an unexpected value
+    /// there can never fail the whole account.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decode(String.self, forKey: .id)
@@ -175,7 +167,6 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         self.lastRefreshError = try container.decodeIfPresent(AccountRefreshError.self, forKey: .lastRefreshError)
         self.signinReason = try container.decodeIfPresent(String.self, forKey: .signinReason)
         self.claudeStatusline = try container.decodeIfPresent(ClaudeStatuslineOptIn.self, forKey: .claudeStatusline)
-        self.renew = try container.decodeIfPresent(AccountRenewCapability.self, forKey: .renew)
         self.proxyMove = (try? container.decodeIfPresent(ProxyMove.self, forKey: .proxyMove)) ?? nil
         self.proxyMoveSignedInAs = (try? container.decodeIfPresent(String.self, forKey: .proxyMoveSignedInAs)) ?? nil
         self.proxyMoveInTheWay = (try? container.decodeIfPresent([String].self, forKey: .proxyMoveInTheWay)) ?? []
@@ -188,16 +179,14 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// deliberately stays on the "Unknown" chip too — the duplicate-login
     /// warning renders as its own hollow marker, never as a false
     /// "Sign in again" (the account IS signed in, just as the wrong login).
-    /// `keychain-denied` (issue #98) likewise never maps to "Sign in again"
-    /// — the account IS signed in; macOS refused the daemon's read. Its
-    /// dedicated recovery notice renders on the deck card, and the chip's
-    /// tooltip carries the honest `lastRefreshError` message.
+    /// A daemon up to 1.1.32 can still send `keychain-denied`; it lands on
+    /// "Unknown" like any other value this app does not know.
     /// Issue #149: `signin-required` splits by the daemon's additive
     /// `signinReason` — "expired" is idle-decay (credentials present, the
-    /// provider CLI renews them on next use) and earns the calm idle chip until
-    /// two automatic renewal failures make the existing sign-in action honest
-    /// (#724). Any other reason, or none at all (old daemon), keeps the
-    /// alarming "Sign in again" verbatim as the conservative default.
+    /// provider CLI renews them on next use) and earns the calm idle chip.
+    /// Only Grok produces it since Claude Code answers for itself. Any other
+    /// reason, or none at all (old daemon), keeps the alarming "Sign in
+    /// again" verbatim as the conservative default.
     /// Reason-based, never activation-based: an ACTIVE account with an expired
     /// token is idle too. One whose move off the old proxy ends with a person
     /// signing in says so here too, so Settings agrees with the card.
@@ -206,11 +195,7 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
         switch authState {
         case "ok": return .healthy
         case "signin-required":
-            guard signinReason?.lowercased() == "expired" else { return .signInAgain }
-            if provider == "claude", (renew?.consecutiveFailures ?? 0) >= 2 {
-                return .signInAgain
-            }
-            return .idleSignIn
+            return signinReason?.lowercased() == "expired" ? .idleSignIn : .signInAgain
         default: return .unknown
         }
     }
@@ -218,16 +203,7 @@ public struct DeckAccount: Codable, Equatable, Sendable, Identifiable {
     /// Only a person signing in finishes this subscription's move off the old
     /// proxy: it is signed in as someone else, or a 1.1.31 daemon left it there.
     public var needsSignInToLeaveProxy: Bool {
-        (proxyMove == .signin || proxyMove == .wrongLogin) && !keychainAccessDenied
-    }
-
-    /// Issue #98: macOS refused the daemon's read of this account's
-    /// EXISTING Keychain credential item — the state a dismissed first-run
-    /// Keychain prompt leaves behind. Lenient by design: only the daemon's
-    /// explicit `keychain-denied` authState sets it, so older daemons never
-    /// trigger a false recovery notice.
-    public var keychainAccessDenied: Bool {
-        authState?.lowercased() == "keychain-denied"
+        proxyMove == .signin || proxyMove == .wrongLogin
     }
 
     /// Issue #65 (UI half): the daemon's duplicate-credential check flagged
@@ -314,158 +290,6 @@ public struct ClaudeStatuslineOptIn: Codable, Equatable, Sendable {
     public init(installed: Bool, chained: Bool? = nil) {
         self.installed = installed
         self.chained = chained
-    }
-}
-
-/// Issue #176: the daemon's per-account renewal capability from
-/// `GET /api/state`
-/// (`renew: {available, authOverride, helperRouted?, consecutiveFailures?, lastAttempt}`).
-/// `available` — the guarded renew op can run for this profile;
-/// `authOverride` — the profile's settings env supplies an Anthropic
-/// credential (`ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`), so ModelDeck's
-/// renewal honestly can't apply.
-///
-/// `helperRouted` (issue #263) — the profile authenticates its ordinary
-/// traffic through an `apiKeyHelper`, the CLIProxyAPI route. This doc comment
-/// claimed since #225 that `authOverride` already covered apiKeyHelper; it did
-/// not, and the daemon read the key nowhere at all. That gap was the defect:
-/// the helper outranks the stored OAuth credential inside the CLI, so
-/// `claude auth status --json` named nobody, renewal's fail-closed identity
-/// gate declined the cheap rung, and four of Tim's six accounts deferred as
-/// "busy" every five minutes for four releases. It is reported, NOT treated as
-/// an override — the renewal child now reads a scratch settings context with
-/// no helper in it, so these accounts stay renewable.
-///
-/// Decoding is deliberately shape-tolerant (the `activation`/`scheduler`
-/// policy): an unexpected shape reads as the inert empty capability rather
-/// than failing the whole account decode.
-public struct AccountRenewCapability: Codable, Equatable, Sendable {
-    public var available: Bool
-    public var authOverride: Bool
-    public var helperRouted: Bool
-    /// Consecutive automatic renewal failures. Optional for old daemons.
-    public var consecutiveFailures: Int?
-    public var lastAttempt: AccountRenewAttempt?
-
-    public init(
-        available: Bool = false,
-        authOverride: Bool = false,
-        helperRouted: Bool = false,
-        consecutiveFailures: Int? = nil,
-        lastAttempt: AccountRenewAttempt? = nil
-    ) {
-        self.available = available
-        self.authOverride = authOverride
-        self.helperRouted = helperRouted
-        self.consecutiveFailures = consecutiveFailures
-        self.lastAttempt = lastAttempt
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case available, authOverride, helperRouted, consecutiveFailures, lastAttempt
-    }
-
-    public init(from decoder: Decoder) throws {
-        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
-            self.init()
-            return
-        }
-        self.init(
-            available: (try? container.decodeIfPresent(Bool.self, forKey: .available)) ?? false,
-            authOverride: (try? container.decodeIfPresent(Bool.self, forKey: .authOverride)) ?? false,
-            helperRouted: (try? container.decodeIfPresent(Bool.self, forKey: .helperRouted)) ?? false,
-            consecutiveFailures: (try? container.decodeIfPresent(Int.self, forKey: .consecutiveFailures)) ?? nil,
-            lastAttempt: (try? container.decodeIfPresent(AccountRenewAttempt.self, forKey: .lastAttempt)) ?? nil
-        )
-    }
-}
-
-/// Issue #176: the daemon's record of this account's last renewal attempt
-/// (`{at, outcome, mechanism, cause?, detail?}`). All optional — the fields are informational
-/// and the daemon may omit any of them.
-public struct AccountRenewAttempt: Codable, Equatable, Sendable {
-    public var at: String?
-    public var outcome: String?
-    public var mechanism: String?
-    /// Issue #263, additive: which rung the daemon selected — "no-flip" or
-    /// "flip".
-    public var path: String?
-    /// Issue #263, additive: why the cheap no-flip rung was declined —
-    /// "absent" (the CLI named nobody), "mismatched" (it named someone else),
-    /// "error" (the invocation failed), "setup-failed" (ModelDeck's own
-    /// renewal config dir could not be prepared).
-    ///
-    /// These exist because a bare `busy` hid the #263 defect for four
-    /// releases: it read as "a session is in the way" when the truth was "the
-    /// cheap rung was never tried". They are decoded here so the daemon's
-    /// explanation survives the wire even before a view renders it — an
-    /// explanation that stops at the JSON boundary is the same blind spot
-    /// wearing a different hat.
-    public var identityDecline: String?
-    /// Why the last renewal failed, when the daemon classified it.
-    public var cause: String?
-    /// The daemon's already-redacted plain-words failure explanation.
-    public var detail: String?
-
-    public init(
-        at: String? = nil,
-        outcome: String? = nil,
-        mechanism: String? = nil,
-        path: String? = nil,
-        identityDecline: String? = nil,
-        cause: String? = nil,
-        detail: String? = nil
-    ) {
-        self.at = at
-        self.outcome = outcome
-        self.mechanism = mechanism
-        self.path = path
-        self.identityDecline = identityDecline
-        self.cause = cause
-        self.detail = detail
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case at, outcome, mechanism, path, identityDecline, cause, detail
-    }
-
-    /// Shape-tolerant, matching `AccountRenewCapability`: an unexpected type on
-    /// any one field must never fail the whole account decode.
-    public init(from decoder: Decoder) throws {
-        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
-            self.init()
-            return
-        }
-        self.init(
-            at: (try? container.decodeIfPresent(String.self, forKey: .at)) ?? nil,
-            outcome: (try? container.decodeIfPresent(String.self, forKey: .outcome)) ?? nil,
-            mechanism: (try? container.decodeIfPresent(String.self, forKey: .mechanism)) ?? nil,
-            path: (try? container.decodeIfPresent(String.self, forKey: .path)) ?? nil,
-            identityDecline: (try? container.decodeIfPresent(String.self, forKey: .identityDecline)) ?? nil,
-            cause: (try? container.decodeIfPresent(String.self, forKey: .cause)) ?? nil,
-            detail: (try? container.decodeIfPresent(String.self, forKey: .detail)) ?? nil
-        )
-    }
-}
-
-/// Issue #176: the decided body of `POST /api/accounts/:id/renew`
-/// (`{"renew": {outcome, mechanism, at, detail}}`, HTTP 200 for every
-/// decided outcome — including refusals like "busy"; 409 only while another
-/// renewal is already in flight). `detail` is the daemon's own human
-/// sentence and is preferred verbatim wherever it exists.
-public struct AccountRenewal: Codable, Equatable, Sendable {
-    /// "renewed" | "busy" | "signin-required" | "auth-overridden" | "failed".
-    public var outcome: String
-    /// "auth-status" | "invoke" | nil — which lazy-renewal trigger ran.
-    public var mechanism: String?
-    public var at: String?
-    public var detail: String?
-
-    public init(outcome: String, mechanism: String? = nil, at: String? = nil, detail: String? = nil) {
-        self.outcome = outcome
-        self.mechanism = mechanism
-        self.at = at
-        self.detail = detail
     }
 }
 
@@ -1016,7 +840,7 @@ public struct DeckState: Codable, Equatable, Sendable {
     public var modelDrop: ModelDropStatus?
     /// Issue #204: the shared-user-scope feature state (`sharedScope:
     /// {enabled, lastOutcome}`). The WHOLE object is optional for
-    /// daemon-version skew — the #174 claudeStatusline / #196 renew
+    /// daemon-version skew — the #174 claudeStatusline
     /// precedents: a pre-#204 daemon omits it, nil renders nothing.
     public var sharedScope: SharedScopeStatus?
     /// Issue #677 (#676 daemon half): the state of the one-time move of
@@ -1217,9 +1041,9 @@ public struct LoginCommand: Codable, Equatable, Sendable {
 // MARK: - Identity verify (issue #280)
 
 /// `POST /api/accounts/:id/verify-identity` (issue #280) — the cheap
-/// read-only half of #263's renewal identity rung, run on demand:
+/// read-only identity check, run on demand:
 /// `{outcome: "verified"}` / `{outcome: "mismatch", reported}` /
-/// `{outcome: "unavailable", detail}`. 409 while a renewal/activation is in
+/// `{outcome: "unavailable", detail}`. 409 while an activation is in
 /// flight and 400 for non-Claude accounts arrive as the standard daemon
 /// error. Shape-tolerant by the same policy: a response this client can't
 /// read decodes to a nil outcome, which the model reports as a plain

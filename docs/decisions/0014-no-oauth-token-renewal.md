@@ -2,6 +2,7 @@
 
 - Date: 2026-07-22 · Consolidated 2026-08-17 (absorbed 0015, Tim's disposition)
 - Links: #117, #176, PR #116, PR #119, #148, #114
+- Carried on by [0049](0049-claude-code-answers-for-its-own-usage.md) (2026-12-31): the rule stands. The alternative named below (0018) is gone
 
 ModelDeck never renews or writes provider OAuth credentials, even to fix daily re-login
 pain: it would violate the Consumer ToS, can trigger refresh-token-rotation theft

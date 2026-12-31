@@ -57,8 +57,7 @@ struct ProxyPoolDerivationTests {
          "purpose":"work","color":"blue","profileRef":"/tmp/p","enabled":true,"isDefault":true,
          "authState":"signin-required","signinReason":"expired",
          "lastRefreshError":{"message":"boom"},
-         "claudeStatusline":{"installed":true},
-         "renew":{"available":true,"authOverride":false}}
+         "claudeStatusline":{"installed":true}}
         """
         let a = try JSONDecoder().decode(DeckAccount.self, from: Data(json.utf8))
         #expect(a.identity == "placeholder@example.test")
@@ -70,7 +69,6 @@ struct ProxyPoolDerivationTests {
         #expect(a.signinReason == "expired")
         #expect(a.lastRefreshError?.message == "boom")
         #expect(a.claudeStatusline?.installed == true)
-        #expect(a.renew?.available == true)
     }
 }
 
@@ -96,7 +94,7 @@ struct ProxyPoolModelTests {
 
     @Test func aRefusedConnectDirectlyRendersTheRefusal() async {
         let manager = ProxyManagerStub(connectFailure: DaemonClientError.daemonError(
-            message: "a renewal is in flight for this subscription", status: 409
+            message: "another switch is in flight for this subscription", status: 409
         ))
         let model = ProxyPoolModel(manager: manager, stateProvider: StateStub())
         let a = account(provider: "claude", proxyMove: .ownAddress)
@@ -104,7 +102,7 @@ struct ProxyPoolModelTests {
         await model.connectDirectly(account: a)
 
         #expect(model.presentation(for: a)?.display
-            == .error("a renewal is in flight for this subscription"))
+            == .error("another switch is in flight for this subscription"))
         // And the armed action is NOT re-offered over an unread refusal.
         #expect(model.presentation(for: a)?.display != .connectDirectly)
     }
@@ -193,13 +191,11 @@ struct ProxyPoolModelTests {
 
 @Suite("Seeded identity gets a Verify exit (issue #280)")
 struct IdentityVerifyCopyTests {
-    @Test func thePillTooltipNamesBothExits() {
+    @Test func thePillTooltipNamesOnlyTheExitThatExists() {
         // Tim's complaint: the tooltip promised a "yet" that no code path
-        // could ever deliver. Both arrival stories are now named.
-        #expect(IdentityVerify.pillTooltip.contains("Verify checks now"))
-        #expect(IdentityVerify.pillTooltip.contains("next auto-renewal will"))
-        #expect(IdentityVerify.pillAccessibilityLabel.contains("Verify checks now"))
-        #expect(IdentityVerify.pillAccessibilityLabel.contains("next auto-renewal will"))
+        // could ever deliver. Nothing verifies it by itself, so it says so.
+        #expect(IdentityVerify.pillTooltip.hasSuffix("yet. Verify checks it now."))
+        #expect(IdentityVerify.pillAccessibilityLabel.hasSuffix("not yet verified. Verify checks it now."))
         // The button promises a read-only check — no sign-in, no quota.
         #expect(IdentityVerify.buttonTooltip.contains("read-only"))
         #expect(IdentityVerify.buttonTooltip.contains("no usage spent"))
@@ -362,13 +358,13 @@ struct IdentityVerifyModelTests {
     @Test func aBusyAccountIsRefusedVerbatim() async {
         let model = IdentityVerifyModel(
             verifier: VerifyStub(result: .failure(DaemonClientError.daemonError(
-                message: "a renewal is in flight for this subscription", status: 409
+                message: "another switch is in flight for this subscription", status: 409
             ))),
             stateProvider: StateStub()
         )
         await model.verify(account: seeded)
         #expect(model.presentation(for: seeded)?.display
-            == .failure("a renewal is in flight for this subscription"))
+            == .failure("another switch is in flight for this subscription"))
     }
 }
 

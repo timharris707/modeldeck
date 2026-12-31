@@ -18,9 +18,8 @@ import { LEGACY_CLIENT_KEY_HELPER, clientKeyHelperCommand, clientKeyService } fr
 const PROXY = 'http://127.0.0.1:8317';
 const DIRECT = { ANTHROPIC_BASE_URL: 'https://api.anthropic.com', ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '' };
 const EMAIL = 'one@example.invalid';
-const EXPIRED = 'Claude usage refresh failed: stored OAuth credentials have expired; sign in explicitly before refreshing';
-const REVOKED = 'Claude usage refresh failed: Anthropic refused the stored sign-in; sign in explicitly before refreshing';
-const DENIED = 'macOS Keychain blocked ModelDeck from reading this sign-in';
+const LOGGED_OUT = 'This subscription is signed out; sign in explicitly before refreshing';
+const TOO_OLD = 'Update Claude Code to 2.1.352 or newer to see this subscription\'s numbers.';
 const NOW = Date.parse('2026-12-29T20:00:00Z');
 const OTHER = 'other@example.invalid';
 const SIGNED_OUT = { loggedIn: false };
@@ -134,7 +133,6 @@ test('a routed 1.1.30 profile ends direct with every other byte of meaning kept,
 
   const state = await data.state();
   assert.equal(state.proxyMove, 'moved');
-  assert.equal(state.renew.authOverride, false, 'the empty key is "unset", so renewal still works');
   assert.deepEqual(data.calls, ['auth status --json'], 'no command that could spend allowance, no stored sign-in opened');
 });
 
@@ -318,21 +316,16 @@ test('TRIPWIRE: a clearly different email waits in every state a sign-in can be 
   const withMetadata = (metadata) => (data) => data.store.saveAccount({ ...data.account, metadata });
   for (const [name, prepare] of Object.entries({
     working: () => {},
-    expired: failing(EXPIRED),
-    revoked: failing(REVOKED),
-    'refused by the Keychain': failing(DENIED),
-    'no network': failing('Claude usage refresh failed: network timeout'),
-    'HTTP 403': failing('Claude usage refresh failed: provider returned HTTP 403'),
+    'signed out': failing(LOGGED_OUT),
+    'Claude Code too old': failing(TOO_OLD),
+    'no fresh numbers': failing('Claude Code could not get fresh numbers from Anthropic.'),
+    'no answer': failing('Claude Code did not answer in time.'),
     'a moved folder nobody verified': withMetadata({ claudeHomeNeedsVerification: true }),
-    'one ModelDeck still renews': (data) => {
-      failing(EXPIRED)(data);
-      data.store.saveSettings({ ...data.store.getSettings(), autoRefreshEnabled: true, autoRenewEnabled: true });
-    },
     duplicate: (data) => {
       data.service.updateClaudeWeeklyFingerprints = () => {};
       data.service.duplicateClaudeTokenAccountIds = new Set([data.account.id]);
     },
-    active: (data) => { failing(REVOKED)(data); fs.symlinkSync(data.home, data.activeLink, 'dir'); },
+    active: (data) => { failing(LOGGED_OUT)(data); fs.symlinkSync(data.home, data.activeLink, 'dir'); },
   })) {
     for (const [email, settings, state] of [
       [OTHER, routed(), { proxyMove: 'wrong-login', proxyMoveSignedInAs: OTHER }],
@@ -353,7 +346,7 @@ test('TRIPWIRE: a subscription nobody is signed in to moves at once, and nothing
   quiet(t);
   for (const active of [false, true]) {
     const { data } = fixture(t, { start: false });
-    data.usage = fail(REVOKED);
+    data.usage = fail(LOGGED_OUT);
     data.status = SIGNED_OUT;
     if (active) fs.symlinkSync(data.home, data.activeLink, 'dir');
     await data.start();
@@ -797,7 +790,7 @@ test('an unlisted folder moves whoever is signed in there, also as the active on
     for (const active of [true, false]) {
       const { data } = fixture(t, { start: false });
       data.status = status;
-      data.usage = fail(REVOKED);
+      data.usage = fail(LOGGED_OUT);
       const forgotten = data.profile('forgotten', routed());
       if (active) fs.symlinkSync(forgotten.dir, data.activeLink, 'dir');
       data.store.deleteAccount(data.account.id);
@@ -982,7 +975,7 @@ test('a second move keeps the copy of the first', async (t) => {
   assert.equal(JSON.parse(fs.readFileSync(data.copy(), 'utf8')).theme, 'light');
 });
 
-test('a running renewal or switch is waited out, not raced, and the end of a switch brings the move back', async (t) => {
+test('a running switch is waited out, not raced, and the end of a switch brings the move back', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false });
   data.service.beginClaudeActivation(data.account.id);
@@ -1023,7 +1016,7 @@ test('one broken profile does not stop the next', async (t) => {
   assert.deepEqual(two.json(), { env: DIRECT });
 });
 
-test('a waiting subscription is tried again after a refresh, a renewal, a new account and a request made meanwhile', async (t) => {
+test('a waiting subscription is tried again after a refresh, a new account and a request made meanwhile', async (t) => {
   quiet(t);
   const waiting = async () => {
     const { data } = fixture(t, { start: false });
@@ -1037,20 +1030,6 @@ test('a waiting subscription is tried again after a refresh, a renewal, a new ac
   await refreshed.service.refreshAll();
   await refreshed.settle();
   assert.deepEqual(refreshed.json(), { env: DIRECT });
-
-  const expired = await waiting();
-  expired.store.saveSettings({ ...expired.store.getSettings(), autoRenewEnabled: true, autoRefreshEnabled: true });
-  expired.service.renewClaudeAccount = async () => ({ outcome: 'renewed' });
-  await expired.service.runScheduledClaudeRenewals({ claude: { profiles: [{ accountId: expired.account.id, ok: false, error: EXPIRED }] } });
-  await expired.settle();
-  assert.deepEqual(expired.json(), { env: DIRECT });
-
-  // The person's own "Renew", with automatic refresh and renewal off.
-  const byHand = await waiting();
-  byHand.service.recordAccountRefreshResults([{ accountId: byHand.account.id, ok: false, error: EXPIRED }]);
-  assert.equal((await byHand.service.renewClaudeAccount(byHand.account.id)).outcome, 'renewed');
-  await byHand.settle();
-  assert.deepEqual(byHand.json(), { env: DIRECT });
 
   const added = fixture(t);
   await added.ready;
@@ -1074,17 +1053,20 @@ test('a waiting subscription is tried again after a refresh, a renewal, a new ac
 
 test('TRIPWIRE: a sign-in that lands while a pass still has the old answer is not lost', async (t) => {
   quiet(t);
-  // Without the key setting verify does not wait for the pass.
   const { data } = fixture(t, { start: false, settings: addressOnly() });
   data.status = SIGNED_IN_AS(OTHER);
   let asked = 0;
+  let verified;
   data.command = async (args) => {
     if (args[0] !== 'auth') return;
     asked += 1;
-    if (asked === 1) await data.service.verifyAccount(data.account.id);
+    // Verify waits until the pass has its answer.
+    if (asked === 1) verified = data.service.verifyAccount(data.account.id);
     else data.status = SIGNED_IN_AS(EMAIL);
   };
   await data.start();
+  await verified;
+  await data.settle();
   assert.equal(asked, 2);
   assert.deepEqual(data.json(), { env: DIRECT });
   assert.deepEqual(moveOf(await data.state()), { proxyMove: 'moved' });
@@ -1501,7 +1483,7 @@ test('removing a subscription does not touch an address the person put back, or 
   assert.deepEqual(second.json(), routed());
 });
 
-test('TRIPWIRE: Remove during this subscription\'s own renewal asks to try again, with nothing detached', async (t) => {
+test('TRIPWIRE: Remove during this subscription\'s own switch asks to try again, with nothing detached', async (t) => {
   quiet(t);
   const { data } = fixture(t, { start: false, claudeActivationQueueTimeoutMs: 20 });
   data.status = SIGNED_IN_AS(OTHER);
@@ -1509,9 +1491,9 @@ test('TRIPWIRE: Remove during this subscription\'s own renewal asks to try again
   let detached = 0;
   data.service.accountDetachProfile = async () => { detached += 1; };
   const again = { statusCode: 409, message: 'ModelDeck is still working on this subscription. Try Remove again in a moment.' };
-  data.service.claudeRenewalAccountId = data.account.id;
+  data.service.beginClaudeActivation(data.account.id);
   await assert.rejects(data.service.deleteAccount(data.account.id), again);
-  data.service.claudeRenewalAccountId = null;
+  data.service.endClaudeActivation(data.account.id);
   const gate = Promise.withResolvers();
   const held = data.service.withClaudeActivationLock(() => gate.promise);
   await assert.rejects(data.service.deleteAccount(data.account.id), again);
@@ -1662,24 +1644,19 @@ test('the log carries counts only', async (t) => {
   }
 });
 
-test('"Connect directly" is refused while this subscription is being renewed or switched to', async (t) => {
+test('"Connect directly" is refused while this subscription is being switched to', async (t) => {
   quiet(t);
-  for (const work of ['renewed', 'switched to']) {
-    const entered = Promise.withResolvers();
-    const gate = Promise.withResolvers();
-    const hold = async () => { entered.resolve(); await gate.promise; };
-    const { data } = fixture(t, { start: false, ...(work === 'renewed' ? {} : { activateClaude: hold }) });
-    data.command = (args) => (args[0] === 'auth' ? hold() : undefined);
-    data.service.recordAccountRefreshResults([{ accountId: data.account.id, ok: false, error: EXPIRED }]);
-    const before = data.read();
-    const running = work === 'renewed' ? data.service.renewClaudeAccount(data.account.id) : data.service.activateAccount(data.account.id);
-    await entered.promise;
-    try {
-      await assert.rejects(data.service.unwireProxyRouting(data.account.id), { statusCode: 409 }, work);
-      assert.equal(data.read(), before, work);
-    } finally {
-      gate.resolve();
-      await running;
-    }
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const { data } = fixture(t, { start: false, activateClaude: async () => { entered.resolve(); await gate.promise; } });
+  const before = data.read();
+  const running = data.service.activateAccount(data.account.id);
+  await entered.promise;
+  try {
+    await assert.rejects(data.service.unwireProxyRouting(data.account.id), { statusCode: 409 });
+    assert.equal(data.read(), before);
+  } finally {
+    gate.resolve();
+    await running;
   }
 });

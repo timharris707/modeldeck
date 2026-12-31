@@ -130,7 +130,7 @@ function mdL01(snapshot, rule) {
           ? 'This profile still uses the proxy key ModelDeck gave it (apiKeyHelper).'
           : elsewhere
             ? `This profile sends Claude to another address (${elsewhere}) with a key of its own (apiKeyHelper).`
-            : 'apiKeyHelper is present and prevents ModelDeck from reading this profile identity during renewal.',
+            : 'apiKeyHelper is present, so Claude Code uses that key instead of this profile\'s own sign-in.',
         evidence,
       }));
     }

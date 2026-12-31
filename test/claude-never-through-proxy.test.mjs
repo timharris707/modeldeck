@@ -28,7 +28,7 @@ function accountRoutes(id) {
     const choice = route.match(/\(([^()]+)\)/);
     return choice ? choice[1].split('|').map((option) => route.replace(choice[0], option)) : [route];
   });
-  assert.ok(routes.length >= 14, `only ${routes.length} account routes found; the reader above no longer matches src/server.mjs`);
+  assert.ok(routes.length >= 13, `only ${routes.length} account routes found; the reader above no longer matches src/server.mjs`);
   for (const route of routes) assert.match(route, /^\/api\/accounts\/[\w-]+(\/[\w-]+)*$/);
   // Removing the account comes last, or nothing after it would be tested.
   assert.equal(routes.at(-1), `/api/accounts/${id}`);
@@ -168,9 +168,6 @@ const ALLOWED = {
   'src/config-linter-snapshot.mjs': [
     "if (object.properties.some((property) => property.key === 'apiKeyHelper')) result.apiKeyHelper = true;",
     "env.ANTHROPIC_BASE_URL = source[baseUrl.start] === '\"'",
-  ],
-  'src/service.mjs': [
-    "env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },",
   ],
 };
 const SETS = /(?:apiKeyHelper|(?<![A-Z_])ANTHROPIC_(?:BASE_URL|API_KEY|AUTH_TOKEN))(?:['"`]?:(?!:)|['"`]?\]?\s*=(?!=))/;

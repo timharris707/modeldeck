@@ -151,7 +151,7 @@ struct ClaudeProxyMoveTests {
     /// 1.1.31 one sends `signin`.
     @Test func cardChipAndFooterAgreeThatASignInIsNeeded() throws {
         let signin = claude(move: .signin)
-        let card = try #require(row(signin).signInRecovery(now: now, autoRefreshInterval: 300))
+        let card = try #require(row(signin).signInRecovery)
         #expect(card.text == "Sign in to keep using this subscription")
         #expect(card.tone == .signedOut)
         #expect(card.tooltip.contains("Sign in once and it connects directly."))
@@ -206,20 +206,12 @@ struct ClaudeProxyMoveTests {
         #expect(footer(deck([account])) == "Live subscriptions current")
     }
 
-    @Test(arguments: [DeckAccount.ProxyMove.signin, .waiting])
-    func aBlockedKeychainKeepsItsOwnExplanation(move: DeckAccount.ProxyMove) throws {
-        let account = claude(move: move, authState: "keychain-denied")
-        #expect(try row(account).keychainRecovery != nil)
-        #expect(try row(account).signInRecovery == nil)
-        #expect(account.healthChip == .unknown)
-    }
-
     /// ModelDeck cannot tell whose sign-in it is, so it left the address in. If
     /// nothing runs there, Claude cannot work: the card says so, and the same
     /// button is on the card and on the Settings row.
     @Test @MainActor func aWaitingOneSaysClaudeCantConnectAndOffersTheWayOut() throws {
         let waiting = claude(move: .waiting)
-        let card = try #require(row(waiting).signInRecovery(now: now, autoRefreshInterval: 300))
+        let card = try #require(row(waiting).signInRecovery)
         #expect(card.text == "Claude can't connect here")
         #expect(card.wayOut == .connectDirectly)
         // Nothing happens until the button is clicked, and the text says so.
@@ -246,7 +238,7 @@ struct ClaudeProxyMoveTests {
     /// still be in it. The card says what to edit and offers no button.
     @Test func anUnreadableOneSaysClaudeMayNotWorkAndWhatToEdit() throws {
         let unreadable = claude(move: .unreadable)
-        let card = try #require(row(unreadable).signInRecovery(now: now, autoRefreshInterval: 300))
+        let card = try #require(row(unreadable).signInRecovery)
         #expect(card.text == "Claude may not work here")
         #expect(ProxyPool.statusText(for: unreadable) == "\(card.text): \(card.tooltip)")
         #expect(card.wayOut == .editSettings)
@@ -255,12 +247,9 @@ struct ClaudeProxyMoveTests {
         // "Renews on next use" would be a promise it may not keep.
         let idle = claude(move: .unreadable, authState: "signin-required", signinReason: "expired")
         #expect(try row(idle).signInRecovery?.wayOut == .editSettings)
-        // Nobody signed in, or a blocked Keychain, comes first.
+        // Nobody signed in comes first.
         let signedOut = claude(move: .unreadable, authState: "signin-required", signinReason: "missing")
         #expect(try row(signedOut).signInRecovery?.wayOut == .signIn)
-        let blocked = try row(claude(move: .unreadable, authState: "keychain-denied"))
-        #expect(blocked.keychainRecovery != nil)
-        #expect(blocked.signInRecovery == nil)
     }
 
     /// The notice is about the settings, so the card still says how old its
@@ -345,7 +334,7 @@ struct ClaudeProxyMoveTests {
         let post = try #require(transport.requests.last)
         #expect(post.httpMethod == "POST")
         #expect(post.url?.path == "/api/accounts/a1/proxy-routing/unwire")
-        // Another account's renewal can hold the daemon's lock for 60 s.
+        // Work on another account can hold the daemon's lock for 60 s.
         #expect(post.timeoutInterval == 120)
     }
 }
@@ -398,11 +387,9 @@ struct ClaudeMovedNoticeTests {
         func missing(_ id: String, _ move: DeckAccount.ProxyMove?, active: Bool = false) -> DeckAccount {
             claude(id, move: move, isDefault: active, authState: "signin-required", signinReason: "missing")
         }
-        // Renews by itself, blocked by the Keychain, asks for something else, or
-        // never had to do with the move.
+        // Renews by itself, asks for something else, or never had to do with
+        // the move.
         #expect(others(claude("a2", move: .moved, authState: "signin-required", signinReason: "expired"),
-                       claude("a3", move: .moved, authState: "keychain-denied"),
-                       claude("a4", move: .wrongLogin, authState: "keychain-denied"),
                        claude("a5", move: .waiting), claude("a6", move: .unreadable), missing("a7", .waiting),
                        missing("a8", nil), missing("a9", .ownAddress)) == quiet)
         #expect(others(claude("a2", move: .wrongLogin), missing("a3", .moved)) == quiet + " 2\u{A0}need you to sign in once.")

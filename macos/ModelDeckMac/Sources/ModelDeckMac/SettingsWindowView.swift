@@ -17,9 +17,6 @@ struct SettingsWindowView: View {
     @ObservedObject var deckModel: DeckPopoverModel
     /// Issue #32: per-account "Sign in again" flow and the CLI update pill.
     @ObservedObject var signInModel: AccountSignInModel
-    /// Issue #176: per-account "Renew now" flow for expired-idle Claude
-    /// accounts (same shared instance the deck popover observes).
-    @ObservedObject var renewModel: AccountRenewModel
     /// "Connect directly" for a Claude subscription that still points at a proxy.
     @ObservedObject var proxyPoolModel: ProxyPoolModel
     /// Issue #280: the seeded pill's on-demand Verify.
@@ -53,7 +50,6 @@ struct SettingsWindowView: View {
                 addAccountModel: addAccountModel,
                 deckModel: deckModel,
                 signInModel: signInModel,
-                renewModel: renewModel,
                 proxyPoolModel: proxyPoolModel,
                 identityVerifyModel: identityVerifyModel
             )
@@ -102,8 +98,6 @@ struct AccountsSettingsPane: View {
     @ObservedObject var addAccountModel: AddAccountModel
     @ObservedObject var deckModel: DeckPopoverModel
     @ObservedObject var signInModel: AccountSignInModel
-    /// Issue #176: "Renew now" for expired-idle Claude rows.
-    @ObservedObject var renewModel: AccountRenewModel
     /// The quiet line of a Claude row that still points at a proxy, with
     /// "Connect directly". Renders nothing on every other row.
     @ObservedObject var proxyPoolModel: ProxyPoolModel
@@ -278,11 +272,6 @@ struct AccountsSettingsPane: View {
             onVerifySignIn: { Task { await signInModel.confirmSignedIn(account: account) } },
             onRelaunchSignIn: { signInModel.relaunch(accountID: account.id) },
             onCancelSignIn: { signInModel.cancel(accountID: account.id) },
-            // Issue #176: present only when the daemon reported the renew
-            // capability on an expired-idle Claude row; nil renders nothing.
-            renew: renewModel.presentation(for: account),
-            onRenewNow: { Task { await renewModel.renew(account: account) } },
-            onDismissRenewOutcome: { renewModel.dismissOutcome(accountID: account.id) },
             onEdit: { editingAccount = account },
             onRemove: { removalCandidate = account },
             // Issue #174: present only when the daemon reported the opt-in
@@ -566,12 +555,6 @@ struct AccountRosterRow: View {
     var onVerifySignIn: (() -> Void)?
     var onRelaunchSignIn: (() -> Void)?
     var onCancelSignIn: (() -> Void)?
-    /// Issue #176: this row's renew state — non-nil only for an expired-idle
-    /// Claude account whose daemon reported the `renew` capability (a
-    /// pre-#176 daemon or a Codex account renders nothing new).
-    var renew: AccountRenewPresentation?
-    var onRenewNow: (() -> Void)?
-    var onDismissRenewOutcome: (() -> Void)?
     let onEdit: () -> Void
     let onRemove: () -> Void
     /// Issue #174: the daemon-reported statusline capture opt-in state for
@@ -1042,84 +1025,6 @@ struct AccountRosterRow: View {
                     ))
                     .accessibilityLabel("Re-log in \(account.label)")
             }
-            // Issue #176: the renew surface rides in the same trailing slot
-            // (nil presentation — old daemon, Codex, signed-out alarm —
-            // renders nothing at all). Issue #199: it now renders OUTSIDE
-            // the idle-chip condition, because a just-renewed row heals its
-            // chip immediately while the decided outcome ("Sign-in
-            // renewed.") must still answer where the button was until
-            // dismissed — the heal alone read as a dead button in Tim's
-            // field report.
-            renewControls
-        }
-    }
-
-    /// Issue #176: the expired-idle row's renew surface, in the same
-    /// trailing slot family as the sign-in flow above. Running → calm
-    /// progress; finished → the daemon's decided outcome verbatim, held
-    /// until dismissed (issue #199: the chip flipping healthy is nice, but
-    /// the outcome line itself is the answer to the click — busy especially
-    /// must be seen, not inferred); otherwise the small "Renew now" action,
-    /// or the honest authOverride caption instead of the button (never an
-    /// error tone — that profile is configured to authenticate elsewhere).
-    @ViewBuilder
-    private var renewControls: some View {
-        // Issue #199: the row renders the presentation's single display
-        // slot (progress → decided outcome → armed action), so a finished
-        // attempt always answers AT the click site and the button never
-        // silently re-arms over an unread answer — the precedence lives in
-        // `AccountRenewPresentation.display`, where it's tested.
-        if let renew {
-            switch renew.display {
-            case .progress:
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.small)
-                    Text("Renewing…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Renewing sign-in for \(account.label)")
-            case .outcome(let text, let kind):
-                // Daemon detail verbatim, dismissible (#196's pattern).
-                // Busy is prominent-and-calm (#199): primary tone and an
-                // hourglass — a promise to renew at the next quiet moment,
-                // never an alarm.
-                HStack(spacing: 5) {
-                    Image(systemName: AccountRenew.glyph(for: kind))
-                        .font(.system(size: 9, weight: .semibold))
-                    Text(text)
-                        .font(.system(size: 10))
-                        .lineLimit(1)
-                        .help(text)
-                    if let onDismissRenewOutcome {
-                        Button(action: onDismissRenewOutcome) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Dismiss renewal result for \(account.label)")
-                    }
-                }
-                .foregroundStyle(kind == .busy ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-            case .action(.renewNow):
-                if let onRenewNow {
-                    Button("Renew now", action: onRenewNow)
-                        .controlSize(.small)
-                        .help("Renews this subscription's sign-in in the background — no Terminal, no browser. "
-                            + AccountRenew.disclosure)
-                        .accessibilityLabel("Renew sign-in for \(account.label)")
-                }
-            case .action(.authOverridden):
-                // Tim's 0.3.15 report: the "Renewal handled elsewhere"
-                // caption was verbose noise on the row. The state renders
-                // nothing — calm absence of a Renew button — and the full
-                // explanation stays available on the row's health chip.
-                EmptyView()
-            case nil:
-                EmptyView()
-            }
         }
     }
 
@@ -1392,25 +1297,6 @@ struct GeneralSettingsPane: View {
                         .help("Make the current interval your explicit choice — active sessions will no longer slow it.")
                     }
                 }
-                // Issue #176 (Tim decision 2026-07-31): scheduled renewal of
-                // expired-idle Claude accounts — zero user effort, honest
-                // disclosure of the tiny invocation and its possible
-                // 5-hour-window side effect. The daemon owns the schedule
-                // and every guard; this is only the switch.
-                Toggle("Keep idle Claude subscriptions fresh automatically", isOn: binding(
-                    get: { $0.autoRenewEnabled },
-                    set: { model, value in await model.setAutoRenewEnabled(value) }
-                ))
-                .help("When an idle Claude subscription's stored sign-in expires, ModelDeck renews it in the background — no Terminal, no browser. "
-                    + AccountRenew.disclosure)
-                // State-honest caption (CodeRabbit, PR #196; the Menu bar /
-                // ModelDeck section precedent): describe what is actually
-                // running, never the behavior a disabled toggle would have.
-                Text(settingsSync.settings.autoRenewEnabled
-                    ? "When an idle subscription's sign-in expires, ModelDeck renews it automatically. \(AccountRenew.disclosure)"
-                    : "Automatic renewal is off — an idle subscription's expired sign-in stays paused until you renew it or use the subscription.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 // Issue #343 (usage-analytics decision 12): the dashboard
                 // kill switch. 0.4.6 defaults on; while off the daemon serves
                 // no dashboard route and the deck shows no menu item.
@@ -1419,9 +1305,8 @@ struct GeneralSettingsPane: View {
                     set: { model, value in await model.setUsageAnalyticsEnabled(value) }
                 ))
                 .help("Serves a local usage-analytics page from the ModelDeck daemon and adds a Usage Analytics… item to the deck's gear menu. Local only — nothing leaves this Mac.")
-                // State-honest caption (the auto-renew precedent above):
-                // describe what is running, never what a disabled toggle
-                // would do.
+                // State-honest caption: describe what is running, never what
+                // a disabled toggle would do.
                 Text(settingsSync.settings.usageAnalyticsEnabled
                     ? "The dashboard is on — open it from the deck's gear menu → Usage Analytics…. Served only on this Mac."
                     : "Usage analytics is off — no dashboard page is served and no menu item appears.")

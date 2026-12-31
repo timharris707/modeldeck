@@ -3,15 +3,12 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isSea } from 'node:sea';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { extractIdentity } from './identity.mjs';
 import { claudeCredentialsPresent } from './claude-keychain.mjs';
 import { validateUnmanagedHome, createProviderProfileHelpers, activeLinkBlockedError } from './provider-profile.mjs';
 
 const execFileAsync = promisify(execFile);
-const usageProbePath = isSea() ? null : fileURLToPath(new URL('./claude-usage-probe.mjs', import.meta.url));
 const claudeProfile = createProviderProfileHelpers({
   envVar: 'CLAUDE_CONFIG_DIR',
   envRequiredError: 'CLAUDE_CONFIG_DIR is required',
@@ -26,21 +23,6 @@ const claudeProfile = createProviderProfileHelpers({
 });
 function errorMessage(error) {
   return error?.stderr?.trim() || error?.message || String(error);
-}
-
-// /api/oauth/usage rate-limits generic user agents into a stricter 429
-// bucket; requests must identify as claude-code/<version>.
-export const CLAUDE_CODE_UA_FALLBACK_VERSION = '2.1.83';
-let cachedClaudeCodeVersion;
-export async function resolveClaudeCodeVersion(run = execFileAsync) {
-  if (cachedClaudeCodeVersion !== undefined) return cachedClaudeCodeVersion;
-  try {
-    const result = await run('claude', ['--version'], { timeout: 3_000, maxBuffer: 65_536 });
-    cachedClaudeCodeVersion = String(result?.stdout ?? '').match(/\d+\.\d+\.\d+/)?.[0] ?? null;
-  } catch {
-    cachedClaudeCodeVersion = null;
-  }
-  return cachedClaudeCodeVersion;
 }
 
 function number(value) {
@@ -203,7 +185,7 @@ export function parseClaudeUsage(payload) {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
     throw new Error('Claude usage output did not contain usage windows');
   }
-  const ignored = new Set(['extra_usage', 'extraUsage', 'plan', 'organization', 'account', 'status', 'limits', 'expiresAt']);
+  const ignored = new Set(['extra_usage', 'extraUsage', 'plan', 'organization', 'account', 'status', 'limits']);
   const snapshots = [];
   const limits = [data?.limits, usage?.limits].find(Array.isArray);
   if (limits) parseLimitEntries(limits, snapshots);
@@ -258,13 +240,6 @@ export function parseClaudeUsage(payload) {
     }
   }
   if (!unique.length) throw new Error('Claude usage output did not contain usage windows');
-  const expiresAt = number(data?.expiresAt);
-  if (expiresAt != null && expiresAt > 0) {
-    // Credential-derived and scheduler-only: callers can read the additive
-    // field, while JSON serialization (including every API response) sees a
-    // plain snapshots array and cannot expose the timestamp.
-    Object.defineProperty(unique, 'expiresAt', { value: expiresAt, enumerable: false });
-  }
   return unique;
 }
 
@@ -352,67 +327,6 @@ export function claudeProfileEnv(claudeConfigDir, sourceEnv = process.env) {
 
 export async function validateClaudeProfileHome({ profileRef, profilesDir } = {}) {
   return claudeProfile.validateProfileHome({ profileRef, profilesDir });
-}
-
-// Issue #185: the SEA probe re-execs the daemon's own binary. When that
-// spawn fails ENOENT, the daemon's executable itself is gone (launched from
-// a since-deleted bundle — e.g. a temp release worktree) and the raw
-// "spawn /private/var/…/modeldeckd ENOENT" leaks a dead path the user can't
-// act on. This phrase replaces it; the Mac app pattern-matches it for the
-// friendly card copy, and the /api/state `daemon.binaryPresent` self-report
-// (src/service.mjs) drives the automatic re-register repair.
-export const HELPER_MISSING_ERROR = "Claude usage refresh failed: ModelDeck's background helper is missing on disk — ModelDeck reinstalls it automatically (or quit and reopen ModelDeck)";
-
-export async function fetchClaudeUsage({
-  claudeConfigDir,
-  profilesDir,
-  unmanagedHome,
-  timeoutMs = 20_000,
-  run = execFileAsync,
-  lstat = fs.promises.lstat,
-  platform = process.platform,
-  sea = isSea(),
-} = {}) {
-  if (!claudeConfigDir) throw new Error('CLAUDE_CONFIG_DIR is required');
-  if (profilesDir) await validateClaudeProfileHome({ profileRef: claudeConfigDir, profilesDir });
-  else if (unmanagedHome) await validateUnmanagedHome(claudeConfigDir, unmanagedHome);
-  else await assertOwnerOnlyDirectory(claudeConfigDir, 'Claude profile home');
-  const credentialsPath = path.join(claudeConfigDir, '.credentials.json');
-  let credentialStat = null;
-  try {
-    credentialStat = await lstat(credentialsPath);
-  } catch (error) {
-    if (platform === 'darwin') {
-      // Native Claude profiles store credentials in the login Keychain. The
-      // isolated usage probe resolves that item without exposing it here.
-    } else if (error.code === 'ENOENT') {
-      throw new Error('Claude profile does not contain stored OAuth credentials; sign in explicitly before refreshing');
-    } else {
-      throw error;
-    }
-  }
-  if (credentialStat && (!credentialStat.isFile() || credentialStat.isSymbolicLink())) {
-    throw new Error('Claude profile credentials must be a regular file inside the selected profile home');
-  }
-  let result;
-  try {
-    const env = claudeProfileEnv(claudeConfigDir);
-    env.MODELDECK_CLAUDE_UA_VERSION = (await resolveClaudeCodeVersion()) ?? CLAUDE_CODE_UA_FALLBACK_VERSION;
-    const probeArgs = sea ? ['modeldeck-internal-claude-usage-probe'] : [usageProbePath];
-    result = await run(process.execPath, probeArgs, {
-      env,
-      timeout: timeoutMs,
-      maxBuffer: 2_000_000,
-    });
-  } catch (error) {
-    // Issue #185: in SEA mode the spawned executable IS this daemon —
-    // ENOENT means our own binary vanished, not an account problem.
-    if (sea && error?.code === 'ENOENT') {
-      throw new Error(HELPER_MISSING_ERROR);
-    }
-    throw new Error(`Claude usage refresh failed: ${errorMessage(error)}`);
-  }
-  return parseClaudeUsage(result?.stdout ?? result);
 }
 
 async function lstatOrNull(target) {
@@ -672,6 +586,8 @@ export async function readClaudeProfileIdentity({ claudeConfigDir, readFile = fs
   };
 }
 
+export const CLAUDE_NOT_INSTALLED_ERROR = 'Claude Code is not installed — install it (npm install -g @anthropic-ai/claude-code), then try again';
+
 /// `claude auth status` under the profile's CLAUDE_CONFIG_DIR.
 /// `authenticated` is true when the status command succeeds; if the command
 /// fails for a reason other than a missing CLI, we fall back to credential
@@ -728,7 +644,8 @@ export async function readClaudeAuthStatus({
       plan: { subscriptionType: extractClaudeSubscriptionType(result?.stdout ?? ''), rateLimitTier, displayName },
     };
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('Claude Code is not installed — install it (npm install -g @anthropic-ai/claude-code), then try again');
+    if (error.code === 'ENOENT') throw new Error(CLAUDE_NOT_INSTALLED_ERROR);
+    if (error.statusCode) throw error; // ModelDeck did not get to ask
     return {
       authenticated: credentialsPresent,
       identity: extractIdentity(`${error?.stdout ?? ''}\n${error?.stderr ?? ''}`),

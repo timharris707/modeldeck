@@ -187,14 +187,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   claudeManaged: null,
   codexManaged: null,
   autoRefreshEnabled: true,
-  // Issue #176: expired Claude OAuth credentials may be renewed through the
-  // provider CLI after the normal scheduled refresh identifies them. This is
-  // independently switchable from usage refreshes so the background
-  // invocation can be stopped without making the deck stale.
+  // Unused since Claude Code renews its own sign-in; still accepted, so going back to 1.1.32 finds it.
   autoRenewEnabled: true,
-  // Off on a Mac whose usage comes only from what the provider programs hand
-  // over (#847, Tim 2026-11-19): ModelDeck then makes no usage call with a
-  // stored sign-in and renews none, on a schedule or on request.
+  // Off: ModelDeck itself uses no stored sign-in on this Mac (#847, Tim
+  // 2026-11-19), so Codex and Grok are not read. It still asks Claude Code for
+  // Claude's numbers (Tim 2026-12-31), and Claude Code may renew its sign-in.
   providerUsageReadsEnabled: true,
   // Issue #342: the unauthenticated OTLP exporter endpoints are reachable
   // only over the daemon's loopback listener and remain absent until the

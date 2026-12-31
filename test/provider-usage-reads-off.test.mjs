@@ -1,9 +1,10 @@
-// Issue #847 — a Mac can be set to never read stored sign-ins.
+// Issue #847 — a Mac can be set so that ModelDeck uses no stored sign-in.
 //
 // TRIPWIRE provider-usage-reads-off: with providerUsageReadsEnabled off, a
-// refresh (scheduled or the deck's Refresh button), a single-account refresh,
-// a renewal and an identity check reach no provider read. Every provider
-// read below throws if called, so any path that slips through fails here.
+// refresh (scheduled or the deck's Refresh button) and an account check use no
+// stored Codex or Grok sign-in. Every such read below throws if called, so any
+// path that slips through fails here. Claude's numbers still arrive and its
+// sign-in can be checked: Claude Code is asked, and uses its own (decision 0049).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,14 +13,21 @@ import path from 'node:path';
 import { Store } from '../src/db.mjs';
 import { ModelDeckService } from '../src/service.mjs';
 
+const CLAUDE_ROWS = [{ scope: 'weekly', usedPercent: 10, source: 'fixture' }];
+
 function fixture(t, settings) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-847-')));
   const store = new Store(':memory:');
-  store.saveSettings({ autoRenewEnabled: false, autoRefreshEnabled: false, claudeManaged: true, ...settings });
-  const profile = path.join(root, 'profiles', 'probe');
-  fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
-  fs.chmodSync(path.join(root, 'profiles'), 0o700);
-  const account = store.saveAccount({ provider: 'claude', label: 'Probe', identity: 'probe@example.invalid', profileRef: profile });
+  store.saveSettings({ autoRefreshEnabled: false, claudeManaged: true, codexManaged: true, ...settings });
+  // Each home holds a sign-in file, so a read that got through would find one.
+  const [account, codex, grok] = [['claude', 'profiles'], ['codex', 'codex'], ['grok', 'grok']].map(([provider, parent]) => {
+    const profile = path.join(root, parent, 'probe');
+    fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(profile), 0o700);
+    fs.writeFileSync(path.join(profile, 'auth.json'), JSON.stringify({ tokens: { account_id: 'placeholder' } }), { mode: 0o600 });
+    return store.saveAccount({ provider, label: `${provider} probe`, identity: 'probe@example.invalid', profileRef: profile });
+  });
+  let asks = 0;
   const reads = [];
   const read = (name) => async () => { reads.push(name); throw new Error(`stored sign-in read: ${name}`); };
   const service = new ModelDeckService(store, {
@@ -27,36 +35,54 @@ function fixture(t, settings) {
     claudeActiveLink: path.join(root, 'active-claude'), codexActiveLink: path.join(root, 'active-codex'),
     claudeShellEnvFile: path.join(root, 'env.sh'), zshenvPath: path.join(root, '.zshenv'),
     platform: 'linux', listProviderProcesses: async () => [],
-    fetchClaude: read('fetchClaude'), fetchCodex: read('fetchCodex'), fetchGrok: read('fetchGrok'),
-    readClaudeAuth: read('readClaudeAuth'), readCodexAuth: read('readCodexAuth'),
-    exec: read('exec'),
+    fetchClaude: async () => { asks += 1; return CLAUDE_ROWS; },
+    fetchCodex: read('fetchCodex'), fetchGrok: read('fetchGrok'),
+    readClaudeAuth: async () => ({ authenticated: true, identity: 'probe@example.invalid' }), readCodexAuth: read('readCodexAuth'),
+    readCodexPlan: read('readCodexPlan'), readCodexAccountId: read('readCodexAccountId'),
+    exec: async (program, args) => {
+      if (program !== 'claude') return read('exec')();
+      return { stdout: args[0] === '--version' ? '2.1.356 (Claude Code)' : JSON.stringify({ loggedIn: true, email: 'probe@example.invalid' }) };
+    },
   });
   t.after(async () => { await service.stopAutoRefresh(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  return { service, account, reads };
+  return { service, account, codex, grok, reads, asks: () => asks };
 }
 
-test('TRIPWIRE provider-usage-reads-off: no refresh, renewal or identity check reads a stored sign-in', async (t) => {
-  const { service, account, reads } = fixture(t, { providerUsageReadsEnabled: false });
-  const refresh = await service.refreshAll();
-  assert.equal(refresh.usageReadsOff, true);
-  assert.deepEqual([refresh.claude, refresh.codex, refresh.grok], [null, null, null]);
-  assert.equal(await service.refreshClaudeAccount(account.id), null);
-  await assert.rejects(service.renewClaudeAccount(account.id), (error) => error.statusCode === 409);
-  await assert.rejects(service.verifyClaudeIdentity(account.id), (error) => error.statusCode === 409);
-  // #847 review: account verification, and renewal or identity work that was
-  // already queued when the setting turned off.
-  await assert.rejects(service.verifyAccount(account.id), (error) => error.statusCode === 409);
-  await assert.rejects(service.performClaudeRenewal(account.id), (error) => error.statusCode === 409);
-  await assert.rejects(service.performClaudeIdentityVerification(account.id), (error) => error.statusCode === 409);
-  assert.deepEqual(reads, []);
+test('TRIPWIRE provider-usage-reads-off: Claude Code is asked, and no refresh or check uses a stored sign-in', async (t) => {
+  const { service, account, codex, grok, reads, asks } = fixture(t, { providerUsageReadsEnabled: false });
+  for (const asked of [false, true]) {
+    const refresh = await service.refreshAll({ asked });
+    assert.equal(refresh.usageReadsOff, true);
+    assert.deepEqual(refresh.claude, { ok: true, profiles: [{ accountId: account.id, ok: true, snapshotCount: 1 }] });
+    assert.deepEqual([refresh.codex, refresh.grok], [null, null]);
+  }
+  assert.equal(asks(), 2);
+  assert.deepEqual(service.store.latestUsage().map((row) => [row.accountId, row.usedPercent]), [[account.id, 10]]);
+  await service.refreshCodex();
+  await service.refreshGrok();
+  for (const { id } of [codex, grok]) await assert.rejects(service.verifyAccount(id), (error) => error.statusCode === 409);
+  assert.deepEqual(reads.filter((name) => name !== 'exec'), []);
 });
 
-// #847 review: the setting turned off while the Claude read ran; the Codex and
-// Grok reads of the same refresh must not start.
-test('a refresh stops at the next provider when the setting turns off mid-cycle', async (t) => {
+// Without this a Claude sign-in that broke on such a Mac could not be repaired:
+// its number stopped, and "Sign in again" could not finish.
+test('TRIPWIRE claude-is-checked-with-reads-off: Verify and the identity check work, also after its folder moved', async (t) => {
+  const { service, account } = fixture(t, { providerUsageReadsEnabled: false });
+  service.store.saveAccount({ ...account, metadata: { claudeHomeNeedsVerification: true } });
+  assert.match((await service.refreshAll()).claude.profiles[0].error, /The Claude folder moved/);
+  assert.equal((await service.verifyAccount(account.id)).authenticated, true);
+  assert.equal((await service.refreshAll()).claude.ok, true);
+  assert.equal(service.accountRefreshErrors.size, 0);
+  assert.deepEqual(await service.verifyClaudeIdentity(account.id), { outcome: 'verified' });
+});
+
+// #847 review: the setting turned off after a refresh began; the Codex and Grok
+// reads of that refresh must not start.
+test('a refresh starts no Codex or Grok read when the setting turns off just before', async (t) => {
   const { service } = fixture(t, {});
   const started = [];
-  service.refreshClaude = async () => { started.push('claude'); service.store.saveSettings({ providerUsageReadsEnabled: false }); return []; };
+  service.ingestClaudeStatuslineSessionModels = async () => { service.store.saveSettings({ providerUsageReadsEnabled: false }); };
+  service.refreshClaude = async () => { started.push('claude'); return []; };
   service.refreshCodex = async () => { started.push('codex'); return []; };
   service.refreshGrok = async () => { started.push('grok'); return []; };
   const refresh = await service.refreshAll();
@@ -64,11 +90,12 @@ test('a refresh stops at the next provider when the setting turns off mid-cycle'
   assert.equal(refresh.usageReadsOff, true);
 });
 
-test('the setting defaults on, and then a refresh reaches the provider read', async (t) => {
+test('the setting defaults on, and then a refresh reaches every provider read', async (t) => {
   const { service, reads } = fixture(t, {});
   assert.equal(service.providerUsageReadsAllowed(), true);
   await service.refreshAll();
-  assert.ok(reads.includes('fetchClaude'), `reads: ${reads.join(', ')}`);
+  // 'exec' is only the search for the codex program.
+  assert.deepEqual(reads.filter((name) => name !== 'exec').sort(), ['fetchCodex', 'fetchGrok', 'readCodexAccountId', 'readCodexPlan']);
 });
 
 test('the setting only takes a boolean', (t) => {
@@ -78,26 +105,21 @@ test('the setting only takes a boolean', (t) => {
 });
 
 // #847 review: the setting can turn off during a local await just before a
-// provider read (refreshClaude's capture ingest, renewal's settings read).
-// The read functions themselves refuse, so no timing reaches the provider.
+// provider read. The read functions themselves refuse, so no timing reaches
+// the provider.
 test('the provider read functions refuse at the moment of the read, whatever ran before', async (t) => {
-  const { service, reads } = fixture(t, {});
-  service.ingestClaudeStatuslineCaptures = async () => { service.store.saveSettings({ providerUsageReadsEnabled: false }); };
-  const [result] = await service.refreshClaude();
-  assert.equal(result.ok, false);
-  assert.deepEqual(reads, [], 'fetchClaude never reached the provider');
-  for (const read of ['fetchClaude', 'fetchCodex', 'fetchGrok']) {
+  const { service, reads } = fixture(t, { providerUsageReadsEnabled: false });
+  for (const read of ['fetchCodex', 'fetchGrok', 'readCodexAuth', 'readCodexPlan', 'readCodexAccountId']) {
     assert.throws(() => service[read]({}), (error) => error.statusCode === 409, read);
   }
-  await assert.rejects(service.readScopedClaudeAuthStatus('/nowhere'), (error) => error.statusCode === 409);
   assert.deepEqual(reads, []);
 });
 
 // #847 review: verify's executable lookup is awaited before its sign-in read.
 test('account verify refuses when the setting turns off during its executable lookup', async (t) => {
-  const { service, account, reads } = fixture(t, {});
+  const { service, codex, reads } = fixture(t, {});
   service.spawnableToolPath = async (tool) => { service.store.saveSettings({ providerUsageReadsEnabled: false }); return tool; };
-  await assert.rejects(service.verifyAccount(account.id), (error) => error.statusCode === 409);
+  await assert.rejects(service.verifyAccount(codex.id), (error) => error.statusCode === 409);
   assert.throws(() => service.readCodexAuth({}), (error) => error.statusCode === 409);
   assert.deepEqual(reads, []);
 });
@@ -113,37 +135,29 @@ test('a refresh with the setting off still picks up local status line captures',
   assert.deepEqual(reads, []);
 });
 
-// #847 review: a refusal must not overwrite an account's refresh error, or an
-// expired sign-in would read as missing and renewal would switch off.
+// #847 review: a refusal must not overwrite an account's refresh error.
 test('a refusal during refresh leaves the account\'s recorded refresh error unchanged', async (t) => {
-  const { service, account } = fixture(t, {});
+  const { service, grok } = fixture(t, { providerUsageReadsEnabled: false });
   const expired = 'stored OAuth credentials have expired; sign in explicitly before refreshing';
-  service.recordAccountRefreshResults([{ accountId: account.id, ok: false, error: expired }]);
-  const before = service.accountRefreshErrors.get(account.id);
-  service.ingestClaudeStatuslineCaptures = async () => { service.store.saveSettings({ providerUsageReadsEnabled: false }); };
-  const [result] = await service.refreshClaude();
+  service.recordAccountRefreshResults([{ accountId: grok.id, ok: false, error: expired }]);
+  const before = service.accountRefreshErrors.get(grok.id);
+  const [result] = await service.refreshGrok();
   assert.equal(result.readsOff, true);
-  assert.deepEqual(service.accountRefreshErrors.get(account.id), before);
+  assert.deepEqual(service.accountRefreshErrors.get(grok.id), before);
 });
 
-// #847 review: the setting turns off during the renewal helper's setup awaits;
-// no claude process may start, for the first binary or the fallback.
-test('the renewal helper starts no claude process when the setting turns off during its setup', async (t) => {
-  const { service, reads } = fixture(t, {});
-  service.claudeRenewalConfigDir = async () => { service.store.saveSettings({ providerUsageReadsEnabled: false }); return '/nowhere'; };
-  await assert.rejects(service.runClaudeRenewalCli(['auth', 'status', '--json'], '/nowhere'), (error) => error.statusCode === 409);
-  assert.deepEqual(reads, [], 'exec never ran');
+// The check before the move off the proxy runs by itself, so it does ask nothing
+// while the setting is off.
+test('the automatic move starts no claude while the setting is off', async (t) => {
+  const { service, account } = fixture(t, { providerUsageReadsEnabled: false });
+  service.exec = async () => { throw new Error('started a program'); };
+  assert.equal(await service.claudeMoveHeldBy(account, account.profileRef), null);
 });
 
-// #847 review: the same transition inside refreshCodex, during its local awaits.
+// #847 review: the setting turns off inside refreshCodex, during its local awaits.
 test('a Codex refresh reads nothing when the setting turns off during its identifier await', async (t) => {
-  const { service, reads } = fixture(t, {});
-  // A Codex profile ModelDeck manages, inside its Codex profiles folder.
-  service.store.saveSettings({ codexManaged: true });
-  const home = path.join(service.codexProfilesDir, 'probe');
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  fs.chmodSync(service.codexProfilesDir, 0o700);
-  const codex = service.store.saveAccount({ provider: 'codex', label: 'Codex Probe', profileRef: home });
+  const { service, codex, reads } = fixture(t, {});
+  service.refreshCodexPlanTier = async () => {};
   // Turn the setting off during the local await before the read.
   service.refreshCodexAccountIdentifier = async () => { await Promise.resolve(); service.store.saveSettings({ providerUsageReadsEnabled: false }); };
   const results = await service.refreshCodex();

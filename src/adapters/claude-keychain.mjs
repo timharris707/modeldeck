@@ -12,11 +12,19 @@ const KEYCHAIN_ITEM_NOT_FOUND_EXIT_CODE = 44;
 const KEYCHAIN_LOOKUP_TIMEOUT_MS = 5_000;
 const KEYCHAIN_DIAGNOSTIC_TIMEOUT_MS = 2_000;
 
+const realFolder = (folder) => { try { return fs.realpathSync(folder); } catch { return path.resolve(folder); } };
+
+/// Also when HOME leads there through a link. The last step, ~/.claude itself,
+/// is not followed: it can lead to a managed folder, which is not the plain one.
+export function isPlainClaudeHome(claudeConfigDir, homeDirectory) {
+  const folder = path.resolve(claudeConfigDir);
+  return Boolean(homeDirectory) && path.basename(folder) === '.claude'
+    && realFolder(path.dirname(folder)) === realFolder(homeDirectory);
+}
+
 export function claudeCredentialServiceName(claudeConfigDir, homeDirectory) {
   if (!claudeConfigDir) throw new Error('CLAUDE_CONFIG_DIR is required');
-  if (homeDirectory && path.resolve(claudeConfigDir) === path.resolve(homeDirectory, '.claude')) {
-    return CLAUDE_KEYCHAIN_SERVICE;
-  }
+  if (isPlainClaudeHome(claudeConfigDir, homeDirectory)) return CLAUDE_KEYCHAIN_SERVICE;
   // NFC-normalize before hashing so decomposed (NFD) path spellings derive
   // the same service name Claude Code does.
   const suffix = crypto.createHash('sha256').update(claudeConfigDir.normalize('NFC')).digest('hex').slice(0, 8);

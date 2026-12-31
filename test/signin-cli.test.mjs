@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { addAccount, findAccount, runInTerminal, signin } from '../src/signin-cli.mjs';
 
 // #808: the headless sign-in drives only the daemon's API and the provider's
@@ -155,4 +161,42 @@ test('add asks for --manage before the daemon takes over a home, and sends it on
   assert.deepEqual(bodies.map((b) => b.body.manageProvider ?? false), [false, true]);
   assert.ok(bodies.every((b) => b.redirect === 'error' && b.token === 't'));
   await assert.rejects(addAccount('grok', 'x', { daemonUrl: DAEMON, token: 't', fetchImpl, out }), /claude or codex/);
+});
+
+// Beside a running ModelDeck, a refresh of its own would start a second Claude
+// Code in the same folders and skip the pause between two asks.
+test('TRIPWIRE refresh-asks-the-running-service: `modeldeck refresh` works by itself only when none runs', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modeldeck-refresh-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../bin/modeldeck.mjs', import.meta.url));
+  const refresh = (port) => new Promise((resolve) => {
+    execFile(process.execPath, ['--no-warnings', cli, 'refresh'], {
+      env: {
+        HOME: root, PATH: '/nonexistent', MODELDECK_PORT: String(port), MODELDECK_DATA_DIR: root, MODELDECK_SKIP_KEYCHAIN: '1',
+        MODELDECK_MUTATION_TOKEN: 'placeholder-token', MODELDECK_CLAUDE_PATH: '/nonexistent/claude', MODELDECK_CODEX_PATH: '/nonexistent/codex',
+      },
+    }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }));
+  });
+  const calls = [];
+  let answer = [200, { from: 'the running service' }];
+  const server = http.createServer((req, res) => {
+    calls.push(`${req.method} ${req.url} ${req.headers['x-modeldeck-token']} ${req.headers.origin}`);
+    if (!answer) return req.socket.destroy();
+    res.writeHead(answer[0], { 'Content-Type': 'application/json' }).end(JSON.stringify(answer[1]));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  assert.deepEqual(JSON.parse((await refresh(port)).stdout), { from: 'the running service' });
+  answer = [503, { error: 'busy' }];
+  const refused = await refresh(port);
+  assert.deepEqual([refused.code, refused.stdout], [1, '']);
+  assert.match(refused.stderr, /POST \/api\/refresh: busy/);
+  answer = null; // it runs, but the connection breaks: still not a reason to work beside it
+  const broken = await refresh(port);
+  assert.deepEqual([broken.code, broken.stdout], [1, '']);
+  assert.deepEqual(calls, Array(3).fill(`POST /api/refresh placeholder-token http://127.0.0.1:${port}`));
+
+  await new Promise((resolve) => server.close(resolve));
+  assert.deepEqual(JSON.parse((await refresh(port)).stdout).claude, { ok: true, profiles: [] });
 });

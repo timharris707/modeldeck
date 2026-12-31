@@ -200,8 +200,6 @@ for (const role of ['host', 'remote']) {
     const stored = { usageQueueConsumerEnabled: true, proxyRole: role, poolHubUrl: role === 'remote' ? PAGE : '' };
     const settings = (from = d.store) => { const all = from.getSettings(); return Object.fromEntries(Object.keys(stored).map((key) => [key, all[key]])); };
 
-    const [routed] = await d.service.accountsWithAuthState([d.claude]);
-    assert.equal(routed.renew.helperRouted, true, 'what renewal says about the old key helper stays');
     await d.start();
     assert.equal(JSON.parse(fs.readFileSync(d.settingsPath, 'utf8')).env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com', 'the Claude move ran');
     const state = (await request(d, 'GET', '/api/state')).body;

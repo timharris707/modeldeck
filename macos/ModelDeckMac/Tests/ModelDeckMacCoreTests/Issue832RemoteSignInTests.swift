@@ -34,7 +34,6 @@ struct Issue832RemoteSignInTests {
         #expect(row.usagePageNotice(now: now)?.text == "Not signed in on this Mac")
         #expect(row.usagePageNotice(now: now)?.isWarning == false)
         #expect(row.staleness(now: now, autoRefreshInterval: 300) == nil)
-        #expect(row.signInRecovery(now: now, autoRefreshInterval: 300) == nil)
         #expect(footer(state).isEmpty)
         #expect(DeckPopoverModel.signInAgainTarget(accountID: "test", state: state) == nil)
     }

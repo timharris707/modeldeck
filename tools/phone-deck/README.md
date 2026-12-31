@@ -134,25 +134,60 @@ its **direct sign-ins** (`~/.claude-accounts/<name>`) with
 in-process, or piped over SSH to `node --input-type=module`, so a remote
 machine needs only Node. It returns what Claude Code reported in T3
 conversations (the Agent SDK's `rate_limit_event`, which T3 saves in its
-provider logs), each folder's account uuid and plan name, and a health record.
-It never opens a credential file or the Keychain and makes no network call.
+provider logs), Claude Code's own last answer about the limits, the terminal
+status line's numbers where that is set up, each folder's account uuid and plan
+name, and a health record. Claude Code keeps that last answer in the folder's
+`.claude.json` (`cachedUsageUtilization`), with its time and account, whoever
+asked for it: T3, a terminal, ModelDeck or this page. From that file the reader
+uses only this, the account and organization ids and the plan. It starts no
+program, never opens a credential file or the Keychain and makes no network call.
 It keeps a small cache in `~/.cache/modeldeck/direct-usage/` on each machine
 so it reads only new log lines; `DIRECT_NO_CACHE=1` (a trial run) writes
 nothing there.
 
 Cards for the same Claude account merge by account uuid; the newest reading of
-each window wins, and each window says where it came from (`Linux · T3`) and how
-old it is. A direct folder counts as signed in. A direct reading updates when
-the account is used (each conversation's start and each percent change), so an
-idle account keeps its last number. A banner names a machine whose reader
+each window wins, and each window says where it came from (`Linux · T3`,
+`Studio · Claude Code`) and how old it is. A direct folder counts as signed in.
+On the computer this page runs on, the page itself keeps idle accounts current
+(next section). On another machine a number moves when Claude Code is asked or
+used there: each T3 conversation's start and percent change, a terminal, and T3's
+own check of every switched-on entry while someone is using T3. The Fable week
+in Claude Code's answer is confirmed. The one from T3's log is marked
+"unconfirmed" and shows only when the last confirmed one is over 6 hours older
+than the card's newest number, or its week has ended. A banner names a machine whose reader
 failed, or whose T3 ran Claude conversations in the last day with no reading in
 its log (a sign that a T3 update changed the log). Known limit: T3's log lines
 do not name the account, only the T3 entry. The reader records each reading's
 account uuid when it first reads the line, and drops readings when a folder is
 later signed in to another account; but a reader starting without its cache
 attributes a folder's older lines to whatever account the folder holds now.
-Folders are one per account by design, and readings age out after 8 days. `MACHINES` cannot be
-combined with `SOURCES` or `MACHINE_LABEL`; `--two-mac` clears it.
+Claude Code's saved answer does name its account; one of another account is
+skipped. Folders are one per account by design, and readings age out after 8 days.
+`MACHINES` cannot be combined with `SOURCES` or `MACHINE_LABEL`; `--two-mac`
+clears it.
+
+### Asking Claude Code on this computer
+
+When this page is read and a folder directly under `~/.claude-accounts` on this
+computer has a saved answer older than 8 minutes, or none, the page starts Claude
+Code there and asks for the limits (`claude-asks.mjs`, with ModelDeck's own
+`src/adapters/claude-usage-ask.mjs`). No prompt is sent. Claude Code uses, and
+when needed renews, its own sign-in; the page never opens it.
+
+- **The answer** is not used directly. Claude Code saves it in the folder and the
+  reader finds it there, so it shows from the next read, about a minute later.
+- **How often:** one folder at a time, and at most once every 8 minutes for each
+  folder, also when it failed and across restarts. There is no timer: this page
+  left open, or another Mac's ModelDeck that reads it, keeps the numbers fresh.
+- **Which copy:** `~/.local/bin/claude`, then `/opt/homebrew/bin` and
+  `/usr/local/bin`. The first that is 2.1.352 or newer is asked. If all are
+  older, none is.
+- **When it fails**, the card keeps its last numbers and age, and the page's log
+  says why, without naming the account.
+- **Never:** on another computer, or in a folder outside `~/.claude-accounts`.
+  `DIRECT_NO_CACHE=1` asks nothing.
+- Its working folders, one empty folder for each account folder, are in
+  `~/.cache/modeldeck/claude-asks/`.
 
 ### The Codex card (#871)
 
@@ -222,7 +257,8 @@ Google entry; with no such entry there is no card.
   daemon and the M5 daemon through `ssh m5 curl …`.
 - **Several-machine mode (`MACHINES`):** the same GET endpoints on each listed
   machine's daemon (locally, or `ssh <host> curl …`), and the direct reader
-  described above on each machine.
+  described above on each machine. Only in this mode does it start Google's
+  program and Claude Code.
 - **All modes:** this folder's page, manifest and icons, and the repo's provider images.
 
 The browser receives display labels, plans, usage percentages, reset times,
@@ -244,8 +280,9 @@ display string becomes `[redacted]` if it contains any of these patterns:
 
 Other text stays unchanged; this is pattern redaction, not a guarantee that
 arbitrary identifying prose is detected.
-Apart from Google's own usage command (#873), no provider calls, refreshes, sign-ins, routing changes, or credential writes
-are made by this tool.
+This tool makes no provider calls, refreshes, sign-ins, routing changes or credential
+writes itself. It starts two programs that use their own sign-ins: Google's usage
+command (#873) and, on this computer, Claude Code (above).
 
 State reads are cached for 60 seconds, forecasts for five minutes, and history
 for ten minutes. Local reads have a 25-second timeout; remote curl reads use
@@ -270,7 +307,7 @@ tailscale serve --tcp=3871 off
 ## Offline checks
 
 ```sh
-node --test tools/phone-deck/phone-deck.test.mjs
+node --test tools/phone-deck/*.test.mjs
 node --check tools/phone-deck/server.mjs
 bash -n tools/phone-deck/launch-agent.sh
 ```
@@ -278,5 +315,6 @@ bash -n tools/phone-deck/launch-agent.sh
 The tests import the pure deck builder with placeholder machine states. Live
 HTTP calls, SSH, file reads, and starting an HTTP server are blocked by test
 stubs. Installer tests use a temporary HOME, fixture plists, and replacements for
-all service and Tailscale commands; they never run the live installer. The repo's ordinary `node --test` discovery also finds the test file. Do not start the
+all service and Tailscale commands; they never run the live installer. The tests
+for Google's program and Claude Code start stand-ins, never the real ones. The repo's ordinary `node --test` discovery also finds the test file. Do not start the
 server or run the installer to verify changes in a sandbox.

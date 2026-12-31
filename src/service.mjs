@@ -15,7 +15,6 @@ import {
   CLAUDE_LAUNCHD_PIN_MARK,
   claudePinnedEnvFileContent,
   createClaudeProfileHome,
-  fetchClaudeUsage,
   importClaudeSwapProfiles as migrateClaudeSwapProfiles,
   readClaudeAuthStatus,
   readClaudeProfileIdentity,
@@ -23,6 +22,7 @@ import {
   readClaudePlanDisplayName,
   validateClaudeProfileHome,
 } from './adapters/claude.mjs';
+import { askClaudeUsage, CLAUDE_SIGNED_OUT_ERROR, claudeChooser } from './adapters/claude-usage-ask.mjs';
 import {
   claudeCredentialKeychainSlotState,
   claudeCredentialsPresent,
@@ -57,6 +57,7 @@ import {
 } from './claude-direct.mjs';
 import { claudeDirectOnlyError } from './claude-direct-refusal.mjs';
 import { claudeModelTier, isModelDowngrade, isModelRecovery } from './model-tier.mjs';
+import { compareSemver, semver } from './semver.mjs';
 import {
   createCodexProfileHome,
   fetchCodexRateLimits,
@@ -115,67 +116,28 @@ export const CONFIG_LINT_INTERVAL_MS = DAY_MS;
 // its cause honestly unknown rather than guessed.
 export const MODEL_DROP_QUOTA_PERCENT = 95;
 
+// How long an answer from Claude Code counts as recent enough. A person's own
+// Refresh waits only the 60 seconds Claude Code itself reuses an answer, and
+// less after a failure, which left nothing to reuse.
+const CLAUDE_ASK_INTERVAL_MS = 5 * 60_000;
+const CLAUDE_ASK_INTERVAL_ASKED_MS = 60_000;
+const CLAUDE_ASK_INTERVAL_FAILED_MS = 15_000;
+const CLAUDE_ASKS_AT_ONCE = 2;
+
 const CLAUDE_RENEWAL_TIMEOUT_MS = 60_000;
 // Issue #484: the longest existing credential budget is the five-minute
-// browser OAuth watcher, and renewal can stack several bounded 60-second
-// CLI/probe stages close to that. Six minutes preserves the established auth
+// browser OAuth watcher. Six minutes preserves the established auth
 // ceiling plus one minute of cleanup margin while guaranteeing a deadline.
 const DEFAULT_CLAUDE_ACTIVATION_OPERATION_TIMEOUT_MS = 6 * 60_000;
 // The Mac client's plain activation request has a five-second transport
 // timeout. Fail a starved queue one second earlier so the daemon can return a
 // typed response instead of making the app guess from a network timeout.
 const DEFAULT_CLAUDE_ACTIVATION_QUEUE_TIMEOUT_MS = 4_000;
-const CLAUDE_RENEWAL_BACKOFF_MS = 30 * 60_000;
-const CLAUDE_RENEWAL_DAY_MS = 24 * 60 * 60_000;
-const CLAUDE_RENEWAL_DAILY_LIMIT = 6;
-const CLAUDE_RENEWAL_MODEL = 'claude-haiku-4-5-20251001';
-// Issue #251 (Tim field report): the busy deferral must READ as what it is —
-// queued automation, nothing for the user to do. The promise leads so the
-// deck card's one-line truncation can never cut it ("Will renew
-// automatically…" survives; the old order truncated to "…ModelDeck will
-// renew…", which read as a failed to-do).
-const CLAUDE_RENEWAL_BUSY_DETAIL = 'Will renew automatically at the next quiet moment — a Claude session is running right now.';
-const CLAUDE_RENEWAL_BUDGET_OUTCOMES = new Set(['renewed', 'failed']);
-// Issue #724: network errors need a visible cause without spending one of the
-// six provider attempts; classification stays credential-free and redacted.
-const CLAUDE_RENEWAL_NETWORK_PATTERN = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|Connection error|Can't reach the API server|isNetworkDown/i;
-const CLAUDE_RENEWAL_AUTH_PATTERN = /401|invalid_grant|OAuth|expired|not logged in|authentication/i;
-// Review of #724 (PR #731): explicit auth evidence outranks the broad
-// "Connection error" marker, or a 401 whose text also says "connection"
-// would be filed as network and retry unbudgeted forever. "expired" stays in
-// the broad pattern only: an SSL "certificate expired" is not an auth verdict.
-const CLAUDE_RENEWAL_STRONG_AUTH_PATTERN = /401|invalid_grant|OAuth|not logged in|authentication/i;
-
-// CodeRabbit on PR #731: the long-token rule alone left short Basic/Bearer
-// values and token=/authToken= fields readable. Same families the daemon
-// entry's redactObviousSecrets covers, plus Basic; value-bearing forms first
-// so the bare-prefix rule cannot pre-empt them.
-function redactClaudeRenewalDetail(value) {
-  return String(value || '')
-    .split(/\r?\n/).find((line) => line.trim())?.trim()
-    ?.replace(/\b(Bearer|Basic)\s+[^\s'"]+/gi, '$1 <redacted>')
-    .replace(/\b(auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?key|token)(\s*[=:]\s*)[^\s&'"]+/gi, '$1$2<redacted>')
-    .replace(/(sk-ant-|[A-Za-z0-9_-]{40,})/g, '<redacted>')
-    .slice(0, 160) || '';
-}
 const CLAUDE_AUTH_OVERRIDE_KEYS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_BASE_URL',
 ];
-// Issue #224: only the credential keys (`claudeCredentialKeys`) make renewal
-// meaningless — a profile whose settings env sets ANTHROPIC_BASE_URL alone
-// still authenticates with the stored OAuth ModelDeck manages, so renewal
-// proceeds with the base URL pinned back to Anthropic for the renewal child.
-const CLAUDE_RENEWAL_SETTINGS_OVERRIDE = JSON.stringify({
-  env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },
-});
-const CLAUDE_AUTH_OVERRIDE_ABSENT = Object.freeze({
-  authOverride: false,
-  proxyRouted: false,
-  helperRouted: false,
-});
-
 const DEFAULT_CLIPROXY_BASE_URL = 'http://127.0.0.1:8317';
 // A Mac that shows another computer's usage page reads it every minute; the
 // page's numbers count only while under 10 minutes old.
@@ -192,11 +154,11 @@ const CLAUDE_RENEWAL_AUTHENTICATED_KEYS = new Set([
   'authenticated', 'isauthenticated', 'is_authenticated', 'loggedin', 'logged_in',
 ]);
 
-// Issue #199: `claude auth status --json` is allowed to authorize a renewal
-// without flipping ~/.claude only when the command itself names the intended
-// account. Keep this parser deliberately stricter than the onboarding status
-// parser: no plain-text fallback, and no search for arbitrary email-shaped
-// strings or generic IDs elsewhere in the payload.
+// Issue #199: `claude auth status --json` proves whose sign-in a profile holds
+// only when the command itself names the intended account. Keep this parser
+// deliberately stricter than the onboarding status parser: no plain-text
+// fallback, and no search for arbitrary email-shaped strings or generic IDs
+// elsewhere in the payload.
 function claudeRenewalStatusIdentity(output) {
   const text = String(output ?? '').trim();
   if (!text) return null;
@@ -292,12 +254,12 @@ export const CLAUDE_STRAY_LOGIN_VERIFY_HINT = "That sign-in went to a different 
 // fresh provider login, no matter what the presence probe says. Expired OAuth
 // still LOOKS present to the Keychain/file probe, which is exactly how the
 // chip stayed "Healthy" while the card rendered fossils.
-// Issue #164 rides the same channel: both probes classify a provider-side
-// dead-credential rejection (Codex app-server structured `code` in
-// CODEX_DEAD_CREDENTIAL_CODES, Claude 401 `authentication_error`) into a
-// message carrying this exact suffix, so authState flips to signin-required
-// with signinReason "missing" — the amber "Sign in needed" + one-click
-// path (#114/#118), never the calm #149 idle notice.
+// Issue #164 rides the same channel: the Codex app-server's structured `code`
+// for a dead credential (CODEX_DEAD_CREDENTIAL_CODES) becomes a message
+// carrying this exact suffix, so authState flips to signin-required with
+// signinReason "missing" — the amber "Sign in needed" + one-click path
+// (#114/#118), never the calm #149 idle notice. So does Claude Code's own
+// answer that nobody is signed in.
 // Issue #636: a terminal opened under an older ModelDeck can carry its proxy
 // client key. A login run with that key in scope shows "API Usage Billing"
 // and takes the paste-the-code path instead of the plain browser handoff.
@@ -313,23 +275,16 @@ const CLAUDE_LAUNCHD_PINS = [CLAUDE_LAUNCHD_STALE_PIN, 'CLAUDE_CONFIG_DIR', CLAU
 
 export const SIGN_IN_REQUIRED_ERROR_PATTERN = /sign in explicitly before refreshing/i;
 
-// Issue #149: the Claude probe emits two DISTINCT failures that both end in
-// the suffix above — "stored OAuth credentials are unavailable; …" (genuine
-// sign-out) vs "stored OAuth credentials have expired; …" (idle-decay: the
-// credentials still exist and Claude Code renews them the next time the
-// account is used). This prefix tells the expired case apart so the account
-// payload can carry an ADDITIVE `signinReason: "missing" | "expired"`
-// alongside the unchanged authState — old apps ignore the extra field, old
-// daemons omit it (#65 honest-Unknown compat story). Never feeds authState.
+// Issue #149: the Grok probe emits two DISTINCT failures that both end in the
+// suffix above — "… are unavailable; …" (genuine sign-out) vs "stored OAuth
+// credentials have expired; …" (idle-decay: the credentials still exist and the
+// CLI renews them the next time the account is used). This prefix tells the
+// expired case apart so the account payload can carry an ADDITIVE
+// `signinReason: "missing" | "expired"` alongside the unchanged authState — old
+// apps ignore the extra field, old daemons omit it (#65 honest-Unknown compat
+// story). Never feeds authState. Claude never expires here: Claude Code renews
+// its own sign-in while answering.
 export const SIGN_IN_EXPIRED_ERROR_PATTERN = /stored oauth credentials have expired/i;
-
-// Issue #98: a refresh that failed because macOS refused the daemon's read of
-// an EXISTING Claude Keychain item (the dismissed first-run prompt). Matches
-// KEYCHAIN_DENIED_ERROR from src/adapters/claude-usage-probe.mjs as it
-// arrives via the probe's stderr wrapping. Distinct from signin-required on
-// purpose — the account IS signed in; the fix is "Refresh → Always Allow",
-// never a new provider login.
-export const KEYCHAIN_DENIED_ERROR_PATTERN = /keychain blocked modeldeck/i;
 
 export function weeklyResetFingerprint(snapshots) {
   const weekly = snapshots.find((snapshot) => snapshot.scope === 'weekly');
@@ -370,29 +325,6 @@ function accountFor(store, provider, projectPath) {
   return { project, account: account || null };
 }
 
-function semver(value) {
-  const match = String(value || '').match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
-  return match?.[1] || null;
-}
-
-function compareSemver(left, right) {
-  const parse = (value) => {
-    const hyphen = value.indexOf('-');
-    const core = hyphen === -1 ? value : value.slice(0, hyphen);
-    const prerelease = hyphen === -1 ? undefined : value.slice(hyphen + 1);
-    return { core: core.split('.').map(Number), prerelease };
-  };
-  const a = parse(left);
-  const b = parse(right);
-  for (let index = 0; index < 3; index += 1) {
-    if (a.core[index] !== b.core[index]) return a.core[index] - b.core[index];
-  }
-  if (a.prerelease === b.prerelease) return 0;
-  if (a.prerelease == null) return 1;
-  if (b.prerelease == null) return -1;
-  return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true });
-}
-
 function errorMessage(error) {
   return error?.stderr?.trim() || error?.message || String(error);
 }
@@ -416,13 +348,6 @@ function updaterEnv(extra = {}, sourceEnv = process.env) {
 class ToolUpdateConflictError extends Error {
   constructor(message) {
     super(message);
-    this.statusCode = 409;
-  }
-}
-
-class ClaudeRenewalConflictError extends Error {
-  constructor() {
-    super('a Claude account renewal is already in progress');
     this.statusCode = 409;
   }
 }
@@ -767,7 +692,7 @@ export class ModelDeckService {
     // Issue #185: the daemon can outlive its own executable — a staged
     // release bundle (temp worktree) registers launchd, the worktree is
     // deleted, and the running process keeps answering /api/state while
-    // every SEA self-spawn (the Claude usage probe) fails ENOENT. The app
+    // every SEA self-spawn (the Grok usage probe) fails ENOENT. The app
     // can only repair what the daemon admits, so /api/state self-reports
     // whether the executable still exists on disk.
     this.daemonExecPath = options.daemonExecPath || process.execPath;
@@ -817,8 +742,9 @@ export class ModelDeckService {
       : DEFAULT_GROK_HOME_DISCOVERY_ENTRY_LIMIT;
     // #847: every provider read with a stored sign-in refuses while
     // providerUsageReadsEnabled is off, whatever path or timing reaches it.
+    // Asking Claude Code is not one: it uses its own sign-in.
     const guarded = (read) => (...args) => { this.assertProviderUsageReadsAllowed(); return read(...args); };
-    this.fetchClaude = guarded(options.fetchClaude || fetchClaudeUsage);
+    this.fetchClaude = options.fetchClaude || ((request) => this.askClaudeCode(request));
     this.fetchCodex = guarded(options.fetchCodex || fetchCodexRateLimits);
     this.fetchGrok = guarded(options.fetchGrok || fetchGrokUsage);
     this.activateClaude = (...args) => {
@@ -836,13 +762,13 @@ export class ModelDeckService {
     this.ensureClaudeProfileExplainer = options.reconcileClaudeProfileExplainer
       || reconcileClaudeProfileExplainer;
     this.createCodexProfile = options.createCodexProfile || createCodexProfileHome;
-    this.readClaudeAuth = guarded(options.readClaudeAuth || readClaudeAuthStatus);
+    this.readClaudeAuth = options.readClaudeAuth || readClaudeAuthStatus;
     this.readClaudeTier = options.readClaudeTier || readClaudeRateLimitTier;
     this.readClaudePlanName = options.readClaudePlanName || readClaudePlanDisplayName;
     this.readClaudeIdentity = options.readClaudeIdentity || readClaudeProfileIdentity;
     this.readCodexAuth = guarded(options.readCodexAuth || readCodexLoginStatus);
-    this.readCodexPlan = options.readCodexPlan || readCodexPlan;
-    this.readCodexAccountId = options.readCodexAccountId || readCodexAccountId;
+    this.readCodexPlan = guarded(options.readCodexPlan || readCodexPlan);
+    this.readCodexAccountId = guarded(options.readCodexAccountId || readCodexAccountId);
     this.claudeCredentialsPresent = options.claudeCredentialsPresent || claudeCredentialsPresent;
     this.claudeCredentialKeychainSlotState = options.claudeCredentialKeychainSlotState
       || claudeCredentialKeychainSlotState;
@@ -859,17 +785,24 @@ export class ModelDeckService {
       '/opt/homebrew/bin',
       '/usr/local/bin',
     ];
+    this.chooseClaude = claudeChooser((binary) => this.installedToolVersion(binary));
     this.childEnv = options.childEnv || process.env;
     this.configLintEnabled = options.configLintEnabled === true;
     this.userInfo = options.userInfo || os.userInfo;
     this.listProviderProcesses = options.listProviderProcesses || (async () => {
-      const result = await this.exec('/bin/ps', ['-U', os.userInfo().username, '-o', 'comm='], {
+      // A `claude` ModelDeck is asking for numbers is nobody's session. One can
+      // start or end while the list is made, so both sides of it count.
+      const asks = [...this.claudeAskPids];
+      const result = await this.exec('/bin/ps', ['-U', os.userInfo().username, '-o', 'pid=', '-o', 'comm='], {
         timeout: 5_000,
         maxBuffer: 1_000_000,
       });
+      asks.push(...this.claudeAskPids);
       return String(result?.stdout ?? result)
         .split(/\r?\n/)
-        .map((command) => path.basename(command.trim()))
+        .map((line) => line.trim().match(/^(\d+)\s+(.+)$/))
+        .filter((row) => row && !asks.includes(Number(row[1])))
+        .map((row) => path.basename(row[2]))
         // Decision 0022's pause/cap discipline covers every provider the deck
         // refreshes — a live grok session is exactly as much "active" as a
         // live claude or codex one.
@@ -940,9 +873,8 @@ export class ModelDeckService {
     this.pausedForActiveSessions = false;
     this.activeProviderSessionPresent = false;
     this.refreshPromise = null;
+    this.refreshAgain = null;
     // Issue #176: every operation that flips ~/.claude shares this queue.
-    // Renewal additionally has an immediate conflict guard because its HTTP
-    // contract returns 409 for a second renewal instead of silently queuing it.
     const activationOperationTimeoutMs = Number(
       options.claudeActivationOperationTimeoutMs ?? DEFAULT_CLAUDE_ACTIVATION_OPERATION_TIMEOUT_MS,
     );
@@ -973,15 +905,12 @@ export class ModelDeckService {
     // credential work. Keep newer work fenced until the timed-out operation
     // itself settles so serialization never degrades into overlap.
     this.claudeActivationSafetyFence = null;
-    this.claudeRenewalPromise = null;
-    this.claudeRenewalAccountId = null;
-    // Issues #265/#564: credential expiry is deliberately ephemeral. It must
-    // reach the renewal scheduler's validity check, but never account
-    // metadata, usage detail, logs, or API state. (#564 second pass removed
-    // pre-expiry renewal outright: the CLI only refreshes a stored sign-in
-    // within its own ~5-minute pre-expiry margin, so a 45-minute-early
-    // invoke could never renew and each lifetime burned two budget attempts.)
-    this.claudeCredentialExpiries = new Map();
+    // Folders in which ModelDeck runs a Claude Code, each with a promise for when
+    // it is free again; the pids of the ones asked for numbers; and when each
+    // folder was last asked, and whether that failed. Memory only.
+    this.claudeFolders = new Map();
+    this.claudeAskPids = new Set();
+    this.claudeAskedAt = new Map();
     this.claudeActivationAccountCounts = new Map();
     this.claudeIdentityVerificationPromises = new Map();
     this.claudeProfileSettingsTails = new Map();
@@ -2574,13 +2503,7 @@ export class ModelDeckService {
 
     this.pausedForActiveSessions = false;
     try {
-      const refresh = await this.refreshAll();
-      // A settings change or shutdown can invalidate this generation while
-      // the provider refresh is in flight. Do not begin a new CLI mutation
-      // after the scheduled work that authorized it has been cancelled.
-      if (this.autoRefreshStarted && generation === this.autoRefreshGeneration) {
-        await this.runScheduledClaudeRenewals(refresh);
-      }
+      await this.refreshAll();
     } finally {
       this.lastCompletedRefreshAt = this.now();
     }
@@ -2596,13 +2519,9 @@ export class ModelDeckService {
   }
 
   // Issue #89: which accounts' last refresh failure demands a fresh login.
-  // Issue #98: keychain-denied failures ride along — either kind flips the
-  // account's chip, so a transition in either must invalidate the cached
-  // tool probe the same way (recordAccountRefreshResults diffs this set).
   signInRequiredByRefreshError() {
     return new Set([...this.accountRefreshErrors]
-      .filter(([, entry]) => SIGN_IN_REQUIRED_ERROR_PATTERN.test(entry.message)
-        || KEYCHAIN_DENIED_ERROR_PATTERN.test(entry.message))
+      .filter(([, entry]) => SIGN_IN_REQUIRED_ERROR_PATTERN.test(entry.message))
       .map(([accountId]) => accountId));
   }
 
@@ -2628,59 +2547,132 @@ export class ModelDeckService {
     }
     for (const result of results) {
       // #847 review: a disabled-read refusal neither sets nor clears an
-      // account's refresh error, so an expired sign-in stays expired.
-      if (result.readsOff) continue;
+      // account's refresh error, so an expired sign-in stays expired. Nor does
+      // an account that was not asked because the last answer is recent.
+      if (result.readsOff || result.skipped) continue;
       if (result.ok) this.accountRefreshErrors.delete(result.accountId);
       else this.accountRefreshErrors.set(result.accountId, { message: result.error, at });
-      if (result.ok) {
-        // Issue #724: a successful refresh is the daemon's post-login proof;
-        // clear the stale automatic-renewal failure streak immediately.
-        const account = this.store.getAccount(result.accountId);
-        const renewal = account?.metadata?.claudeRenewal;
-        if (account?.provider === 'claude' && Number.isInteger(renewal?.consecutiveFailures) && renewal.consecutiveFailures > 0) {
-          this.store.saveAccount({
-            ...account,
-            metadata: {
-              ...account.metadata,
-              claudeRenewal: { ...renewal, consecutiveFailures: 0 },
-            },
-          });
-        }
-      }
     }
     const after = this.signInRequiredByRefreshError();
     const changed = after.size !== before.size || [...after].some((id) => !before.has(id));
     if (changed) this.invalidateToolProbe();
   }
 
-  async refreshClaude() {
+  /// Tells, from now on, whether a round should ask nobody new: the service
+  /// stopped, or automatic refresh was turned off. A person's own Refresh still
+  /// finishes in the second case.
+  roundOver(asked) {
+    const scheduled = () => !asked && this.store.getSettings().autoRefreshEnabled;
+    const before = { started: this.autoRefreshStarted, scheduled: scheduled() };
+    return () => (before.started && !this.autoRefreshStarted) || (before.scheduled && !scheduled());
+  }
+
+  /// `asked`: a person pressed Refresh, so a shorter wait applies.
+  async refreshClaude({ asked = false, over = this.roundOver(asked) } = {}) {
     // Issue #174: fold in any statusline captures first. Probe rows are
     // stamped at insert time below, so this ordering can never let an older
     // capture shadow the fresh probe result.
     await this.ingestClaudeStatuslineCaptures().catch(() => {});
     const accounts = this.store.listAccounts().filter((account) => account.provider === 'claude' && account.enabled);
+    // A subscription that was removed, turned off or given another folder
+    // meanwhile is not asked, and an answer about it is not saved.
+    const unchanged = ({ id, profileRef }) => {
+      const latest = this.store.getAccount(id);
+      return Boolean(latest?.enabled) && latest.profileRef === profileRef;
+    };
     const refreshedSnapshots = new Map();
-    const results = await Promise.all(accounts.map(async (account) => {
-      await this.refreshClaudeProfileMetadata(account).catch(() => {});
-      try {
-        this.requireClaudeHomeVerified(account);
-        const snapshots = await this.fetchClaude({ claudeConfigDir: account.profileRef, ...this.providerReadOptions(account) });
-        this.requireClaudeHomeVerified(account);
-        this.rememberClaudeCredentialExpiry(account.id, snapshots);
-        for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
-        refreshedSnapshots.set(account.id, snapshots);
-        return { accountId: account.id, ok: true, snapshotCount: snapshots.length };
-      } catch (error) {
-        return { accountId: account.id, ok: false, error: error.message, ...readsOffMark(error) };
+    const results = accounts.map((account) => ({ accountId: account.id, ok: true, skipped: true }));
+    let next = 0;
+    const askInTurn = async () => {
+      while (next < accounts.length) {
+        const index = next++;
+        const account = accounts[index];
+        await this.refreshClaudeProfileMetadata(account).catch(() => {});
+        if (over() || !unchanged(account) || this.claudeAskedRecently(account.profileRef, asked)) continue;
+        let result;
+        try {
+          this.requireClaudeHomeVerified(account);
+          const snapshots = await this.askForClaudeUsage(account);
+          this.requireClaudeHomeVerified(account);
+          if (unchanged(account)) {
+            for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
+            refreshedSnapshots.set(account.id, snapshots);
+          }
+          result = { accountId: account.id, ok: true, snapshotCount: snapshots.length };
+        } catch (error) {
+          result = { accountId: account.id, ok: false, error: error.message };
+        }
+        if (!unchanged(account)) continue;
+        results[index] = result;
+        // Now, not after the last one: by then it could undo a newer Verify.
+        this.recordAccountRefreshResults([result]);
       }
-    }));
-    const enabledIds = new Set(accounts.map((account) => account.id));
-    for (const accountId of [...this.claudeCredentialExpiries.keys()]) {
-      if (!enabledIds.has(accountId)) this.claudeCredentialExpiries.delete(accountId);
-    }
-    this.updateClaudeWeeklyFingerprints(accounts, refreshedSnapshots);
-    this.recordAccountRefreshResults(results, accounts);
+    };
+    await Promise.all(Array.from({ length: CLAUDE_ASKS_AT_ONCE }, askInTurn));
+    this.updateClaudeWeeklyFingerprints(accounts.filter(unchanged), refreshedSnapshots);
     return results;
+  }
+
+  claudeAskedRecently(folder, asked) {
+    const last = this.claudeAskedAt.get(folder);
+    const since = this.now() - last?.at;
+    const askedWait = last?.failed ? CLAUDE_ASK_INTERVAL_FAILED_MS : CLAUDE_ASK_INTERVAL_ASKED_MS;
+    return since >= 0 && since < (asked ? askedWait : CLAUDE_ASK_INTERVAL_MS);
+  }
+
+  /// One Claude Code per folder, whatever it is started for: two at once can
+  /// both renew the same sign-in, and it can be lost. Waits its turn for a short
+  /// while. `run` can hand over a program that may outlive it; the folder then
+  /// stays taken until that one has ended.
+  async inClaudeFolder(folder, run) {
+    while (this.claudeFolders.has(folder)) {
+      await this.awaitClaudeActivationBound(this.claudeFolders.get(folder), this.claudeActivationQueueTimeoutMs,
+        () => serviceError('Claude Code is still busy with this subscription. Try again in a moment.', 409));
+    }
+    let free;
+    this.claudeFolders.set(folder, new Promise((resolve) => { free = resolve; }));
+    const release = () => { this.claudeFolders.delete(folder); free(); };
+    let ended = null;
+    try {
+      return await run((program) => { ended = new Promise((resolve) => { program.once('exit', resolve); }); });
+    } finally {
+      if (ended) void ended.then(release);
+      else release();
+    }
+  }
+
+  askForClaudeUsage(account) {
+    return this.inClaudeFolder(account.profileRef, async (holdFor) => {
+      const last = { failed: true };
+      const snapshots = await this.fetchClaude({
+        claudeConfigDir: account.profileRef,
+        ...this.providerReadOptions(account),
+        onStart: (child) => {
+          if (child.pid == null) return; // it never started
+          holdFor(child);
+          this.claudeAskPids.add(child.pid);
+          child.once('exit', () => this.claudeAskPids.delete(child.pid));
+          last.at = this.now();
+          this.claudeAskedAt.set(account.profileRef, last);
+        },
+      });
+      last.failed = false;
+      return snapshots;
+    });
+  }
+
+  /// The service's own way to get Claude's numbers. Nothing is started for a
+  /// folder without a saved sign-in; that check never reads the sign-in.
+  async askClaudeCode(request) {
+    if (!(await this.claudeCredentialsPresent({ claudeConfigDir: request.claudeConfigDir }))) {
+      throw new Error(CLAUDE_SIGNED_OUT_ERROR);
+    }
+    const others = path.isAbsolute(this.claudePath) ? [] : this.toolPathFallbackDirs.map((dir) => path.join(dir, this.claudePath));
+    const claudePath = await this.chooseClaude([await this.spawnableToolPath(this.claudePath), ...others]);
+    await fs.promises.mkdir(this.claudeRenewalScratchDir, { recursive: true, mode: 0o700 });
+    return askClaudeUsage({
+      ...request, claudePath, cwd: this.claudeRenewalScratchDir, sourceEnv: this.childEnv, userInfo: this.userInfo,
+    });
   }
 
   updateClaudeWeeklyFingerprints(accounts, refreshedSnapshots) {
@@ -2693,7 +2685,7 @@ export class ModelDeckService {
     }
     for (const [accountId, snapshots] of refreshedSnapshots) {
       const fingerprint = weeklyResetFingerprint(snapshots);
-      if (fingerprint !== null) this.claudeWeeklyFingerprints.set(accountId, fingerprint);
+      if (fingerprint !== null && enabledIds.has(accountId)) this.claudeWeeklyFingerprints.set(accountId, fingerprint);
     }
     const next = duplicateAccountIdsByFingerprint(this.claudeWeeklyFingerprints);
     const previous = this.duplicateClaudeTokenAccountIds;
@@ -2709,8 +2701,8 @@ export class ModelDeckService {
     } catch { /* The linter reports an unavailable stored fact instead of breaking refresh. */ }
   }
 
-  /// #847: false when this Mac is set to take usage only from what the
-  /// provider programs hand over, never by reading a stored sign-in.
+  /// #847: false when ModelDeck itself must use no stored sign-in on this Mac
+  /// (Codex, Grok). Claude Code is still asked for Claude's numbers.
   providerUsageReadsAllowed() {
     return this.store.getSettings().providerUsageReadsEnabled !== false;
   }
@@ -2721,52 +2713,6 @@ export class ModelDeckService {
         code: PROVIDER_USAGE_READS_OFF,
       });
     }
-  }
-
-  async refreshClaudeAccount(accountId) {
-    if (!this.providerUsageReadsAllowed()) return null;
-    const account = this.store.getAccount(accountId);
-    if (!account || account.provider !== 'claude' || !account.enabled) return null;
-    await this.refreshClaudeProfileMetadata(account).catch(() => {});
-    if (!this.providerUsageReadsAllowed()) return null;
-    let result;
-    const refreshedSnapshots = new Map();
-    try {
-      this.requireClaudeHomeVerified(account);
-      const snapshots = await this.fetchClaude({
-        claudeConfigDir: account.profileRef,
-        ...this.providerReadOptions(account),
-      });
-      this.requireClaudeHomeVerified(account);
-      this.rememberClaudeCredentialExpiry(account.id, snapshots);
-      for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
-      refreshedSnapshots.set(account.id, snapshots);
-      result = { accountId: account.id, ok: true, snapshotCount: snapshots.length };
-    } catch (error) {
-      result = { accountId: account.id, ok: false, error: error.message, ...readsOffMark(error) };
-    }
-    const enabled = this.store.listAccounts()
-      .filter((item) => item.provider === 'claude' && item.enabled);
-    this.updateClaudeWeeklyFingerprints(enabled, refreshedSnapshots);
-    this.recordAccountRefreshResults([result], [account]);
-    return result;
-  }
-
-  rememberClaudeCredentialExpiry(accountId, snapshots) {
-    const expiresAt = snapshots?.expiresAt;
-    if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0) {
-      this.claudeCredentialExpiries.set(accountId, expiresAt);
-    } else {
-      this.claudeCredentialExpiries.delete(accountId);
-    }
-  }
-
-  claudePostExpiryRenewalEligible(accountId, timestamp = this.now()) {
-    // An expired-pattern refresh error can outlive the credential read it came
-    // from; a still-future observed expiry means the account is not actually
-    // dead, so a renewal attempt would be spent on nothing.
-    const expiresAt = this.claudeCredentialExpiries.get(accountId);
-    return !(expiresAt != null && expiresAt > timestamp);
   }
 
   async refreshClaudeProfileMetadata(account) {
@@ -3265,7 +3211,7 @@ export class ModelDeckService {
   assertProviderIdle(provider) {
     if (this.providerManagementOperations.has(provider) || this.providerTakeovers.size > 0
         || (provider === 'codex' && this.codexActivationCount > 0)
-        || (provider === 'claude' && (this.claudeRenewalPromise || this.claudeActivationAccountCounts.size
+        || (provider === 'claude' && (this.claudeFolders.size || this.claudeActivationAccountCounts.size
           || this.claudeActivationSafetyFence || this.claudeProfileSettingsTails.size || this.sharedScope.operation))) {
       throw Object.assign(new Error('Account work is in progress. Please wait for it to finish.'), { code: 'management-in-progress', statusCode: 409 });
     }
@@ -3846,9 +3792,6 @@ export class ModelDeckService {
       console.error(`[modeldeck] profile explainer install failed during Claude profile registration: ${error?.message || error}`);
     }
     let account = this.store.saveAccount(this.preserveDaemonMetadata({ ...input, profileRef }));
-    if (!account.enabled) {
-      this.claudeCredentialExpiries.delete(account.id);
-    }
     account = await this.refreshClaudeProfileMetadata(account);
     if (input.isDefault) this.invalidateToolProbe();
     await this.accountProfileSetChanged();
@@ -4034,8 +3977,8 @@ export class ModelDeckService {
   async verifyAccount(accountId) {
     const account = this.store.getAccount(accountId);
     if (!account) throw new Error('account not found');
-    // #847 review: verifying reads the stored sign-in too.
-    this.assertProviderUsageReadsAllowed();
+    // #847 review: verifying reads the stored sign-in too. Claude Code uses its own.
+    if (account.provider !== 'claude') this.assertProviderUsageReadsAllowed();
     this.assertNoProviderManagement(account.provider);
     const result = account.provider === 'claude'
       // Public issue #2, second sighting: the login step resolved the CLI
@@ -4131,24 +4074,13 @@ export class ModelDeckService {
       || (account.provider === 'codex'
         && JSON.stringify(codexPlan) !== JSON.stringify(account.metadata?.codexPlan || null))
     );
-    const resetRenewalFailures = account.provider === 'claude'
-      && result.authenticated
-      && Number.isInteger(latest.metadata?.claudeRenewal?.consecutiveFailures)
-      && latest.metadata.claudeRenewal.consecutiveFailures > 0;
-    if (identityChanged || planChanged || confirmsMovedHome || resetRenewalFailures) {
+    if (identityChanged || planChanged || confirmsMovedHome) {
       const metadata = { ...account.metadata };
       if (confirmsMovedHome) delete metadata.claudeHomeNeedsVerification;
       if (claudePlan) metadata.claudePlan = claudePlan;
       if (account.provider === 'codex') {
         if (codexPlan) metadata.codexPlan = codexPlan;
         else delete metadata.codexPlan;
-      }
-      if (resetRenewalFailures && metadata.claudeRenewal) {
-        // CodeRabbit on PR #731: `metadata` is the pre-probe snapshot and
-        // `claudeRenewal` is about to be marked authored, so a renewal that
-        // landed during the probe await would be overwritten by stale data.
-        // Reset the counter on the CURRENT stored object instead.
-        metadata.claudeRenewal = { ...latest.metadata.claudeRenewal, consecutiveFailures: 0 };
       }
       // The provider auth probe above spawns the provider CLI and can run for
       // seconds; `account` is the pre-probe snapshot. Rebase the daemon-owned
@@ -4160,13 +4092,12 @@ export class ModelDeckService {
       const authored = account.provider === 'codex' ? ['codexPlan'] : [];
       if (claudePlan) authored.push('claudePlan');
       if (confirmsMovedHome) authored.push('claudeHomeNeedsVerification');
-      if (resetRenewalFailures) authored.push('claudeRenewal');
       saved = this.store.saveAccount({
         ...latest,
         identity: identityChanged ? result.identity : account.identity,
         metadata: this.mergeDaemonMetadataAtPersist(
           account.id,
-          planChanged || confirmsMovedHome || resetRenewalFailures ? metadata : account.metadata,
+          planChanged || confirmsMovedHome ? metadata : account.metadata,
           authored,
         ),
       });
@@ -4179,6 +4110,7 @@ export class ModelDeckService {
     // failure — the chip must flip back without waiting for the next tick.
     if (result.authenticated) this.accountRefreshErrors.delete(account.id);
     if (account.provider === 'claude' && result.authenticated) {
+      this.claudeAskedAt.delete(account.profileRef); // a new sign-in is asked at once
       this.claudeMoveStates.delete(account.profileRef);
       void this.startClaudeMove();
     }
@@ -4199,7 +4131,7 @@ export class ModelDeckService {
     const options = { claudePath: await this.spawnableToolPath(this.claudePath), claudeConfigDir: account.profileRef, ...this.providerReadOptions(account) };
     const { settings } = await this.claudeAuthOverrideState(account.profileRef);
     if (!isOwnClaudeHelper(account, settings?.apiKeyHelper) || !this.isProviderManaged('claude')
-      || await this.claudeScopingSupported() === false) return this.readClaudeAuth(options);
+      || await this.claudeScopingSupported() === false) return this.inClaudeFolder(account.profileRef, () => this.readClaudeAuth(options));
     let answer;
     const run = async (_program, _args, { timeout }) => {
       const { invocation, failed } = await this.readScopedClaudeAuthStatus(account.profileRef, { timeout });
@@ -4306,7 +4238,7 @@ export class ModelDeckService {
     });
   }
 
-  async refreshAll() {
+  async refreshAll({ asked = false } = {}) {
     if (this.codexProfilesMigrationPromise) await this.codexProfilesMigrationPromise;
     if (this.codexProfilesMigrationBlocked) throw serviceError(this.codexProfilesMigrationWarning, 503);
     // Demo fixture mode: the seeded snapshots ARE the data — a provider
@@ -4315,39 +4247,48 @@ export class ModelDeckService {
     if (this.demoFixtures) {
       return { demoFixtures: true, claude: null, codex: null, grok: null, checkedAt: new Date().toISOString() };
     }
-    if (this.refreshPromise) return this.refreshPromise;
+    if (this.refreshPromise) {
+      if (!asked) return this.refreshPromise;
+      // The running round may ask less than a person's Refresh, or have passed a
+      // subscription that was just added or signed in. So one more follows it,
+      // unless the service stops meanwhile. Who was just asked is left out there.
+      const running = this.refreshPromise;
+      const started = this.autoRefreshStarted;
+      const again = () => {
+        this.refreshAgain = null;
+        return started && !this.autoRefreshStarted ? running : this.refreshAll({ asked });
+      };
+      this.refreshAgain ??= running.then(again, again);
+      return this.refreshAgain;
+    }
     this.refreshPromise = (async () => {
-      const result = { claude: null, codex: null, grok: null, checkedAt: new Date().toISOString() };
+      const over = this.roundOver(asked);
+      const checkedAt = new Date().toISOString();
       // Issue #377: a local file read, no provider traffic. The recursive
       // watcher above is the fast path (about a second); this is the backstop
       // for platforms without recursive fs.watch and for a watcher that died.
       await this.ingestClaudeStatuslineSessionModels().catch(() => {});
-      // #847: no provider usage call with a stored sign-in, scheduled or asked.
-      // Status line captures are local files, so they are still picked up.
-      if (!this.providerUsageReadsAllowed()) {
-        await this.ingestClaudeStatuslineCaptures().catch(() => {});
-        return { ...result, usageReadsOff: true };
-      }
-      try {
-        result.claude = { ok: true, profiles: await this.refreshClaude() };
-        if (result.claude.profiles.some((item) => !item.ok)) result.claude.ok = false;
-      }
-      catch (error) { result.claude = { ok: false, error: error.message }; }
-      // Recheck at each provider boundary: the setting may turn off mid-cycle (#847 review).
-      if (!this.providerUsageReadsAllowed()) return { ...result, usageReadsOff: true };
-      result.codex = { ok: true, profiles: await this.refreshCodex() };
-      if (result.codex.profiles.some((item) => !item.ok)) result.codex.ok = false;
-      // Decision 0035: additive and last. A Grok failure can never change what
-      // the other two report, and an install with no Grok accounts leaves the
-      // key null — exactly what an older app already ignores.
-      if (!this.providerUsageReadsAllowed()) return { ...result, usageReadsOff: true };
-      try {
-        const profiles = await this.refreshGrok();
-        if (profiles.length) {
-          result.grok = { ok: !profiles.some((item) => !item.ok), profiles };
-        }
-      } catch (error) { result.grok = { ok: false, error: error.message }; }
-      return result;
+      const round = async (refresh) => {
+        try {
+          const profiles = await refresh();
+          return { ok: !profiles.some((item) => !item.ok), profiles };
+        } catch (error) { return { ok: false, error: error.message }; }
+      };
+      // #847: for Codex and Grok ModelDeck itself uses stored sign-ins. Checked
+      // as each starts: the setting may turn off any moment.
+      let usageReadsOff = false;
+      const ownRound = (refresh) => {
+        if (this.providerUsageReadsAllowed()) return round(refresh);
+        usageReadsOff = true;
+        return null;
+      };
+      // Side by side: a Claude Code that hangs must not hold up the others.
+      const [claude, codex, grok] = await Promise.all([
+        round(() => this.refreshClaude({ asked, over })), ownRound(() => this.refreshCodex()), ownRound(() => this.refreshGrok()),
+      ]);
+      // Decision 0035: an install with no Grok accounts leaves the key null,
+      // exactly what an older app already ignores.
+      return { claude, codex, grok: grok?.profiles?.length === 0 ? null : grok, checkedAt, ...(usageReadsOff ? { usageReadsOff } : {}) };
     })();
     try { return await this.refreshPromise; }
     finally {
@@ -4362,147 +4303,17 @@ export class ModelDeckService {
     try {
       raw = await fs.promises.readFile(path.join(profileRef, 'settings.json'), 'utf8');
     } catch (error) {
-      if (error.code === 'ENOENT') return { ...CLAUDE_AUTH_OVERRIDE_ABSENT, readable: true };
-      return { ...CLAUDE_AUTH_OVERRIDE_ABSENT, readable: false };
+      return { readable: error.code === 'ENOENT' };
     }
     const settings = parseClaudeSettings(raw);
-    if (!settings) return { ...CLAUDE_AUTH_OVERRIDE_ABSENT, readable: false };
-    const env = settings.env ?? null;
-    return {
-      settings,
-      authOverride: claudeCredentialKeys(settings).length > 0,
-      // The address the move writes (decision 0047) is Anthropic's own.
-      proxyRouted: Boolean(env && Object.hasOwn(env, 'ANTHROPIC_BASE_URL') && env.ANTHROPIC_BASE_URL !== ANTHROPIC_DIRECT_URL),
-      // Issue #263: reported, deliberately NOT treated as an auth override.
-      // An apiKeyHelper is what BLINDED renewal (it outranks the stored OAuth
-      // in `claude auth status`, so the CLI named nobody) — but the renewal
-      // child no longer reads this file at all, so these accounts stay
-      // renewable. Marking them overridden here would take away the very
-      // capability this issue restores. DaemonModels.swift has documented
-      // renew.authOverride as covering "an apiKeyHelper/env override" since
-      // #225 while nothing in the daemon read the key; this closes that gap
-      // on the reporting side only.
-      helperRouted: Boolean(typeof settings.apiKeyHelper === 'string' && settings.apiKeyHelper.trim()),
-      readable: true,
-    };
-  }
-
-  renewalAttemptHistory(account, timestamp = this.now()) {
-    const stored = account?.metadata?.claudeRenewal?.attempts;
-    if (!Array.isArray(stored)) return [];
-    const cutoff = timestamp - CLAUDE_RENEWAL_DAY_MS;
-    return stored.filter((at) => {
-      const parsed = Date.parse(at);
-      return Number.isFinite(parsed) && parsed > cutoff && parsed <= timestamp;
-    });
-  }
-
-  claudeRenewalFailure(attempt, error = null) {
-    // Issue #724: the CLI's own output is evidence for the cause, never API
-    // state or logs; only the first safe line can leave this method.
-    const output = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`;
-    if (CLAUDE_RENEWAL_STRONG_AUTH_PATTERN.test(output)) {
-      return { cause: 'auth', detail: 'Anthropic rejected the stored sign-in; sign in again.' };
-    }
-    if (CLAUDE_RENEWAL_NETWORK_PATTERN.test(output)) {
-      let detail = 'Could not reach Anthropic';
-      if (/ENOTFOUND|EAI_AGAIN/i.test(output)) detail += ' (DNS lookup failed)';
-      else if (/ECONNREFUSED/i.test(output)) detail += ' (connection refused)';
-      else if (/ETIMEDOUT/i.test(output)) detail += ' (timed out)';
-      return { cause: 'network', detail };
-    }
-    if (CLAUDE_RENEWAL_AUTH_PATTERN.test(output)) {
-      return { cause: 'auth', detail: 'Anthropic rejected the stored sign-in; sign in again.' };
-    }
-    const source = [error?.stderr, error?.stdout, error?.message]
-      .find((value) => typeof value === 'string' && value.trim()) || attempt.detail;
-    const detail = redactClaudeRenewalDetail(source);
-    return { cause: 'other', detail: detail || 'Claude ran but the stored sign-in is still expired' };
-  }
-
-  recordClaudeRenewalAttempt(accountId, attempt) {
-    const account = this.store.getAccount(accountId);
-    if (!account) return attempt;
-    const normalized = attempt.outcome === 'failed'
-      ? {
-        ...attempt,
-        cause: attempt.cause || 'other',
-        detail: redactClaudeRenewalDetail(attempt.detail),
-      }
-      : attempt;
-    const timestamp = Date.parse(attempt.at);
-    const attempts = this.renewalAttemptHistory(account, Number.isFinite(timestamp) ? timestamp : this.now());
-    const budgeted = CLAUDE_RENEWAL_BUDGET_OUTCOMES.has(normalized.outcome) && normalized.cause !== 'network';
-    if (budgeted) attempts.push(normalized.at);
-    const previousFailures = Number.isInteger(account.metadata?.claudeRenewal?.consecutiveFailures)
-      ? account.metadata.claudeRenewal.consecutiveFailures
-      : 0;
-    const claudeRenewal = {
-      ...account.metadata?.claudeRenewal,
-      attempts,
-      lastAttempt: normalized,
-      lastAttemptAt: normalized.at,
-    };
-    if (normalized.outcome === 'failed' && normalized.cause === 'network') {
-      claudeRenewal.lastNetworkFailureAt = normalized.at;
-    } else if (budgeted) {
-      delete claudeRenewal.lastNetworkFailureAt;
-    }
-    if (normalized.outcome === 'failed') claudeRenewal.consecutiveFailures = previousFailures + 1;
-    else if (normalized.outcome === 'renewed') claudeRenewal.consecutiveFailures = 0;
-    // Leftovers from the removed pre-expiry renewal path (#564): prune them
-    // from stored metadata as attempts land so old rows converge clean.
-    delete claudeRenewal.lastPreExpiryAttemptAt;
-    delete claudeRenewal.postExpiryGuardUntil;
-    const metadata = {
-      ...account.metadata,
-      claudeRenewal,
-    };
-    this.store.saveAccount({
-      id: account.id,
-      provider: account.provider,
-      label: account.label,
-      identity: account.identity,
-      purpose: account.purpose,
-      profileRef: account.profileRef,
-      color: account.color,
-      enabled: account.enabled,
-      metadata,
-    });
-    if (normalized.outcome === 'failed') {
-      console.error(`[modeldeck] Claude renewal failed account=${account.label || '-'} path=${normalized.path || '-'} mechanism=${normalized.mechanism || '-'} cause=${normalized.cause} detail=${normalized.detail || '-'}`);
-    }
-    return normalized;
-  }
-
-  // CodeRabbit on PR #731: the backoff must not read `lastAttempt`, because
-  // the `rate-limited` refusal itself becomes `lastAttempt` and the second
-  // click would sail through. `lastNetworkFailureAt` is written only by a
-  // real network failure and cleared by any budgeted or renewed attempt.
-  networkRenewalBackoffActive(account) {
-    const lastAt = Date.parse(account?.metadata?.claudeRenewal?.lastNetworkFailureAt ?? '');
-    return Number.isFinite(lastAt) && this.now() - lastAt < CLAUDE_RENEWAL_BACKOFF_MS;
-  }
-
-  renewalAttemptAllowed(account) {
-    const timestamp = this.now();
-    const history = this.renewalAttemptHistory(account, timestamp);
-    if (history.length >= CLAUDE_RENEWAL_DAILY_LIMIT) return false;
-    const newestBudgetAt = history.reduce((latest, at) => Math.max(latest, Date.parse(at)), Number.NEGATIVE_INFINITY);
-    const lastNetworkAt = Date.parse(account?.metadata?.claudeRenewal?.lastNetworkFailureAt ?? '');
-    const lastAt = Math.max(newestBudgetAt, Number.isFinite(lastNetworkAt) ? lastNetworkAt : Number.NEGATIVE_INFINITY);
-    return timestamp - lastAt >= CLAUDE_RENEWAL_BACKOFF_MS;
+    return settings ? { settings, readable: true } : { readable: false };
   }
 
   // Issue #263. A CLIProxyAPI-routed profile's settings.json carries a
   // top-level `apiKeyHelper`, and the CLI resolves that helper BEFORE the
   // stored OAuth credential — so `claude auth status --json` answers
   // `{"loggedIn":true,"authMethod":"api_key_helper"}` with NO email and NO
-  // orgId. claudeRenewalIdentityMatches is fail-closed, so it declines, every
-  // attempt falls through to the flip rung, and an always-on user's sessions
-  // defer that rung forever. Four of Tim's six accounts had ZERO completed
-  // renewals in 24h while the two profiles without an apiKeyHelper renewed
-  // themselves on the no-flip rung with the same sessions running.
+  // orgId. claudeRenewalIdentityMatches is fail-closed, so it declines.
   //
   // The fix rests on a hand-test — the one #176 specified and closed
   // "by construction" without ever running — against CLI 2.1.223 on
@@ -4518,64 +4329,55 @@ export class ModelDeckService {
   // .claude.json is LINKED rather than copied so the CLI's writes still reach
   // the profile exactly as they do today. The link is re-asserted on every
   // call: if the CLI ever replaces it with a regular file (an atomic
-  // write-then-rename would), the next renewal restores the link, so the
+  // write-then-rename would), the next call restores the link, so the
   // profile's own file can go one run stale but can never be clobbered.
   async claudeRenewalConfigDir(profileRef) {
     if (!this.isProviderManaged('claude')) return this.providerProfileRef({ provider: 'claude', profileRef });
-    try {
-      const suffix = crypto.createHash('sha256').update(String(profileRef).normalize('NFC'))
-        .digest('hex').slice(0, 12);
-      const dir = path.join(this.claudeRenewalScratchDir, `cfg-${suffix}`);
-      await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
-      // The whole point of the scratch dir is that NO settings reach the
-      // child. Nothing ModelDeck runs writes these, but assert the invariant
-      // rather than trust it: a stray file here silently restores the exact
-      // blindness this issue exists to remove. Failures are NOT swallowed —
-      // a settings file we could not clear must abort the renewal, not run
-      // the CLI against it.
-      for (const name of ['settings.json', 'settings.local.json']) {
-        await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
-      }
-
-      const target = path.resolve(profileRef, '.claude.json');
-      const link = path.join(dir, '.claude.json');
-      let targetExists = true;
-      try {
-        await fs.promises.access(target, fs.constants.F_OK);
-      } catch {
-        targetExists = false;
-      }
-      let current = null;
-      try {
-        current = await fs.promises.readlink(link);
-      } catch {
-        // Absent, or present as a regular file — either way it is replaced below.
-      }
-      if (!targetExists) {
-        // No identity to carry. The matcher stays fail-closed, exactly as
-        // before this change; leaving a dangling link would only confuse it.
-        await fs.promises.rm(link, { recursive: true, force: true });
-        return dir;
-      }
-      if (current !== target) {
-        await fs.promises.rm(link, { recursive: true, force: true });
-        await fs.promises.symlink(target, link);
-      }
-      return dir;
-    } catch (error) {
-      // Adversarial review of #263: without this marker a failure of
-      // ModelDeck's OWN setup reaches performClaudeRenewal as "the CLI named
-      // nobody" — indistinguishable from the bug being fixed, which is the
-      // one confusion this issue must not reintroduce.
-      error.modeldeckRenewalStage = 'config-dir';
-      throw error;
+    const suffix = crypto.createHash('sha256').update(String(profileRef).normalize('NFC'))
+      .digest('hex').slice(0, 12);
+    const dir = path.join(this.claudeRenewalScratchDir, `cfg-${suffix}`);
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    // The whole point of the scratch dir is that NO settings reach the
+    // child. Nothing ModelDeck runs writes these, but assert the invariant
+    // rather than trust it: a stray file here silently restores the exact
+    // blindness this issue exists to remove. Failures are NOT swallowed —
+    // a settings file we could not clear must abort the call, not run the
+    // CLI against it.
+    for (const name of ['settings.json', 'settings.local.json']) {
+      await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
     }
+
+    const target = path.resolve(profileRef, '.claude.json');
+    const link = path.join(dir, '.claude.json');
+    let targetExists = true;
+    try {
+      await fs.promises.access(target, fs.constants.F_OK);
+    } catch {
+      targetExists = false;
+    }
+    let current = null;
+    try {
+      current = await fs.promises.readlink(link);
+    } catch {
+      // Absent, or present as a regular file — either way it is replaced below.
+    }
+    if (!targetExists) {
+      // No identity to carry. The matcher stays fail-closed, exactly as
+      // before this change; leaving a dangling link would only confuse it.
+      await fs.promises.rm(link, { recursive: true, force: true });
+      return dir;
+    }
+    if (current !== target) {
+      await fs.promises.rm(link, { recursive: true, force: true });
+      await fs.promises.symlink(target, link);
+    }
+    return dir;
   }
 
   claudeRenewalEnv(profileRef, configDir) {
     // Required, deliberately: a default of `profileRef` would let a future
     // caller silently hand the profile's settings.json — and its
-    // apiKeyHelper — back to the renewal child, reinstating #263.
+    // apiKeyHelper — back to the child, reinstating #263.
     if (!configDir) throw new Error('claudeRenewalEnv requires an explicit renewal config dir');
     const env = { ...this.childEnv };
     for (const key of CLAUDE_AUTH_OVERRIDE_KEYS) delete env[key];
@@ -4592,25 +4394,11 @@ export class ModelDeckService {
   async runClaudeRenewalCli(args, profileRef, { timeout = CLAUDE_RENEWAL_TIMEOUT_MS } = {}) {
     await fs.promises.mkdir(this.claudeRenewalScratchDir, { recursive: true, mode: 0o700 });
     const configDir = await this.claudeRenewalConfigDir(profileRef);
-    // Issue #224 pinned the base URL back to Anthropic for proxy-routed
-    // profiles, but only on the `-p` rung, because `claude auth status`
-    // rejects the flag outright (`error: unknown option '--settings'` — now
-    // hand-verified, #263). The scratch config dir above already withholds
-    // the profile's settings.json from BOTH rungs, so this pin is no longer
-    // load-bearing; it is kept as an explicit belt-and-braces assertion that
-    // the renewal request goes to Anthropic and not through the pool.
-    if (args[0] === '-p') {
-      const override = await this.claudeAuthOverrideState(profileRef);
-      if (override.proxyRouted) args = [...args, '--settings', CLAUDE_RENEWAL_SETTINGS_OVERRIDE];
-    }
-    // Public issue #2: renewal spawns the CLI from the daemon too. Like
+    // Public issue #2: this spawns the CLI from the daemon too. Like
     // installedToolVersion, the bare name goes first and the install-dir
     // fallback answers only an ENOENT — so a PATH-visible CLI spawns
     // exactly once, and a native-installer one in ~/.local/bin still runs.
-    // #847 review: the setting is checked at the spawn itself, after every
-    // setup await, for the first binary and for the fallback alike.
-    const spawn = (binary) => { this.assertProviderUsageReadsAllowed(); return run(binary); };
-    const run = (binary) => this.exec(binary, args, {
+    const spawn = (binary) => this.exec(binary, args, {
       // cwd stays the shared scratch ROOT, unchanged from before #263. Only
       // the env moves. Pointing cwd at the per-account config dir would have
       // made it a project path for the CLI (a second settings search location)
@@ -4631,23 +4419,13 @@ export class ModelDeckService {
     }
   }
 
-  // Issue #280: the renewal identity rung and the on-demand verifier must be
-  // the SAME cheap provider read. Keeping the fixed auth-status argv here
-  // makes the verifier's no-inference contract structural: unlike
-  // finishClaudeRenewal, this helper has no path to the `-p` rung.
+  // Issue #280: the one `claude auth status` behind the identity check, Verify
+  // with an old key setting, and the move off the proxy. The fixed argv here
+  // makes "no prompt, no usage" structural.
   async readScopedClaudeAuthStatus(profileRef, options) {
-    this.assertProviderUsageReadsAllowed();
-    let invocation;
     let failed = false;
-    try {
-      invocation = await this.runClaudeRenewalCli(['auth', 'status', '--json'], profileRef, options);
-    } catch (error) {
-      // #847 review: a disabled read is a refusal for the caller, not a
-      // failed status read (which would surface as "unavailable" or "busy").
-      if (error?.code === PROVIDER_USAGE_READS_OFF) throw error;
-      invocation = error;
-      failed = true;
-    }
+    const invocation = await this.inClaudeFolder(profileRef, () => this.runClaudeRenewalCli(['auth', 'status', '--json'], profileRef, options)
+      .catch((error) => { failed = true; return error; }));
     return {
       invocation,
       failed,
@@ -4689,337 +4467,16 @@ export class ModelDeckService {
     });
   }
 
-  claudeModelRejected(error) {
-    const output = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`;
-    return /(?:model.*(?:invalid|unknown|not found|unsupported|does not exist)|invalid.*--model|--model.*(?:invalid|unknown))/i.test(output);
-  }
-
-  async probeClaudeRenewal(account) {
-    try {
-      const snapshots = await this.fetchClaude({
-        claudeConfigDir: account.profileRef,
-        ...this.providerReadOptions(account),
-      });
-      const latestAccount = this.store.getAccount(account.id);
-      if (!latestAccount
-        || latestAccount.provider !== 'claude'
-        || !latestAccount.enabled
-        || latestAccount.profileRef !== account.profileRef) {
-        return { ok: false, expired: false };
-      }
-      this.rememberClaudeCredentialExpiry(account.id, snapshots);
-      for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
-      this.updateClaudeWeeklyFingerprints(
-        this.store.listAccounts().filter((item) => item.provider === 'claude' && item.enabled),
-        new Map([[account.id, snapshots]]),
-      );
-      this.authPresenceCache.delete(`claude:${account.profileRef}`);
-      this.recordAccountRefreshResults([{ accountId: account.id, ok: true, snapshotCount: snapshots.length }], [account]);
-      return { ok: true, expired: false };
-    } catch (error) {
-      // #847 review: a disabled read is a refusal, not a failed renewal.
-      if (error?.code === PROVIDER_USAGE_READS_OFF) throw error;
-      return {
-        ok: false,
-        expired: SIGN_IN_REQUIRED_ERROR_PATTERN.test(error.message)
-          && SIGN_IN_EXPIRED_ERROR_PATTERN.test(error.message),
-      };
-    }
-  }
-
-  async priorClaudeActivation() {
-    let stat;
-    try {
-      stat = await fs.promises.lstat(this.claudeActiveLink);
-    } catch (error) {
-      if (error.code === 'ENOENT') return { state: 'unlinked' };
-      throw error;
-    }
-    if (!stat.isSymbolicLink()) throw activeLinkBlockedError('Claude', this.claudeActiveLink);
-    return { state: 'linked', profileRef: await fs.promises.realpath(this.claudeActiveLink) };
-  }
-
-  async restoreClaudeActivation(previous) {
-    this.requireManaged('claude');
-    if (previous.state === 'linked') {
-      await this.activateClaude({
-        profileRef: previous.profileRef,
-        activeLink: this.claudeActiveLink,
-        profilesDir: this.claudeProfilesDir,
-      });
-      return;
-    }
-    let stat;
-    try {
-      stat = await fs.promises.lstat(this.claudeActiveLink);
-    } catch (error) {
-      if (error.code === 'ENOENT') return;
-      throw error;
-    }
-    if (!stat.isSymbolicLink()) throw new Error('Claude active profile link changed during renewal');
-    await fs.promises.unlink(this.claudeActiveLink);
-  }
-
-  async finishClaudeRenewal(account, at, renewalPath) {
-    let result = {
-      at,
-      outcome: 'failed',
-      mechanism: 'auth-status',
-      cause: 'other',
-      detail: 'Claude did not refresh this account’s expired stored sign-in.',
-      path: renewalPath,
-    };
-    let verified = await this.probeClaudeRenewal(account);
-    if (verified.ok) {
-      return {
-        at,
-        outcome: 'renewed',
-        mechanism: 'auth-status',
-        detail: 'Claude refreshed this account’s stored sign-in without an inference request.',
-        path: renewalPath,
-      };
-    }
-    if (!verified.expired) return result;
-
-    result.mechanism = 'invoke';
-    let invocationError = null;
-    try {
-      await this.runClaudeRenewalCli(['-p', 'ok', '--model', CLAUDE_RENEWAL_MODEL], account.profileRef);
-    } catch (error) {
-      invocationError = error;
-      if (this.claudeModelRejected(error)) {
-        try {
-          await this.runClaudeRenewalCli(['-p', 'ok'], account.profileRef);
-          invocationError = null;
-        } catch (retryError) {
-          invocationError = retryError;
-        }
-      }
-    }
-    verified = await this.probeClaudeRenewal(account);
-    if (verified.ok) {
-      result = {
-        at,
-        outcome: 'renewed',
-        mechanism: 'invoke',
-        detail: 'Claude refreshed this account’s stored sign-in with the minimal renewal request.',
-        path: renewalPath,
-      };
-    } else if (invocationError) {
-      Object.assign(result, this.claudeRenewalFailure(result, invocationError));
-    } else {
-      result.cause = 'other';
-      result.detail = 'Claude ran but the stored sign-in is still expired';
-    }
-    return result;
-  }
-
-  async performClaudeFlipRenewal(account, at) {
-    this.requireManaged('claude');
-    let previous;
-    let activated = false;
-    let readsOff = null;
-    let result = {
-      at,
-      outcome: 'failed',
-      mechanism: null,
-      cause: 'other',
-      detail: 'Claude did not refresh this account’s expired stored sign-in.',
-      path: 'flip',
-    };
-    try {
-      previous = await this.priorClaudeActivation();
-      if (previous.state === 'linked') {
-        try {
-          await validateClaudeProfileHome({
-            profileRef: previous.profileRef,
-            profilesDir: this.claudeProfilesDir,
-          });
-        } catch {
-          const error = new Error('unsafe Claude renewal restore path');
-          error.code = 'claude-renewal-restore-unsafe';
-          throw error;
-        }
-      }
-      await this.activateClaude({
-        profileRef: account.profileRef,
-        activeLink: this.claudeActiveLink,
-        profilesDir: this.claudeProfilesDir,
-      });
-      activated = true;
-
-      try {
-        await this.runClaudeRenewalCli(['auth', 'status', '--json'], account.profileRef);
-      } catch {
-        // The provider command is only a trigger. Its exit status is never
-        // renewal evidence; the target profile's probe below is authoritative.
-      }
-      result = await this.finishClaudeRenewal(account, at, 'flip');
-    } catch (error) {
-      if (error?.code === PROVIDER_USAGE_READS_OFF) readsOff = error;
-      if (error?.code === 'claude-renewal-restore-unsafe') {
-        result.detail = 'ModelDeck could not safely verify the previously active Claude profile, so renewal was not attempted.';
-      }
-      // Keep the stable, non-sensitive failure sentence above. Child output
-      // and profile paths are intentionally never copied into API state.
-    } finally {
-      if (activated) {
-        try {
-          await this.restoreClaudeActivation(previous);
-        } catch {
-          result = {
-            at,
-            outcome: 'failed',
-            mechanism: result.mechanism,
-            cause: 'other',
-            detail: 'ModelDeck could not restore the previously active Claude profile after renewal.',
-            path: 'flip',
-            restoreFailed: true,
-          };
-        }
-      }
-    }
-    // #847 review: once the prior activation is back, a disabled read
-    // propagates unrecorded; it is no renewal attempt.
-    if (readsOff && !result.restoreFailed) throw readsOff;
-    return result;
-  }
-
-  async performClaudeRenewal(accountId) {
-    // #847 review: queued work rechecks once it holds the lock.
-    this.assertProviderUsageReadsAllowed();
-    const account = this.store.getAccount(accountId);
-    if (account && account.provider !== 'claude') {
-      throw new Error('Claude renewal provider mismatch: this account is not a Claude account.');
-    }
-    const at = new Date(this.now()).toISOString();
-    const decided = (outcome, mechanism, detail, extra = {}) => this.recordClaudeRenewalAttempt(accountId, {
-      at, outcome, mechanism, detail, ...extra,
-    });
-    if (!account || !account.enabled) {
-      return decided('signin-required', null, 'This account requires an explicit Claude sign-in; automatic renewal was not attempted.');
-    }
-    let authState;
-    try {
-      authState = await this.accountAuthState(account);
-    } catch {
-      return decided('signin-required', null, 'This account requires an explicit Claude sign-in; automatic renewal was not attempted.');
-    }
-    const postExpiryAuthorized = this.signinReason(account, authState) === 'expired'
-      && this.claudePostExpiryRenewalEligible(accountId);
-    if (!postExpiryAuthorized) {
-      return decided('signin-required', null, 'This account requires an explicit Claude sign-in; automatic renewal was not attempted.');
-    }
-
-    const override = await this.claudeAuthOverrideState(account.profileRef);
-    if (override.authOverride) {
-      return decided('auth-overridden', null, 'This profile sets an Anthropic authentication override, so renewal was not attempted.');
-    }
-    if (!override.readable) {
-      return decided('failed', null, 'ModelDeck could not safely inspect this profile’s Claude settings, so renewal was not attempted.', { cause: 'other' });
-    }
-
-    const authStatus = await this.readScopedClaudeAuthStatus(account.profileRef);
-    const { reportedIdentity } = authStatus;
-    const latestAccount = this.store.getAccount(accountId);
-    if (!latestAccount || !latestAccount.enabled) {
-      return decided('signin-required', null, 'This account requires an explicit Claude sign-in; automatic renewal was not attempted.');
-    }
-    if (latestAccount.provider !== 'claude' || latestAccount.profileRef !== account.profileRef) {
-      return decided('failed', null, 'This account changed while ModelDeck was checking its Claude identity, so renewal was not attempted.', { cause: 'other' });
-    }
-    if (claudeRenewalIdentityMatches(latestAccount, reportedIdentity)) {
-      this.promoteSeededClaudeIdentity(account.id, account.profileRef, reportedIdentity);
-      const result = await this.finishClaudeRenewal(latestAccount, at, 'no-flip');
-      return this.recordClaudeRenewalAttempt(accountId, result);
-    }
-
-    // Issue #263: WHY the cheap rung was declined is the single fact that
-    // would have exposed this defect four releases ago. Every stuck account
-    // recorded a bare `busy`, which read as "a session is in the way" when the
-    // truth was "the CLI named nobody, so we never even tried the cheap path".
-    // Carry the reason onto whatever the flip rung decides.
-    //
-    // The four cases are kept distinct because collapsing them is the very
-    // mistake being corrected. Note an exec failure can still carry usable
-    // stdout (the CLI exits non-zero having printed its status), so a reported
-    // identity always wins over the error.
-    let identityDecline;
-    if (reportedIdentity) identityDecline = 'mismatched';
-    else if (authStatus.invocation?.modeldeckRenewalStage === 'config-dir') identityDecline = 'setup-failed';
-    else if (authStatus.failed) identityDecline = 'error';
-    else identityDecline = 'absent';
-
-    try {
-      if (await this.runningClaudeProcessCount()) {
-        return decided('busy', null, CLAUDE_RENEWAL_BUSY_DETAIL, { path: 'flip', identityDecline });
-      }
-    } catch {
-      return decided('failed', null, 'ModelDeck could not confirm that Claude was idle, so renewal was not attempted.', { path: 'flip', identityDecline, cause: 'other' });
-    }
-
-    this.requireManaged('claude');
-    this.assertProviderUsageReadsAllowed();
-    const result = await this.performClaudeFlipRenewal(latestAccount, at);
-    return this.recordClaudeRenewalAttempt(accountId, { ...result, identityDecline });
-  }
-
-  async renewClaudeAccount(accountId) {
-    this.assertProviderUsageReadsAllowed();
-    if (this.providerManagementOperations.has('claude')) this.assertProviderIdle('claude');
-    if (this.claudeRenewalPromise) throw new ClaudeRenewalConflictError();
-    const account = this.store.getAccount(accountId);
-    if (account?.provider === 'claude'
-      && this.renewalAttemptHistory(account).length >= CLAUDE_RENEWAL_DAILY_LIMIT) {
-      return this.recordClaudeRenewalAttempt(account.id, {
-        at: new Date(this.now()).toISOString(),
-        outcome: 'rate-limited',
-        mechanism: null,
-        detail: 'This account has reached the Claude renewal limit for the last 24 hours; try again later.',
-      });
-    }
-    // Review of #724 (PR #731): a network failure spends no budget, so the
-    // 30-minute backoff is the ONLY thing between a dead network and a tight
-    // retry loop against Anthropic. The scheduler honours it through
-    // renewalAttemptAllowed; a manual caller must too. Budgeted failures keep
-    // their pre-#724 behaviour (the daily limit alone gates a click).
-    if (account?.provider === 'claude' && this.networkRenewalBackoffActive(account)) {
-      return this.recordClaudeRenewalAttempt(account.id, {
-        at: new Date(this.now()).toISOString(),
-        outcome: 'rate-limited',
-        mechanism: null,
-        detail: 'The last renewal could not reach Anthropic less than 30 minutes ago; it can run again after that.',
-      });
-    }
-    const promise = this.withClaudeActivationLock(() => this.performClaudeRenewal(accountId));
-    this.claudeRenewalPromise = promise;
-    this.claudeRenewalAccountId = account?.provider === 'claude' ? accountId : null;
-    let renewed;
-    try {
-      renewed = await promise;
-      return renewed;
-    } finally {
-      if (this.claudeRenewalPromise === promise) {
-        this.claudeRenewalPromise = null;
-        this.claudeRenewalAccountId = null;
-      }
-      if (renewed?.outcome === 'renewed') void this.startClaudeMove();
-    }
-  }
-
   assertClaudeIdentityVerificationProviderIdle(accountId) {
-    if (this.claudeRenewalAccountId === accountId
-      || this.claudeActivationAccountCounts.has(accountId)) {
+    if (this.claudeActivationAccountCounts.has(accountId)) {
       throw new ClaudeIdentityVerificationConflictError();
     }
   }
 
   async performClaudeIdentityVerification(accountId) {
-    this.assertProviderUsageReadsAllowed();
     // Re-check after waiting behind unrelated Claude work. Activation marks
-    // its account before queueing and renewal records its account while
-    // queued, so same-account work that arrived meanwhile becomes an honest
-    // conflict instead of overlapping this provider read.
+    // its account before queueing, so same-account work that arrived meanwhile
+    // becomes an honest conflict instead of overlapping this provider read.
     this.assertClaudeIdentityVerificationProviderIdle(accountId);
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
@@ -5071,7 +4528,6 @@ export class ModelDeckService {
   }
 
   async verifyClaudeIdentity(accountId) {
-    this.assertProviderUsageReadsAllowed();
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
     if (account.provider !== 'claude') {
@@ -5093,34 +4549,6 @@ export class ModelDeckService {
         this.claudeIdentityVerificationPromises.delete(accountId);
       }
     }
-  }
-
-  async runScheduledClaudeRenewals(refresh) {
-    const currentSettings = this.store.getSettings();
-    if (!currentSettings.autoRefreshEnabled || !currentSettings.autoRenewEnabled || this.claudeRenewalPromise) return [];
-    const candidates = (refresh?.claude?.profiles || []).filter((item) => !item.ok
-      && SIGN_IN_REQUIRED_ERROR_PATTERN.test(item.error)
-      && SIGN_IN_EXPIRED_ERROR_PATTERN.test(item.error)
-      && this.claudePostExpiryRenewalEligible(item.accountId));
-    const outcomes = [];
-    for (const candidate of candidates) {
-      const settings = this.store.getSettings();
-      if (!settings.autoRefreshEnabled || !settings.autoRenewEnabled) break;
-      const account = this.store.getAccount(candidate.accountId);
-      if (!account || account.provider !== 'claude' || !account.enabled || !this.renewalAttemptAllowed(account)) continue;
-      try {
-        const renew = await this.renewClaudeAccount(account.id);
-        outcomes.push({ accountId: account.id, ...renew });
-        await this.refreshClaudeAccount(account.id);
-      } catch (error) {
-        if (error?.statusCode === 409) break;
-        // The caught error may someday carry scheduler context. Keep this log
-        // fixed so a credential-derived expiry can never be copied verbatim.
-        console.error('[modeldeck] scheduled Claude renewal failed');
-      }
-    }
-    if (outcomes.length) void this.startClaudeMove();
-    return outcomes;
   }
 
   async awaitClaudeActivationBound(promise, timeoutMs, timeoutError) {
@@ -5196,9 +4624,6 @@ export class ModelDeckService {
   }
 
   assertClaudeProxyRoutingIdle(accountId) {
-    if (this.claudeRenewalAccountId === accountId) {
-      throw new ClaudeProxyRoutingConflictError('renewal');
-    }
     if (this.claudeActivationAccountCounts.has(accountId)) {
       throw new ClaudeProxyRoutingConflictError('activation');
     }
@@ -5613,9 +5038,11 @@ export class ModelDeckService {
     await this.accountDetachProfile(account);
     const deleted = this.store.deleteAccount(accountId);
     if (deleted) {
-      if (account?.provider === 'claude') this.claudeMoveStates.delete(account.profileRef);
+      if (account?.provider === 'claude') {
+        this.claudeMoveStates.delete(account.profileRef);
+        this.claudeAskedAt.delete(account.profileRef);
+      }
       this.accountRefreshErrors.delete(accountId);
-      this.claudeCredentialExpiries.delete(accountId);
       this.claudeStrayLoginBaseline.delete(accountId);
     }
     if (deleted && account?.isDefault) this.invalidateToolProbe();
@@ -5719,10 +5146,6 @@ export class ModelDeckService {
     // unusable outranks the presence probe — expired OAuth still passes the
     // presence check, which left the chip "Healthy" on a dead account.
     const lastError = account.id != null && this.accountRefreshErrors.get(account.id);
-    // Issue #98: a denied Keychain read outranks both the sign-in check and
-    // the presence probe — the item exists (presence says "ok") and no
-    // re-login can fix an ACL denial, so any other chip would mislead.
-    if (lastError && KEYCHAIN_DENIED_ERROR_PATTERN.test(lastError.message)) return 'keychain-denied';
     if (lastError && SIGN_IN_REQUIRED_ERROR_PATTERN.test(lastError.message)) return 'signin-required';
     if (account.provider === 'claude') {
       return this.claudeProfileAuthState(account.profileRef);
@@ -5738,13 +5161,13 @@ export class ModelDeckService {
     return 'unknown';
   }
 
-  // Issue #149: WHY an account is signin-required — "expired" (stored
-  // credentials present but idle-decayed; Claude Code renews them the next
+  // Issue #149: WHY an account is signin-required — "expired" (Grok: stored
+  // credentials present but idle-decayed; its CLI renews them the next
   // time the account is used) vs "missing" (the only genuine sign-out).
   // Derived from the probe's distinct message prefixes; an unrecognized
   // signin-required message stays "missing" so the alarming treatment is the
   // conservative default. Null for every other authState — precedence
-  // (keychain-denied #98, duplicate-token #65/#108) is decided by
+  // (duplicate-token #65/#108) is decided by
   // accountAuthState and never revisited here.
   signinReason(account, authState) {
     if (authState !== 'signin-required') return null;
@@ -5849,8 +5272,8 @@ export class ModelDeckService {
   }
 
   /// Starts one pass, or asks the running one to go round again. Only the
-  /// serving daemon moves anything: `modeldeck refresh` builds its own service
-  /// on the same files and shares none of these locks.
+  /// serving daemon moves anything: `modeldeck refresh` without one builds its
+  /// own service on the same files and shares none of these locks.
   startClaudeMove() {
     if (!this.autoRefreshStarted || !this.isProviderManaged('claude')) return Promise.resolve();
     if (this.claudeMovePromise) {
@@ -6135,7 +5558,7 @@ export class ModelDeckService {
   }
 
   /// The one writer of the move. Refuses when anything changed since `raw`
-  /// was read, and never runs alongside a renewal, switch or status line edit.
+  /// was read, and never runs alongside a switch or status line edit.
   async rewriteClaudeSettings(account, profileRef, raw, next, { keepCopy = false, queueTimeoutMs } = {}) {
     const managed = this.managedClaudeProfilePath(profileRef);
     const settingsPath = path.join(managed, 'settings.json');
@@ -6248,45 +5671,9 @@ export class ModelDeckService {
       const claudeStatusline = account.provider === 'claude'
         ? { installed: await this.claudeStatuslineInstalled(account.profileRef) }
         : null;
-      let renew = null;
       let claudeMove = null;
       if (account.provider === 'claude') {
-        const override = await this.claudeAuthOverrideState(account.profileRef);
-        claudeMove = this.claudeMoveStateFor(account, override);
-        const storedAttempt = account.metadata?.claudeRenewal?.lastAttempt;
-        const lastAttempt = storedAttempt?.at && storedAttempt?.outcome
-          ? {
-            at: storedAttempt.at,
-            outcome: storedAttempt.outcome,
-            mechanism: storedAttempt.mechanism ?? null,
-            ...(storedAttempt.cause ? { cause: storedAttempt.cause } : {}),
-            ...(storedAttempt.outcome === 'failed' && storedAttempt.detail ? { detail: storedAttempt.detail } : {}),
-            // Issue #263, additive: why the cheap no-flip rung was declined.
-            // A bare `busy` hid this defect for four releases — it read as
-            // "a session is in the way" when the truth was "the CLI named
-            // nobody, so the cheap path was never tried".
-            ...(storedAttempt.identityDecline ? { identityDecline: storedAttempt.identityDecline } : {}),
-            ...(storedAttempt.path ? { path: storedAttempt.path } : {}),
-          }
-          : null;
-        renew = {
-          // Busy is deliberately excluded: `available` describes whether the
-          // account is intrinsically renewable, even while a running Claude
-          // process makes this particular moment unsuitable.
-          available: account.enabled && signinReason === 'expired'
-            && !override.authOverride && override.readable,
-          authOverride: override.authOverride,
-          // Issue #263, additive: this profile authenticates its normal
-          // traffic through an apiKeyHelper (the CLIProxyAPI route). It is
-          // NOT an auth override — renewal still works, because the renewal
-          // child reads a scratch settings context that has no helper.
-          ...(override.helperRouted ? { helperRouted: true } : {}),
-          lastAttempt,
-          consecutiveFailures: Number.isInteger(account.metadata?.claudeRenewal?.consecutiveFailures)
-            ? account.metadata.claudeRenewal.consecutiveFailures
-            : 0,
-          ...(storedAttempt?.restoreFailed ? { error: storedAttempt.detail } : {}),
-        };
+        claudeMove = this.claudeMoveStateFor(account, await this.claudeAuthOverrideState(account.profileRef));
       }
       // Additive Codex identity evidence: the #108 remembered
       // `tokens.account_id` IDENTIFIER (never a token value). Codex daemon
@@ -6308,7 +5695,6 @@ export class ModelDeckService {
         ...(signinReason ? { signinReason } : {}),
         ...(lastRefreshError ? { lastRefreshError } : {}),
         ...(claudeStatusline ? { claudeStatusline } : {}),
-        ...(renew ? { renew } : {}),
         ...claudeMove,
         ...(codexAccountId ? { codexAccountId } : {}),
       };
@@ -6318,10 +5704,8 @@ export class ModelDeckService {
   accountForPublicResponse(account) {
     const metadata = { ...account.metadata };
     delete metadata.sharedTranscriptLinks;
-    if (metadata.claudeRenewal && typeof metadata.claudeRenewal === 'object') {
-      metadata.claudeRenewal = { ...metadata.claudeRenewal };
-      delete metadata.claudeRenewal.postExpiryGuardUntil;
-    }
+    // Left by versions up to 1.1.32, which renewed sign-ins. Nothing updates it.
+    delete metadata.claudeRenewal;
     return { ...account, metadata };
   }
 
@@ -6406,7 +5790,7 @@ export class ModelDeckService {
 
   // Issue #185: the daemon's runtime self-report for /api/state. A daemon
   // launched from a since-deleted bundle keeps running (the process holds
-  // its text pages) but can never again spawn its own binary — the Claude
+  // its text pages) but can never again spawn its own binary — the Grok
   // usage probe re-exec fails ENOENT while everything else looks healthy.
   // `binaryPresent: false` is the app's cue to re-register the service from
   // its own (installed) bundle. Cheap: one existsSync per state read.
@@ -6705,18 +6089,14 @@ export class ModelDeckService {
   worstCapacity(options = {}) {
     const settings = this.store.getSettings();
     // Issue #264 (bonus fix): mark accounts whose remembered refresh error
-    // says they CANNOT refresh (sign-in required / Keychain denied — the
-    // same patterns accountAuthState keys on) so evaluateWorstCapacity can
-    // keep their frozen rows out of the headline while still counting rows
-    // a live session keeps fresh (statusline captures). Presentation-only:
-    // the remembered error itself is untouched, so signinReason and renewal
-    // candidacy are exactly what they were.
+    // says they CANNOT refresh (sign-in required — the same pattern
+    // accountAuthState keys on) so evaluateWorstCapacity can keep their
+    // frozen rows out of the headline while still counting rows a live
+    // session keeps fresh (statusline captures). Presentation-only: the
+    // remembered error itself is untouched, so signinReason is what it was.
     const accounts = this.store.listAccounts().map((account) => {
       const lastError = this.accountRefreshErrors.get(account.id);
-      const authFlagged = Boolean(lastError && (
-        SIGN_IN_REQUIRED_ERROR_PATTERN.test(lastError.message)
-        || KEYCHAIN_DENIED_ERROR_PATTERN.test(lastError.message)
-      ));
+      const authFlagged = Boolean(lastError && SIGN_IN_REQUIRED_ERROR_PATTERN.test(lastError.message));
       return authFlagged ? { ...account, authFlagged } : account;
     });
     return evaluateWorstCapacity(this.withPoolHubUsage(this.store.latestUsage(), accounts), accounts, {

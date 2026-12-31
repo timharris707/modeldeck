@@ -11,12 +11,10 @@ import { assertGrokProfileHome } from './grok.mjs';
 // docs/research/grok-xai-feasibility-2026-08-17.md §Unknown 1). That is a
 // BILLING/METADATA read, not inference: it sends no prompt and consumes no
 // subscription credits, which is what keeps it inside decision 0032 — the
-// same justification the Claude `oauth/usage` probe and the Codex
-// `account/rateLimits/read` probe stand on.
+// same justification the Codex `account/rateLimits/read` probe stands on.
 //
-// This runs as a SEPARATE PROCESS (mirroring claude-usage-probe.mjs) so the
-// stored Grok token is read, used, and discarded outside the daemon: the
-// daemon only ever sees the parsed percent.
+// This runs as a SEPARATE PROCESS so the stored Grok token is read, used, and
+// discarded outside the daemon: the daemon only ever sees the parsed percent.
 //
 // Read-only, always: this module opens `auth.json` and nothing else, and
 // never writes anywhere under the Grok home.
@@ -183,7 +181,7 @@ export async function main({
   stdout.write(await response.text());
 }
 
-/// The ONE probe CLI error shape (mirrors the #114 rule on the Claude probe):
+/// The ONE probe CLI error shape (the #114 rule):
 /// every failure reaches the parent as `Grok usage probe failed: <reason>`
 /// regardless of launch mode, so the service-layer patterns and humans
 /// reading /api/state always see the same message.

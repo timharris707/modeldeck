@@ -1,7 +1,7 @@
 import Foundation
 
 // Issue #113 — reachable explanations. The deck popover's warning
-// affordances (duplicate-login marker, stale line, keychain notice, the
+// affordances (duplicate-login marker, stale line, the
 // footer's oldest-data line, the slowed-refresh tortoise) explained
 // themselves only via `.help` tooltips, which are unreliable inside an
 // NSPopover/MenuBarExtra window (known AppKit/SwiftUI quirk) — Tim, live on
@@ -17,8 +17,6 @@ public enum DeckWarningTopic: Hashable, Sendable {
     case duplicateToken
     /// The per-card stale age line (issue #89).
     case staleData
-    /// The per-card Keychain recovery notice (issue #98).
-    case keychainAccess
     /// The per-card sign-in notice (issues #114/#118) — both #149 tones
     /// ("Sign in needed" and the calm idle variant) share this one topic:
     /// same affordance, same popover, same one-click action.
@@ -106,12 +104,6 @@ public struct DeckWarningExplanation: Equatable, Sendable {
         DeckWarningExplanation(title: "Stale data", body: staleness.tooltip)
     }
 
-    /// The Keychain recovery notice's explanation (issue #98): the notice
-    /// text as title, the existing recovery tooltip as body.
-    public static func keychain(_ recovery: DeckFreshness.KeychainAccessRecovery) -> DeckWarningExplanation {
-        DeckWarningExplanation(title: recovery.text, body: recovery.tooltip)
-    }
-
     /// The sign-in notice's explanation (issues #114/#118): the notice text
     /// as title, the existing recovery tooltip as body — the same
     /// verbatim-reuse contract as every other builder here. The explanation
@@ -119,33 +111,8 @@ public struct DeckWarningExplanation: Equatable, Sendable {
     /// action, which is presentation (view-side), not copy. Issue #149:
     /// both tones flow through unchanged — the recovery already carries the
     /// tone-honest title and body, so this builder needs no split.
-    /// Issue #176: `renew` (nil for old daemons / Codex / non-idle tones)
-    /// appends the renew-specific lines — the honest cost disclosure when
-    /// the "Renew now" action is offered, the calm authOverride explanation
-    /// when it can't be, and the last attempt's decided outcome. All strings
-    /// come from `AccountRenew`/the daemon verbatim, keeping the
-    /// no-diverging-copy contract.
-    public static func signIn(
-        _ recovery: DeckFreshness.SignInRecovery,
-        renew: AccountRenewPresentation? = nil
-    ) -> DeckWarningExplanation {
-        var body = recovery.tooltip
-        if let renew {
-            switch renew.action {
-            case .renewNow:
-                body += "\n\n\(AccountRenew.disclosure)"
-            case .authOverridden:
-                body += "\n\n\(AccountRenew.authOverrideExplanation)"
-            case nil:
-                // Issue #199: no armed action (e.g. a healed row whose
-                // outcome still lingers) — nothing renew-specific to offer.
-                break
-            }
-            if let outcome = renew.outcomeText ?? renew.errorText {
-                body += "\n\nLast renewal attempt: \(outcome)"
-            }
-        }
-        return DeckWarningExplanation(title: recovery.text, body: body)
+    public static func signIn(_ recovery: DeckFreshness.SignInRecovery) -> DeckWarningExplanation {
+        DeckWarningExplanation(title: recovery.text, body: recovery.tooltip)
     }
 
     /// The slowed-refresh indicator's explanation (issue #90): the notice's
@@ -183,9 +150,7 @@ extension DeckFreshness {
         }
         // Issue #168: one shared classification with the footer line itself
         // — disabled accounts excluded (footer basis, #89), reasons from the
-        // card-state derivations (#98/#114/#149). No keychain-notice
-        // suppression: the footer's job is to name every account whose age
-        // drags the number, whatever the reason.
+        // card-state derivations (#114/#149).
         let breakdown = footerBreakdown(
             state: state, now: now, autoRefreshInterval: autoRefreshInterval
         )
@@ -198,17 +163,9 @@ extension DeckFreshness {
         // Neutral state gets a calm lead (nothing here is lagging — it is
         // paused by design); any unexplained staleness keeps the #113 lead
         // that explains the amber oldest-data number.
-        // Review (PR #169): a Keychain-blocked account is neither idle nor
-        // signed out — when one is present the lead must say so.
-        let hasKeychainBlocked = breakdown.stale.contains { $0.reason == .keychainAccess }
-        let explainedLead = hasKeychainBlocked
-            ? "Live subscriptions are refreshing normally. Idle or signed-out "
-                + "subscriptions pause their usage data until they're next used "
-                + "or signed in; subscriptions waiting on Keychain access resume "
-                + "once it's granted."
-            : "Live subscriptions are refreshing normally. Idle or signed-out "
-                + "subscriptions pause their usage data until they're next used "
-                + "or signed in."
+        let explainedLead = "Live subscriptions are refreshing normally. Idle or signed-out "
+            + "subscriptions pause their usage data until they're next used "
+            + "or signed in."
         let lead = breakdown.allExplained ? explainedLead : agedLead
         let hasWrongLogin = breakdown.stale.contains { $0.reason == .wrongLogin }
         let header = !breakdown.allExplained ? "Waiting on:"
@@ -234,8 +191,6 @@ extension DeckFreshness {
             return "sign in needed"
         case .wrongLogin:
             return "signed in as someone else"
-        case .keychainAccess:
-            return "needs Keychain access"
         case .unexplained(let errorMessage):
             if let errorMessage, !errorMessage.isEmpty {
                 // Issue #185: the helper-missing class renders its short

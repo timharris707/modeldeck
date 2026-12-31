@@ -279,15 +279,14 @@ test('a newer capture supersedes an older probe row', async () => {
   assert.equal(weekly.usedPercent, 55);
 });
 
-// Issue #264 — the presentation/candidacy split. Statusline captures record
-// fresh server-truth for an account whose stored sign-in is still flagged
-// expired. Candidacy: the remembered refresh error MUST survive ingest (it
-// is what keeps signinReason "expired" and renewal firing). Presentation:
-// the same account's frozen rows must not own the worst-capacity headline
-// while stale, and must count again the moment a capture is fresh.
-test('issue #264: ingest keeps renewal candidacy while freshness governs the headline', async () => {
+// Issue #264 — a statusline capture is a fresh number for an account whose last
+// refresh failed. The remembered refresh error MUST survive ingest: the person
+// still has to sign in. The same account's frozen rows must not own the
+// worst-capacity headline while stale, and must count again the moment a
+// capture is fresh.
+test('issue #264: ingest keeps the sign-in state while freshness governs the headline', async () => {
   const { store, service, accountA, accountB, writeCapture } = makeFixture();
-  const idleError = 'stored OAuth credentials have expired; sign in explicitly before refreshing';
+  const idleError = 'This subscription is signed out; sign in explicitly before refreshing';
   service.recordAccountRefreshResults([
     { accountId: accountA.id, ok: false, error: idleError },
     { accountId: accountB.id, ok: false, error: idleError },
@@ -303,13 +302,12 @@ test('issue #264: ingest keeps renewal candidacy while freshness governs the hea
     observedAt: '2026-07-24T06:00:00.000Z', source: 'claude-oauth-api',
   });
 
-  // Candidacy unchanged: ingest never touched the remembered error, so the
-  // account still reads signin-required/expired and renewal stays offered.
+  // Ingest never touched the remembered error, so the account still says
+  // sign in.
   const accounts = await service.accountsWithAuthState();
   const a = accounts.find((account) => account.id === accountA.id);
   assert.equal(a.authState, 'signin-required');
-  assert.equal(a.signinReason, 'expired');
-  assert.equal(a.renew.available, true);
+  assert.equal(a.signinReason, 'missing');
   assert.ok(a.lastRefreshError);
 
   // Presentation: A's FRESH capture rows own the headline (1% left on the
@@ -321,10 +319,6 @@ test('issue #264: ingest keeps renewal candidacy while freshness governs the hea
     worst.excluded.filter((entry) => entry.accountId === accountB.id),
     [{ accountId: accountB.id, scope: '5-hour', reason: 'usage frozen while the account cannot refresh' }],
   );
-
-  // The renewal gate itself still sees "expired" — the exact condition
-  // performClaudeRenewal requires before it will attempt anything.
-  assert.equal(service.signinReason(a, a.authState), 'expired');
 });
 
 test('malformed or absent capture files are silently skipped', async () => {

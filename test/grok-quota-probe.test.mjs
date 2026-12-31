@@ -809,7 +809,7 @@ test('TRIPWIRE grok-counts-as-an-active-session — the pause/cap discipline see
   const store = new Store(':memory:');
   store.saveSettings({ autoRefreshEnabled: false });
   const service = new ModelDeckService(store, {
-    exec: async () => ({ stdout: '/opt/homebrew/bin/grok\n/usr/bin/vim\n/usr/local/bin/codex\n' }),
+    exec: async () => ({ stdout: '  101 /opt/homebrew/bin/grok\n  102 /usr/bin/vim\n  103 /usr/local/bin/codex\n' }),
   });
   t.after(() => { service.stopAutoRefresh(); store.close(); });
   assert.deepEqual((await service.listProviderProcesses()).sort(), ['codex', 'grok']);

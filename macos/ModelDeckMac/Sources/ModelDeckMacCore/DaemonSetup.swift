@@ -461,22 +461,20 @@ public func verifyDaemonAfterReregister(
 
 /// Copy for the calm pre-prompt explainers around the two macOS prompts the
 /// first-run flow triggers. Found in Tim's v0.3 hand test: an unexplained OS
-/// password prompt from a just-installed app reads as a credential grab, and
-/// a dismissed Keychain prompt silently strands the deck on stale data. The
+/// password prompt from a just-installed app reads as a credential grab. The
 /// copy lives in Core so tests can pin the load-bearing guidance ("Always
-/// Allow", "once per subscription", "from macOS, not ModelDeck").
+/// Allow", "from macOS, not ModelDeck").
 public enum SystemPromptCoaching {
     /// Rendered on the first-run consent card (issue #96's card — extended,
     /// not redesigned): frames the Login Items approval before macOS asks.
     public static let loginItemsConsentNote = "macOS will confirm this with its own system prompt, and may ask for your password. That request comes from macOS, not ModelDeck."
 
-    /// Headline + bodies for the Keychain heads-up shown while the service is
-    /// installing/starting — BEFORE its first refresh triggers the per-
-    /// account Keychain prompts.
-    public static let keychainHeadline = "Next: Keychain permission prompts"
+    /// Headline for the Keychain heads-up shown while the service is
+    /// installing/starting, before its one prompt.
+    public static let keychainHeadline = "Next: a Keychain permission prompt"
 
-    /// Issue #588: the FIRST Keychain prompt a fresh install fires — before
-    /// any subscription exists — is the service reading back ModelDeck's own
+    /// Issue #588: the Keychain prompt a fresh install fires — before any
+    /// subscription exists — is the service reading back ModelDeck's own
     /// token (service "modeldeck", account "mutation-token", created by
     /// `install()` moments earlier; read by src/token.mjs at daemon startup
     /// through /usr/bin/security, which isn't on the item's ACL). macOS words
@@ -485,15 +483,7 @@ public enum SystemPromptCoaching {
     /// Tim's ruling (issue #588, 2026-08-26): the prompt may fire, but the
     /// app explains it FIRST — what macOS will say, why, and that Always
     /// Allow is safe. This body quotes the prompt so users can match it.
-    public static let serviceTokenBody = "First, right as the service starts, macOS will say “security” wants to use confidential information stored in “modeldeck” — that item is ModelDeck's own service key, a random token this app just created so only ModelDeck can change its local service. It is not your Claude or Codex sign-in, and it never leaves this Mac. Click Always Allow (macOS may ask for your Mac login password once)."
-
-    public static let keychainBody = "Then, as each Claude subscription first refreshes, macOS will ask permission for the service to read that subscription's sign-in from your Keychain — one prompt per subscription, from macOS itself. Choose Always Allow (it may ask for your password once per subscription); plain Allow asks again on every refresh. Properly signed app updates won't re-prompt."
-
-    /// The coaching paragraphs in the order the prompts actually fire: the
-    /// service-token prompt comes first (daemon startup), the per-
-    /// subscription prompts only after an account exists. The card renders
-    /// this array verbatim, so tests pinning its order pin the UI's order.
-    public static let keychainBodiesInPromptOrder = [serviceTokenBody, keychainBody]
+    public static let serviceTokenBody = "Right as the service starts, macOS will say “security” wants to use confidential information stored in “modeldeck” — that item is ModelDeck's own service key, a random token this app just created so only ModelDeck can change its local service. It is not your Claude or Codex sign-in, and it never leaves this Mac. Click Always Allow (macOS may ask for your Mac login password once)."
 }
 
 // MARK: - Model
@@ -608,10 +598,9 @@ public final class DaemonSetupModel: ObservableObject {
         didReregisterForUpdate = false
     }
     /// Issue #98: true from the moment the user consents to an install (or
-    /// legacy takeover) this session — the fresh registration means the
-    /// daemon is NOT yet in the Claude credential items' ACLs, so its first
-    /// refresh will trigger one macOS Keychain prompt per account. The card
-    /// shows `SystemPromptCoaching.keychain*` while this is set. Never set
+    /// legacy takeover) this session — the service's first start reads its
+    /// own key, which makes macOS ask once. The card shows the
+    /// `SystemPromptCoaching` heads-up while this is set. Never set
     /// by the drift re-register (a same-signature update keeps its ACL
     /// entries) or by plain launch evaluation.
     @Published public private(set) var keychainPromptCoachingActive = false
@@ -872,10 +861,9 @@ public final class DaemonSetupModel: ObservableObject {
             return
         }
         phase = .installing
-        // Issue #98: from here on, the daemon's first refresh will hit the
-        // per-account Keychain prompts — keep the coaching visible through
-        // installing/approval/starting so the user knows what to click
-        // before macOS asks.
+        // Issue #98: the daemon's first start will hit the Keychain prompt —
+        // keep the coaching visible through installing/approval/starting so
+        // the user knows what to click before macOS asks.
         keychainPromptCoachingActive = true
         // Keychain token before first daemon start, so the daemon's startup
         // token resolution lands on source "keychain", never "ephemeral".

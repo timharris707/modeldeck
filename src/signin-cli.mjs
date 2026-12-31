@@ -67,6 +67,24 @@ export async function addAccount(provider, label, { daemonUrl, token, manage = f
   return 0;
 }
 
+/// `modeldeck refresh` through the running daemon: it knows when it last asked,
+/// and a second process beside it could start two Claude Codes in one folder.
+/// Null when no daemon runs.
+export async function refresh({ daemonUrl, token, fetchImpl = fetch }) {
+  let response;
+  try {
+    response = await fetchImpl(new URL('/api/refresh', daemonUrl), {
+      method: 'POST', redirect: 'error', headers: mutationHeaders(token, daemonUrl), body: '{}',
+    });
+  } catch (error) {
+    if (error.cause?.code === 'ECONNREFUSED') return null;
+    throw error;
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`POST /api/refresh: ${data.error || response.status}`);
+  return data;
+}
+
 export async function signin(ref, {
   daemonUrl, token, fetchImpl = fetch, run, out = console.log,
 }) {

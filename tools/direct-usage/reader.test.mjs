@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { withDirect } from '../phone-deck/server.mjs';
+import { withDirect, buildDeck } from '../phone-deck/server.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -58,7 +58,14 @@ function fixture() {
     cacheFile: path.join(home, '.cache', 'modeldeck', 'direct-usage', 'state.json'),
   };
   const log = (name, lines) => fs.appendFileSync(path.join(paths.t3Logs, name), `${lines.join('\n')}\n`);
-  return { home, paths, log };
+  // Claude Code's own last answer, in the folder's .claude.json (2026-12-31).
+  const save = (name, fetchedAt, utilization, extra = {}) => {
+    const file = path.join(accountsDir, name, '.claude.json');
+    const own = JSON.parse(fs.readFileSync(file, 'utf8'));
+    own.cachedUsageUtilization = { accountUuid: own.oauthAccount.accountUuid, fetchedAtMs: Date.parse(fetchedAt), utilization, ...extra };
+    fs.writeFileSync(file, JSON.stringify(own));
+  };
+  return { home, paths, log, save };
 }
 
 test('folders expose only the account uuid and plan, never the email or other settings', () => {
@@ -327,6 +334,147 @@ test('TRIPWIRE fable-week-from-t3: the second weekly window becomes the Fable we
   ]);
   const deck = withDirect({ accounts: [], usage: [] }, out);
   assert.deepEqual(deck.usage.map((u) => [u.scope, u.detail]), [['weekly', {}], ['Fable weekly', { unconfirmed: true }]]);
+});
+
+// ---------- Claude Code's own last answer (.claude.json) ----------
+
+const WEEK = '2026-11-25T08:00:00.000Z';
+const week = (percent, resetsAt = WEEK) => ({ seven_day: { utilization: percent, resets_at: resetsAt } });
+const fableWeek = (percent, extra = {}) => ({ kind: 'weekly_scoped', group: 'weekly', percent, resets_at: WEEK, scope: { model: { id: null, display_name: 'Fable' } }, ...extra });
+const brief = (out) => out.readings.map((r) => [r.folder, r.scope, r.usedPercent]);
+const cardOf = (out, now) => buildDeck({ Studio: {
+  name: 'Studio', listed: true, ok: true, stateAt: now, directOk: true, direct: out, state: withDirect({ accounts: [], usage: [] }, out), forecast: null,
+} }, now).accounts[0];
+
+test('TRIPWIRE saved-answer-becomes-rows: Claude Code\'s own last answer gives the 5-hour, weekly and named model weeks; nothing else of its file leaves', () => {
+  const { home, paths, save } = fixture();
+  save('alpha', '2026-11-19T18:58:00.000Z', {
+    five_hour: { utilization: 3, resets_at: '2026-11-19T22:00:00+00:00' }, ...week(28.999999999999996, '2026-11-25T08:00:00+00:00'),
+    seven_day_opus: { utilization: 55, resets_at: WEEK }, extra_usage: { utilization: 12, used_credits: 900 },
+    limits: [{ kind: 'weekly_all', percent: 29, resets_at: WEEK, scope: null }, fableWeek(0), { kind: 'session', percent: 3, resets_at: WEEK }],
+  }, { note: 'not-for-output' });
+  const out = collect({ paths, now: NOW });
+  const row = { folder: 'alpha', accountUuid: 'uuid-alpha', organizationUuid: null, entry: null, source: 'claude-code', status: null, observedAt: '2026-11-19T18:58:00.000Z' };
+  assert.deepEqual(out.readings, [
+    { ...row, scope: '5-hour', usedPercent: 3, resetsAt: '2026-11-19T22:00:00.000Z' },
+    { ...row, scope: 'weekly', usedPercent: 29, resetsAt: WEEK },
+    { ...row, scope: 'Fable weekly', usedPercent: 0, resetsAt: WEEK },
+  ]);
+  assert.deepEqual(cardOf(out, NOW).windows.map((w) => [w.title, w.remaining, w.unconfirmed ?? false, w.source]), [
+    ['5-hour limit', 97, false, 'Studio · Claude Code'], ['Weekly · all models', 71, false, 'Studio · Claude Code'], ['Weekly · Fable', 100, false, 'Studio · Claude Code'],
+  ]);
+  // Piped as over SSH.
+  save('alpha', new Date().toISOString(), week(12));
+  const run = spawnSync(process.execPath, ['--input-type=module'], {
+    input: fs.readFileSync(READER), env: { PATH: process.env.PATH, HOME: home, MD_DIRECT_READER_MAIN: '1' }, encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(brief(JSON.parse(run.stdout)), [['alpha', 'weekly', 12]]);
+  for (const text of [JSON.stringify(out), run.stdout, run.stderr, fs.readFileSync(paths.cacheFile, 'utf8')]) assert.doesNotMatch(text, /@|not-for-output/);
+});
+
+test('a saved answer that is not as expected gives no rows and no error', () => {
+  const at = '2026-11-19T18:58:00.000Z';
+  const rows = (utilization, extra, when = at) => {
+    const { paths, save } = fixture();
+    save('alpha', when, utilization, extra);
+    return brief(collect({ paths, now: NOW }));
+  };
+  const five = [['alpha', 'weekly', 5]];
+  assert.deepEqual(rows(week(5)), five);
+  assert.deepEqual(rows(week(5), {}, new Date(NOW + 6 * 60_000).toISOString()), [], 'a time ahead of the clock');
+  assert.deepEqual(rows(week(5), {}, new Date(NOW + 4 * 60_000).toISOString()), five, 'clocks differ a little');
+  for (const extra of [{ fetchedAtMs: null }, { fetchedAtMs: at }, { fetchedAtMs: -1 }, { fetchedAtMs: 1e300 }, { fetchedAtMs: undefined }]) assert.deepEqual(rows(week(5), extra), [], JSON.stringify(extra));
+  for (const utilization of [null, 'x', {}, [], { seven_day: null, five_hour: 7, limits: {} }, week('5'), week(-1),
+    { limits: [null, 7, {}, fableWeek('5'), fableWeek(5, { scope: null }), fableWeek(5, { scope: { model: { display_name: ' ' } } }), fableWeek(5, { kind: 'weekly_new' })] },
+  ]) assert.deepEqual(rows(utilization), [], JSON.stringify(utilization));
+  assert.deepEqual(rows({ ...week(104, 'later'), limits: 'x' }), [['alpha', 'weekly', 100]]);
+  // One odd file or reset does not cost the others.
+  const { paths, save } = fixture();
+  save('beta', at, week(8, 'later'));
+  fs.writeFileSync(path.join(paths.accountsDir, 'alpha', '.claude.json'), 'null');
+  assert.deepEqual(collect({ paths, now: NOW }).readings.map((r) => [r.folder, r.usedPercent, r.resetsAt]), [['beta', 8, null]]);
+});
+
+// The answer stays in the file when someone else signs in to the folder.
+test('TRIPWIRE saved-answer-keeps-its-account: an answer from before the folder changed account is never the new account\'s', () => {
+  for (const [name, before, after] of [
+    ['another account', { accountUuid: 'uuid-a' }, { accountUuid: 'uuid-b' }],
+    ['the Team seat of the same login', { accountUuid: 'uuid-a', organizationUuid: 'org-1' }, { accountUuid: 'uuid-a', organizationUuid: 'org-2', organizationType: 'claude_team' }],
+  ]) {
+    const { paths, save } = fixture();
+    const file = path.join(paths.accountsDir, 'alpha', '.claude.json');
+    const at = (minutes) => new Date(NOW + minutes * 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ oauthAccount: before }));
+    save('alpha', at(-2), week(40));
+    assert.deepEqual(brief(collect({ paths, now: NOW })), [['alpha', 'weekly', 40]], name);
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), oauthAccount: after }));
+    assert.deepEqual(brief(collect({ paths, now: NOW + 60_000 })), [], name);
+    assert.deepEqual(brief(collect({ paths, now: NOW + 120_000 })), [], `${name}, on the next run too`);
+    save('alpha', at(5), week(7));
+    assert.deepEqual(brief(collect({ paths, now: NOW + 6 * 60_000 })), [['alpha', 'weekly', 7]], name);
+  }
+});
+
+test('TRIPWIRE saved-answer-fable-confirmed: the named Fable week beats the log\'s unconfirmed one, also when a newer line arrives', () => {
+  const { paths, log, save } = fixture();
+  const line = (at, fable) => log('events.f.log', [t3Line(at, 'claude-alpha', rateEvent(0.21, { unifiedWindows: {
+    seven_day: { utilization: 0.21, resetsAt: 1795593600 }, seven_day_overage_included: { utilization: fable, resetsAt: 1795593600 },
+  } }))]);
+  const fable = (now) => {
+    const w = cardOf(collect({ paths, now }), now).windows.find((x) => x.title === 'Weekly · Fable');
+    return [w.remaining, w.unconfirmed ?? false];
+  };
+  line('2026-11-19T18:50:00.000Z', 0.30);
+  assert.deepEqual(fable(NOW), [70, true], 'the log alone');
+  save('alpha', '2026-11-19T18:40:00.000Z', { ...week(21), limits: [fableWeek(29)] });
+  assert.deepEqual(fable(NOW), [71, false], 'an answer ten minutes older than the line');
+  line('2026-11-19T19:30:00.000Z', 0.33);
+  assert.deepEqual(fable(NOW + 3_600_000), [71, false], 'a newer line');
+  // No new answer for over 6 hours: the log's number is back, with its mark.
+  line('2026-11-20T01:00:00.000Z', 0.40);
+  assert.deepEqual(fable(NOW + 7 * 3_600_000), [60, true]);
+});
+
+test('TRIPWIRE saved-answer-history: repeated answers about an idle account keep the first reading of a percent and the newest', () => {
+  const { paths, save } = fixture();
+  let now = NOW;
+  for (let i = 0; i < 50; i++) {
+    now = NOW + i * 5 * 60_000;
+    // The same window's reset, a moment to either side.
+    save('alpha', new Date(now).toISOString(), { ...week(20, i % 2 ? WEEK : '2026-11-25T07:59:59.600Z'), limits: [fableWeek(4)] });
+    collect({ paths, now });
+  }
+  const out = collect({ paths, now });
+  assert.deepEqual(out.readings.map((r) => [r.scope, r.usedPercent, r.observedAt]), [NOW, now].flatMap((at) => [
+    ['weekly', 20, new Date(at).toISOString()], ['Fable weekly', 4, new Date(at).toISOString()],
+  ]));
+  assert.equal(JSON.parse(fs.readFileSync(paths.cacheFile, 'utf8')).readings.length, 4);
+  assert.equal(cardOf(out, now).newestObservedAt, new Date(now).toISOString(), 'the card is as old as the newest answer');
+  // A changed percent is a new point, and an older answer never moves it back.
+  save('alpha', new Date(now + 60_000).toISOString(), week(21));
+  collect({ paths, now: now + 60_000 });
+  save('alpha', new Date(now - 60_000).toISOString(), week(20));
+  const last = collect({ paths, now: now + 120_000 }).readings.filter((r) => r.scope === 'weekly');
+  assert.deepEqual(last.map((r) => [r.usedPercent, r.observedAt]), [
+    [20, new Date(NOW).toISOString()], [20, new Date(now).toISOString()], [21, new Date(now + 60_000).toISOString()],
+  ]);
+  assert.deepEqual(cardOf(collect({ paths, now: now + 120_000 }), now + 120_000).history.points.map(([, left]) => left), [80, 80, 79, 79]);
+});
+
+test('TRIPWIRE saved-answer-history-keeps-the-jump: idle hours after heavy use are a flat line, not a slope', () => {
+  const { paths, save } = fixture();
+  const HOUR = 3_600_000;
+  let out;
+  let now;
+  for (let hour = 0; hour <= 34; hour++) {
+    now = NOW + hour * HOUR;
+    save('alpha', new Date(now).toISOString(), week(hour < 10 ? 20 : 45));
+    out = collect({ paths, now });
+  }
+  const points = cardOf(out, now).history.points.map(([at, left]) => [Math.round((Date.parse(at) - NOW) / HOUR), left]);
+  assert.deepEqual(points.filter(([hour]) => hour < 34), [[0, 80], [9, 80], [10, 55]]);
+  assert.ok(points.filter(([hour]) => hour >= 34).every(([, left]) => left === 55));
 });
 
 // ---------- #871: Codex's own session files ----------

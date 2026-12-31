@@ -1,5 +1,10 @@
 # Issue #264 — presentation vs. renewal candidacy split
 
+History in part since 1.1.33: ModelDeck renews no sign-in
+([decision 0049](decisions/0049-claude-code-answers-for-its-own-usage.md)), so
+renewal candidates and "Live — renews automatically" are gone. The rules about the
+age of the data (parts 2 and 3) stand.
+
 Design note written BEFORE code, as #264 mandates. The naive fix (clearing the
 remembered refresh error when a statusline capture lands) is rejected: that
 error is the single input `signinReason` derives from, and

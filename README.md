@@ -10,8 +10,8 @@ reset countdowns, and optional account switching.
 
 **Local-first. No cloud backend. No telemetry.** You sign in with each
 provider's own program, on that provider's own page. To show your Claude usage,
-ModelDeck opens the sign-in Claude Code saved on your Mac and asks Anthropic for
-the percentages. It sends that sign-in to nobody else and keeps no copy of it.
+ModelDeck asks the Claude Code on your Mac, which uses its own sign-in. ModelDeck
+does not open that sign-in.
 [Privacy](#privacy-local-first-by-design) says exactly what is read and when.
 The only secret the app creates is the token that guards its own local API, kept
 in your Keychain. The only optional outbound calls of
@@ -56,7 +56,7 @@ ModelDeck puts all of it in your menu bar:
 - **Get warned before you hit the wall.** The menu bar icon shows a gold
   percentage when any account drops below your threshold, red when critical,
   and a macOS notification fires exactly once at the crossing — no nagging.
-- **Account switching is offered when you add a second login** — with one login per provider, ModelDeck never touches that provider’s home folder.
+- **Account switching is offered when you add a second login** — with one login per provider, ModelDeck does not move or replace that provider’s home folder.
 
 ## Features
 
@@ -114,18 +114,21 @@ This is the point of the tool, so it's worth being explicit:
 | Cloud services | **None.** No backend, no sync, no accounts. |
 | Telemetry | **None.** Nothing is phoned home, ever. |
 | Provider sign-ins | You sign in through the provider's own browser flow. A profile's sign-in stays in its folder or the Keychain, where the provider's program put it. |
-| When ModelDeck uses a sign-in | **Claude usage:** at each refresh the daemon opens the saved Claude sign-in (a file or a Keychain item), sends it to Anthropic to ask for the percentages, and keeps no copy. It asks an address Anthropic does not document, and it identifies itself as Claude Code. **Codex usage:** the official `codex app-server` answers with its own sign-in; ModelDeck reads only the plan name and the account id from Codex's sign-in file. **Grok usage:** read the same way as Claude's and sent only to Grok. **Automatic renewal:** when an idle Claude sign-in has expired, ModelDeck runs Anthropic's own `claude` with a one-word prompt, at most 6 times a day per subscription. That uses a little of your allowance. It is on by default; turn it off in Settings. |
+| Claude usage | On its schedule (at most every 5 minutes) and when you press Refresh, ModelDeck starts your own Claude Code for a moment and asks it for the numbers. Claude Code uses its own sign-in, and may renew it while answering. It also saves small files of its own then, such as `.claude.json` and a backup of it. ModelDeck sends no prompt, uses none of your plan's allowance, and does not open the saved sign-in: it only asks macOS whether one exists. Anthropic calls this request experimental. If it changes, cards keep their last number and show its age until ModelDeck is updated ([why this way](docs/decisions/0049-claude-code-answers-for-its-own-usage.md)). |
+| Codex usage | The official `codex app-server` answers with its own sign-in. ModelDeck reads only the plan name and the account id from Codex's sign-in file. |
+| Grok usage | At each refresh ModelDeck opens the sign-in file Grok's program saved, sends that sign-in only to Grok to ask for your usage, and keeps no copy. |
 | When a sign-in is copied | Only on your Mac, when you bring an existing Claude folder into ModelDeck: the copy can include a saved sign-in file. The one-time Codex profile directory migration moves existing homes into ModelDeck's data directory; when the two are on different volumes it copies and retains an owner-only recovery backup there, and on the same volume it renames in place with no backup. |
 | Claude and proxies | Claude connects straight to Anthropic. ModelDeck does not put a Claude subscription behind a proxy ([why](docs/decisions/0047-claude-connects-directly.md)), and has no proxy of its own ([why](docs/decisions/0048-no-built-in-proxy.md)). |
 | If you used ModelDeck's proxy | Versions after 1.1.31 don't have it. Its folder, with its own sign-in files, stays on your Mac until you delete it ([After the proxy](docs/after-the-proxy.md)). |
 | ModelDeck's own secrets | One random token in your Keychain that authorizes the app to the daemon's localhost API. It holds no provider data. Older versions could also create keys for a proxy; [After the proxy](docs/after-the-proxy.md) shows how to remove them. |
-| Network | Daemon binds to `127.0.0.1` only. A sign-in is sent only to the provider it belongs to. Other calls: the npm registry, for the latest Claude Code and Codex versions, and this repository's releases if update checks are on. |
+| Network | Daemon binds to `127.0.0.1` only. Claude Code and Codex ask their own providers for your usage. The only sign-in ModelDeck sends itself is Grok's, and only to Grok. Other calls: the npm registry, for the latest Claude Code and Codex versions, and this repository's releases if update checks are on. |
 | Removal | Removing an account deletes only ModelDeck's reference. If ModelDeck kept a copy of that profile's old settings, it stays in `claude-settings-before-direct` in ModelDeck's data folder until you delete it. Deleting ModelDeck's data directory also deletes its managed Codex profiles and migration backups; Keychain entries remain. Custom profile-directory overrides must be removed separately. |
 
 ## Install
 
 **Requirements:** macOS 14+ and the Claude Code and/or Codex CLIs you want
-to track. (Node.js is only needed if you build from source.)
+to track. Claude usage needs Claude Code 2.1.352 or newer. (Node.js is only
+needed if you build from source.)
 
 **1. Download the app**
 
@@ -222,12 +225,12 @@ flowchart LR
   daemon does. Its one remaining page is the read-only usage dashboard at
   `/dashboard`, served on the same loopback listener behind the
   `usageAnalyticsEnabled` setting and opened from the app.
-- **Usage reads** go through each provider's own channel: Codex via the
-  official `codex app-server` stdio protocol, Claude via Anthropic's native
-  usage endpoint with the sign-in already stored in that profile. ModelDeck
-  opens that sign-in, sends it to Anthropic only, and keeps no copy. It never
-  signs in for you and never renews a token itself: automatic renewal runs
-  Anthropic's own `claude`, which does the renewing.
+- **Usage reads** go through each provider's own program: Codex via the
+  official `codex app-server` stdio protocol, Claude by asking your own Claude
+  Code for the numbers behind its `/usage` screen. No prompt is sent. ModelDeck
+  never signs in for you and never renews a sign-in; Claude Code renews its own.
+  Grok is the exception: ModelDeck reads its usage with the sign-in Grok's
+  program saved.
 
 ## Development
 

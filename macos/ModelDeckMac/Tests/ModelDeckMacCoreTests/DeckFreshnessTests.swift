@@ -218,8 +218,8 @@ struct FooterStatusTests {
 
 // Tim's decision (issue #168, 2026-07-24): the footer's amber alarm fires
 // ONLY for unexplained staleness. When every stale enabled account's age is
-// explained by its card state (idle-decay #149, signed-out #114/#164,
-// Keychain-blocked #98), the footer renders a neutral one-line summary —
+// explained by its card state (idle-decay #149, signed-out #114/#164), the
+// footer renders a neutral one-line summary —
 // "Oldest data 1 day ago" surviving Refresh on an idle deck read as a
 // contradiction, not information.
 @Suite("Explained staleness footer (issue #168)")
@@ -316,22 +316,6 @@ struct ExplainedStalenessFooterTests {
         #expect(model.footerStatus(now: now)?.text == "2 idle")
     }
 
-    @Test func keychainDeniedCountsAsExplained() {
-        // The #98 notice is a card-level state that accounts for the age —
-        // by Tim's rule ("old WITHOUT a card-level state that accounts for
-        // it") it never ambers the footer.
-        let model = model()
-        var denied = DeckAccount(id: "k", provider: "claude", label: "Client")
-        denied.authState = "keychain-denied"
-        model.apply(deckState: DeckState(
-            accounts: [live("l", label: "Studio"), denied],
-            usage: [snapshot("l", secondsAgo: 60), snapshot("k", secondsAgo: 57_600)]
-        ))
-        let status = model.footerStatus(now: now)
-        #expect(status?.text == "Live subscriptions current · 1 needs Keychain access")
-        #expect(status?.isStale == false)
-    }
-
     @Test func oneUnexplainedStaleAccountKeepsTheAmberLine() {
         // Mixed case: the idle accounts stay explained, but one enabled
         // account is silently old (authState "ok", no notice) — the #89
@@ -391,10 +375,8 @@ struct ExplainedStalenessFooterTests {
             == "Age of the oldest subscription's newest provider-reported usage")
         #expect(MenuBarStatusModel.FooterStatus.staleTooltip
             == "Usage data is older than expected — Refresh forces a fresh provider poll.")
-        // Deliberate pin update (PR #169 review): the tooltip must not
-        // misdescribe Keychain-blocked accounts as idle or signed out.
         #expect(MenuBarStatusModel.FooterStatus.explainedTooltip
-            == "Idle, signed-out, or Keychain-blocked subscriptions pause their usage data; live subscriptions are up to date. Click for details.")
+            == "Idle or signed-out subscriptions pause their usage data; live subscriptions are up to date. Click for details.")
     }
 }
 
@@ -592,87 +574,6 @@ struct AccountRefreshErrorDecodeTests {
     }
 }
 
-// MARK: - Keychain access recovery (issue #98)
-
-@Suite("Keychain access recovery (issue #98)")
-struct KeychainAccessRecoveryTests {
-    private let now = Date(timeIntervalSince1970: 1_800_000_000)
-
-    private func row(authState: String?, observedSecondsAgo: TimeInterval? = nil) -> DeckAccountRow {
-        DeckAccountRow(
-            account: DeckAccount(
-                id: "acct-1", provider: "claude", label: "Studio",
-                authState: authState,
-                lastRefreshError: AccountRefreshError(
-                    message: "Claude usage refresh failed: Claude usage probe failed: macOS Keychain blocked ModelDeck's background service from reading this account's stored sign-in (a dismissed permission prompt does this); click Refresh and choose Always Allow when macOS asks again",
-                    at: "2026-07-21T09:00:00.000Z"
-                )
-            ),
-            provider: .claude,
-            windows: [],
-            isActive: false,
-            newestObservedAt: observedSecondsAgo.map { now.addingTimeInterval(-$0) }
-        )
-    }
-
-    @Test func deniedAccountGetsTheRecoveryNotice() {
-        let recovery = row(authState: "keychain-denied").keychainRecovery
-        #expect(recovery?.text == "ModelDeck needs Keychain access")
-        #expect(recovery?.tooltip.contains("Refresh") == true)
-        #expect(recovery?.tooltip.contains("Always Allow") == true)
-        #expect(recovery?.tooltip.contains("one prompt per subscription") == true)
-        #expect(recovery?.accessibilityLabel.contains("ModelDeck needs Keychain access") == true)
-        #expect(recovery?.accessibilityLabel.contains("Always Allow") == true)
-    }
-
-    @Test func stateMatchIsCaseInsensitive() {
-        #expect(row(authState: "Keychain-Denied").keychainRecovery != nil)
-    }
-
-    @Test func otherStatesNeverShowRecovery() {
-        for state: String? in [nil, "ok", "signin-required", "unknown", "duplicate-token"] {
-            #expect(row(authState: state).keychainRecovery == nil)
-        }
-    }
-
-    @Test func recoveryOutranksTheBareStaleLine() {
-        // 16 hr old data on a 300 s cadence would normally earn the #89
-        // stale marker — the actionable recovery notice replaces it (one
-        // notice per card; the denial is WHY the data is aging).
-        let denied = row(authState: "keychain-denied", observedSecondsAgo: 57_600)
-        #expect(denied.keychainRecovery != nil)
-        #expect(denied.staleness(now: now, autoRefreshInterval: 300) == nil)
-
-        // Without the denial the same age still gets the stale marker.
-        let justStale = row(authState: "ok", observedSecondsAgo: 57_600)
-        #expect(justStale.keychainRecovery == nil)
-        #expect(justStale.staleness(now: now, autoRefreshInterval: 300) != nil)
-    }
-
-    @Test func deniedDecodesFromStateAndKeepsAnHonestChip() throws {
-        let wrapped = #"""
-        {"accounts": [{"id": "a1", "provider": "claude", "label": "Work", "enabled": true, "isDefault": false,
-         "authState": "keychain-denied",
-         "lastRefreshError": {"message": "Claude usage refresh failed: Claude usage probe failed: macOS Keychain blocked ModelDeck's background service from reading this account's stored sign-in (a dismissed permission prompt does this); click Refresh and choose Always Allow when macOS asks again",
-                              "at": "2026-07-21T09:00:00.000Z"}}], "usage": []}
-        """#
-        let account = try JSONDecoder().decode(DeckState.self, from: Data(wrapped.utf8)).accounts[0]
-        #expect(account.keychainAccessDenied)
-        // NEVER "Sign in again" — the account IS signed in; macOS refused
-        // the daemon's read. The chip stays Unknown and its tooltip carries
-        // the honest refresh error.
-        #expect(account.healthChip == .unknown)
-        #expect(account.lastRefreshError?.message?.contains("Always Allow") == true)
-    }
-
-    @Test func olderDaemonsNeverTriggerFalseRecovery() {
-        // A pre-#98 daemon omits authState or sends known states only.
-        let account = DeckAccount(id: "a", provider: "claude", label: "Work")
-        #expect(!account.keychainAccessDenied)
-        #expect(DeckFreshness.keychainRecovery(for: account) == nil)
-    }
-}
-
 // MARK: - Sign-in recovery (issue #114)
 
 @Suite("Sign-in recovery (issue #114)")
@@ -715,18 +616,13 @@ struct SignInRecoveryTests {
         #expect(recovery?.accessibilityLabel.contains("Sign in needed") == true)
     }
 
-    @Test func claudeRowExplainsTheActiveOnlyRenewal() {
-        // Issue #114 root cause: Claude Code ≥ 2.1.216 renews only the
-        // ACTIVE account's stored sign-in, so non-active accounts expire
-        // within hours. The card must say WHY, not just "sign in".
-        let recovery = row(authState: "signin-required").signInRecovery
-        #expect(recovery?.tooltip.contains("only the active subscription's sign-in") == true)
-    }
-
-    @Test func codexRowOmitsTheClaudeDetail() {
-        let recovery = row(authState: "signin-required", provider: "codex").signInRecovery
-        #expect(recovery != nil)
-        #expect(recovery?.tooltip.contains("active subscription's sign-in") == false)
+    /// Claude Code renews its own sign-in while it answers, so a Claude card
+    /// says nothing about only the active one staying fresh.
+    @Test func everyProviderGetsTheSameSentence() {
+        let claude = row(authState: "signin-required", errorMessage: nil).signInRecovery
+        #expect(claude?.tooltip == "This subscription's stored sign-in is missing or has expired, so ModelDeck can't "
+            + "refresh its usage. Sign in again from Settings → Subscriptions.")
+        #expect(row(authState: "signin-required", provider: "codex", errorMessage: nil).signInRecovery == claude)
     }
 
     @Test func daemonErrorMessageRidesAlongInTheTooltip() {
@@ -742,20 +638,9 @@ struct SignInRecoveryTests {
     }
 
     @Test func otherStatesNeverShowRecovery() {
-        for state: String? in [nil, "ok", "keychain-denied", "unknown", "duplicate-token"] {
+        for state: String? in [nil, "ok", "unknown", "duplicate-token"] {
             #expect(row(authState: state).signInRecovery == nil)
         }
-    }
-
-    @Test func noticesAreMutuallyExclusive() {
-        // authState is single-valued: a keychain-denied row keeps #98's
-        // notice and never also renders "Sign in needed", and vice versa.
-        let denied = row(authState: "keychain-denied")
-        #expect(denied.keychainRecovery != nil)
-        #expect(denied.signInRecovery == nil)
-        let signin = row(authState: "signin-required")
-        #expect(signin.signInRecovery != nil)
-        #expect(signin.keychainRecovery == nil)
     }
 
     @Test func recoveryOutranksTheBareStaleLine() {
@@ -774,8 +659,7 @@ struct SignInRecoveryTests {
     }
 
     @Test func olderDaemonsNeverTriggerFalseRecovery() {
-        // A daemon that omits authState maps to the Unknown chip — no
-        // notice, exactly like #98's leniency rule.
+        // A daemon that omits authState maps to the Unknown chip — no notice.
         let account = DeckAccount(id: "a", provider: "claude", label: "Work")
         #expect(DeckFreshness.signInRecovery(for: account) == nil)
     }
@@ -796,9 +680,7 @@ struct SignInRecoveryTests {
         #expect(recovery?.text == "Idle — renews on next use")
         // The calm lead: paused data, automatic renewal on next use.
         #expect(recovery?.tooltip.contains("renews the sign-in automatically") == true)
-        // The full #114 structural story stays in the explanation…
-        #expect(recovery?.tooltip.contains("only the active subscription's sign-in") == true)
-        // …and so does the #118 one-click path pointer.
+        // So does the #118 one-click path pointer.
         #expect(recovery?.tooltip.contains("Settings → Subscriptions") == true)
         #expect(recovery?.accessibilityLabel.contains("Idle — renews on next use") == true)
     }
@@ -845,14 +727,6 @@ struct SignInRecoveryTests {
         #expect(recovery?.tone == .idle)
     }
 
-    @Test func codexIdleOmitsTheClaudeDetail() {
-        let recovery = row(
-            authState: "signin-required", provider: "codex", signinReason: "expired"
-        ).signInRecovery
-        #expect(recovery?.tone == .idle)
-        #expect(recovery?.tooltip.contains("active subscription's sign-in") == false)
-    }
-
     @Test func idleNoticeKeepsTheSameSingleNoticeFootprint() {
         // Tim directive (issue #149 comment): the calm tone occupies the
         // SAME slot as the alarm — one notice per card, so the bare stale
@@ -864,7 +738,6 @@ struct SignInRecoveryTests {
         )
         #expect(idle.signInRecovery != nil)
         #expect(idle.staleness(now: now, autoRefreshInterval: 1_800) == nil)
-        #expect(idle.keychainRecovery == nil)
     }
 
     // MARK: Provider-invalidated token (issue #164)

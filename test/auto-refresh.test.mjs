@@ -593,12 +593,22 @@ test('default process lister filters current-user ps output to exact provider na
   const service = new ModelDeckService(store, {
     exec: async (...args) => {
       calls.push(args);
-      return { stdout: '/opt/bin/claude\nclaude-helper\ncodex\nnode\n' };
+      return { stdout: '  101 /opt/bin/claude\n  102 claude-helper\n  103 codex\n  104 node\n' };
     },
   });
   try {
     assert.deepEqual(await service.listProviderProcesses(), ['claude', 'codex']);
     assert.equal(calls[0][0], '/bin/ps');
     assert.ok(calls[0][1].includes('-U'));
+    // TRIPWIRE an-ask-is-not-a-session: a Claude Code that ModelDeck started
+    // itself must not pause refreshes or lower the parallel-session cap. Also
+    // not one that started or ended while the list was being made.
+    service.claudeAskPids.add(101);
+    service.exec = async () => {
+      service.claudeAskPids.delete(101);
+      service.claudeAskPids.add(105);
+      return { stdout: '101 claude\n103 codex\n105 claude\n' };
+    };
+    assert.deepEqual(await service.listProviderProcesses(), ['codex']);
   } finally { service.stopAutoRefresh(); store.close(); }
 });

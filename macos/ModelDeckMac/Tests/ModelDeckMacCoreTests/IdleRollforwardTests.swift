@@ -309,7 +309,7 @@ struct IdleRollforwardIsolationTests {
     }
 
     // #168 footer: the breakdown classifies the account exactly as before
-    // (unexplained staleness here — no signin/keychain state in fixture).
+    // (unexplained staleness here — no sign-in state in fixture).
     @Test func footerBreakdownIsUnchanged() {
         let breakdown = DeckFreshness.footerBreakdown(
             state: idleState(),
@@ -326,7 +326,6 @@ struct IdleRollforwardIsolationTests {
     @Test func idleSplitNeverTriggersFromARolledWindow() {
         let rows = DeckBuilder.rows(state: idleState(), now: now)
         #expect(rows.first?.signInRecovery == nil)
-        #expect(rows.first?.keychainRecovery == nil)
     }
 
     // Regression (#65/#108 weeklyResetFingerprint protection): building

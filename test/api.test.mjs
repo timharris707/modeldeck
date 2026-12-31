@@ -323,12 +323,6 @@ for (const suffix of [false, true]) {
   });
 }
 
-function claudeSnapshotsExpiringAt(expiresAt) {
-  const snapshots = [{ scope: 'Fable weekly', usedPercent: 20, source: 'fixture' }];
-  Object.defineProperty(snapshots, 'expiresAt', { value: expiresAt, enumerable: false });
-  return snapshots;
-}
-
 function requestWithHost(fixture, host) {
   const url = new URL(fixture.base);
   return new Promise((resolve, reject) => {
@@ -695,36 +689,13 @@ test('rejects non-loopback peers on GET routes despite a spoofed local Host head
   }
 });
 
-test('Claude renewal endpoint returns decided outcomes, 404 unknown, and 409 concurrent', async (t) => {
+test('Claude has no renewal: the address is gone and the state does not mention it', async (t) => {
   const fixture = await startFixture();
   t.after(async () => { await fixture.app.close(); fixture.store.close(); fs.rmSync(fixture.root, { recursive: true, force: true }); });
   const claude = fixture.store.listAccounts().find((account) => account.provider === 'claude');
-  const at = '2026-07-31T12:00:00.000Z';
-
-  for (const outcome of ['renewed', 'busy', 'signin-required', 'auth-overridden', 'rate-limited', 'failed']) {
-    const renew = {
-      outcome,
-      mechanism: outcome === 'renewed' ? 'auth-status' : null,
-      at,
-      detail: `fixture ${outcome}`,
-    };
-    fixture.service.renewClaudeAccount = async () => renew;
-    const result = await request(fixture, `/api/accounts/${claude.id}/renew`, { method: 'POST' });
-    assert.equal(result.response.status, 200);
-    assert.deepEqual(result.body, { renew });
-  }
-
-  let result = await request(fixture, '/api/accounts/missing/renew', { method: 'POST' });
-  assert.equal(result.response.status, 404);
-  assert.deepEqual(result.body, { error: 'account not found' });
-
-  fixture.service.renewClaudeAccount = async () => {
-    const error = new Error('a Claude account renewal is already in progress');
-    error.statusCode = 409;
-    throw error;
-  };
-  result = await request(fixture, `/api/accounts/${claude.id}/renew`, { method: 'POST' });
-  assert.equal(result.response.status, 409);
+  assert.equal((await request(fixture, `/api/accounts/${claude.id}/renew`, { method: 'POST' })).response.status, 404);
+  const state = await request(fixture, '/api/state');
+  assert.ok(state.body.accounts.every((account) => !Object.hasOwn(account, 'renew')));
 });
 
 test('Claude identity reset clears provenance and can re-seed; other providers and unauthenticated calls are rejected', async (t) => {
@@ -763,7 +734,7 @@ test('Claude identity reset clears provenance and can re-seed; other providers a
   assert.match(result.body.error, /only supported for claude/);
 });
 
-test('account responses never expose the internal Claude post-expiry guard', async (t) => {
+test('account responses never expose what an older ModelDeck stored about renewals', async (t) => {
   const fixture = await startFixture();
   t.after(async () => { await fixture.app.close(); fixture.store.close(); fs.rmSync(fixture.root, { recursive: true, force: true }); });
   const postExpiryGuardUntil = '2026-08-08T13:45:00.000Z';
@@ -850,7 +821,7 @@ test('account responses never expose the internal Claude post-expiry guard', asy
 
   assert.equal(responses.length, 7);
   for (const account of responses) {
-    assert.equal(Object.hasOwn(account.metadata.claudeRenewal, 'postExpiryGuardUntil'), false);
+    assert.equal(Object.hasOwn(account.metadata, 'claudeRenewal'), false);
   }
   assert.equal(
     fixture.store.getAccount(accountId).metadata.claudeRenewal.postExpiryGuardUntil,
@@ -1615,12 +1586,12 @@ test('migrate-cswap succeeds when explainer installation fails', async (t) => {
 // Issue #89: /api/state carries each account's last refresh failure
 // ({message, at}) and flips authState to signin-required when the failure
 // means the stored credentials are unusable — even though the presence
-// probe still sees the (expired) credentials.
-test('state surfaces per-account refresh errors and flips authState on expired stored OAuth', async (t) => {
+// probe still sees credentials.
+test('state surfaces per-account refresh errors and flips authState when Claude Code says signed out', async (t) => {
   const fixture = await startFixture({
     claudeCredentialsPresent: async () => true,
     fetchClaude: async () => {
-      throw new Error('Claude usage refresh failed: stored OAuth credentials have expired; sign in explicitly before refreshing');
+      throw new Error('This subscription is signed out; sign in explicitly before refreshing');
     },
   });
   t.after(async () => { await fixture.app.close(); fixture.store.close(); fs.rmSync(fixture.root, { recursive: true, force: true }); });
@@ -1638,26 +1609,6 @@ test('state surfaces per-account refresh errors and flips authState on expired s
   assert.equal(account.authState, 'signin-required');
   assert.match(account.lastRefreshError.message, /sign in explicitly before refreshing/);
   assert.ok(!Number.isNaN(Date.parse(account.lastRefreshError.at)));
-});
-
-test('credential expiry used by refresh never reaches API payloads (issue #265)', async (t) => {
-  const expiresAt = Date.parse('2098-07-06T05:04:03.210Z');
-  const fixture = await startFixture({
-    fetchClaude: async () => claudeSnapshotsExpiringAt(expiresAt),
-  });
-  t.after(async () => { await fixture.app.close(); fixture.store.close(); fs.rmSync(fixture.root, { recursive: true, force: true }); });
-
-  const refresh = await request(fixture, '/api/refresh', { method: 'POST', body: '{}' });
-  assert.equal(refresh.response.status, 200);
-  const state = await request(fixture, '/api/state');
-  assert.equal(state.response.status, 200);
-
-  for (const payload of [refresh.body, state.body]) {
-    const serialized = JSON.stringify(payload);
-    assert.doesNotMatch(serialized, new RegExp(String(expiresAt)));
-    assert.doesNotMatch(serialized, new RegExp(new Date(expiresAt).toISOString().replaceAll('.', '\\.')));
-    assert.doesNotMatch(serialized, /"expiresAt"/);
-  }
 });
 
 test('settings API validates partial updates and drives worst-capacity thresholds', async (t) => {

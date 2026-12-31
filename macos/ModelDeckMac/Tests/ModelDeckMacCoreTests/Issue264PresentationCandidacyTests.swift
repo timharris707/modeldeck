@@ -2,18 +2,14 @@ import Foundation
 import Testing
 @testable import ModelDeckMacCore
 
-// Issue #264 — presentation vs. renewal candidacy split. Statusline captures
-// (#174) record fresh server-truth for an account whose stored sign-in is
-// still flagged expired. The flag must SURVIVE (it drives auto-renew), but:
-// - the deck card gets a distinct "live" tone instead of "Idle — renews on
-//   next use" over numbers a running session updated seconds ago,
+// Issue #264 — an account whose stored sign-in is flagged expired can still
+// have fresh numbers from a running session's statusline captures (#174):
 // - Availability Health includes the account on DATA AGE, not authState, and
 // - (bonus) a flagged account's FROZEN percentages can no longer own the
 //   menu-bar headline while health counts the same account as zero capacity.
 // Placeholder labels and emails only — never real account data.
 
 private let now = Date(timeIntervalSince1970: 1_800_000_000)
-private let interval: TimeInterval = 300
 
 private func iso(secondsAgo: TimeInterval) -> String {
     ISO8601DateFormatter().string(from: now.addingTimeInterval(-secondsAgo))
@@ -27,8 +23,7 @@ private func idleAccount(
     id: String = "a1",
     label: String = "Studio",
     authState: String? = "signin-required",
-    signinReason: String? = "expired",
-    renew: AccountRenewCapability? = nil
+    signinReason: String? = "expired"
 ) -> DeckAccount {
     DeckAccount(
         id: id, provider: "claude", label: label,
@@ -37,105 +32,8 @@ private func idleAccount(
         lastRefreshError: AccountRefreshError(
             message: "stored OAuth credentials have expired; sign in explicitly before refreshing"
         ),
-        signinReason: signinReason,
-        renew: renew
+        signinReason: signinReason
     )
-}
-
-// MARK: - The live tone (deck card presentation)
-
-@Suite("Issue #264 — live tone on fresh server-truth")
-struct Issue264LiveToneTests {
-    @Test func idleWithFreshObservationUpgradesToLiveIdle() throws {
-        let recovery = try #require(DeckFreshness.signInRecovery(
-            for: idleAccount(),
-            newestObservedAt: now.addingTimeInterval(-60),
-            now: now,
-            autoRefreshInterval: interval
-        ))
-        #expect(recovery.tone == .liveIdle)
-        #expect(recovery.text == "Live — renews automatically")
-        // The tooltip keeps the whole story: live data, background renewal,
-        // the Claude structural context, and the honest last-refresh error.
-        #expect(recovery.tooltip.contains("live"))
-        #expect(recovery.tooltip.contains("renewing it automatically"))
-        #expect(recovery.tooltip.contains("Last refresh failed:"))
-    }
-
-    @Test func idleWithStaleObservationKeepsTheIdleTone() throws {
-        let recovery = try #require(DeckFreshness.signInRecovery(
-            for: idleAccount(),
-            newestObservedAt: now.addingTimeInterval(-3 * interval),
-            now: now,
-            autoRefreshInterval: interval
-        ))
-        #expect(recovery.tone == .idle)
-        #expect(recovery.text == "Idle — renews on next use")
-    }
-
-    @Test func idleWithNoObservationKeepsTheIdleTone() throws {
-        let recovery = try #require(DeckFreshness.signInRecovery(
-            for: idleAccount(),
-            newestObservedAt: nil,
-            now: now,
-            autoRefreshInterval: interval
-        ))
-        #expect(recovery.tone == .idle)
-    }
-
-    @Test func signedOutNeverUpgradesEvenWithFreshData() throws {
-        // A genuinely missing sign-in stays the alarm — fresh rows on the
-        // card do not soften a real sign-out.
-        let recovery = try #require(DeckFreshness.signInRecovery(
-            for: idleAccount(signinReason: "missing"),
-            newestObservedAt: now.addingTimeInterval(-60),
-            now: now,
-            autoRefreshInterval: interval
-        ))
-        #expect(recovery.tone == .signedOut)
-        #expect(recovery.text == "Sign in needed")
-    }
-
-    @Test func clockFreeDerivationNeverProducesLiveIdle() throws {
-        // Age-blind surfaces (footer breakdown, Settings roster) keep the
-        // existing idle story — only the clocked variant can say "live".
-        let recovery = try #require(DeckFreshness.signInRecovery(for: idleAccount()))
-        #expect(recovery.tone == .idle)
-    }
-
-    @Test func rowVariantUsesTheRowsNewestObservation() throws {
-        let account = idleAccount()
-        let state = DeckState(
-            accounts: [account],
-            usage: [UsageSnapshot(
-                accountId: account.id, scope: "weekly", remainingPercent: 45,
-                resetsAt: iso(hoursFromNow: 84), observedAt: iso(secondsAgo: 30),
-                source: "claude-statusline"
-            )]
-        )
-        let row = try #require(DeckBuilder.rows(state: state, now: now).first)
-        let recovery = try #require(row.signInRecovery(now: now, autoRefreshInterval: interval))
-        #expect(recovery.tone == .liveIdle)
-        // Nil-ness matches the clock-free variant, so the warning slot and
-        // the notice-suppression logic never disagree with the card.
-        #expect(row.signInRecovery != nil)
-    }
-
-    // Renewal candidacy is untouched by the presentation split: the renew
-    // affordance still keys on healthChip == .idleSignIn (signinReason
-    // "expired"), which the live tone never alters.
-    @Test func renewalCandidacySurvivesTheLiveState() {
-        let account = idleAccount(renew: AccountRenewCapability(available: true))
-        let recovery = DeckFreshness.signInRecovery(
-            for: account,
-            newestObservedAt: now.addingTimeInterval(-60),
-            now: now,
-            autoRefreshInterval: interval
-        )
-        #expect(recovery?.tone == .liveIdle)
-        #expect(account.healthChip == .idleSignIn)
-        #expect(AccountRenew.action(for: account) == .renewNow)
-    }
 }
 
 // MARK: - Availability Health inclusion by data age
@@ -240,6 +138,7 @@ struct Issue264HeadlineTests {
         #expect(worst.percent == 3)
     }
 
+    /// A daemon up to 1.1.32 can still send it.
     @Test func keychainDeniedFreezesTheSameWay() throws {
         let state = DeckState(
             accounts: accounts(flaggedAuth: "keychain-denied"),

@@ -6,8 +6,8 @@ import Observation
 // that can work, offers "Connect directly"; so does the deck card while
 // ModelDeck cannot tell whose sign-in it is. The daemon owns every mutation;
 // this model asks, renders progress, and relays decided outcomes calmly — the
-// AccountRenewModel / AccountSignInModel presentation pattern, one shared
-// instance so the deck and Settings can never diverge.
+// AccountSignInModel presentation pattern, one shared instance so the deck and
+// Settings can never diverge.
 
 /// Daemon seam for "Connect directly"; `DaemonClient` conforms, tests stub.
 public protocol ProxyPoolManaging: Sendable {
@@ -106,8 +106,7 @@ public struct ProxyPoolRowPresentation: Equatable, Sendable {
     }
 }
 
-/// "Connect directly" state machine, the `AccountRenewModel` shape:
-/// per-account phases, decided outcomes held until dismissed, and a fresh
+/// "Connect directly" state machine: per-account phases, decided outcomes held until dismissed, and a fresh
 /// `GET /api/state` after every settled attempt so the status line renders
 /// the daemon's truth — a moved account's line simply goes, which IS the calm
 /// feedback.
@@ -164,8 +163,8 @@ public final class ProxyPoolModel: ObservableObject {
     }
 
     /// Take this Claude subscription off the address its settings point at,
-    /// after the view's confirmation. The daemon refuses with 409 while a
-    /// renewal/activation is in flight; the message renders verbatim.
+    /// after the view's confirmation. The daemon refuses with 409 while an
+    /// activation is in flight; the message renders verbatim.
     public func connectDirectly(account: DeckAccount) async {
         guard phases[account.id] == nil else { return }
         phases[account.id] = .connectingDirectly

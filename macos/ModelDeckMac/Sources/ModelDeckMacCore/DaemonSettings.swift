@@ -65,10 +65,6 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
     /// pre-#242 build simply ignores the key. Display-only: the tooltip,
     /// detail popover, and VoiceOver summary are unaffected in both modes.
     public var deckHealthLabels: String
-    /// Issue #176 (Tim decision 2026-07-31): the daemon's scheduled renewal
-    /// of expired-idle Claude accounts. Default ON — the whole point is zero
-    /// user effort; the honest cost disclosure lives on the toggle.
-    public var autoRenewEnabled: Bool
     /// Issue #342: local OTLP/HTTP collection. Default OFF and operator-owned;
     /// the app can read the state but does not expose or write a toggle.
     public var otelReceiverEnabled: Bool
@@ -100,7 +96,6 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         menuBarShowWhen: "",
         poolTotalFormat: "",
         deckHealthLabels: "",
-        autoRenewEnabled: true,
         otelReceiverEnabled: false,
         sharedUserScopeEnabled: false,
         usageAnalyticsEnabled: true
@@ -119,7 +114,6 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         menuBarShowWhen: String = "",
         poolTotalFormat: String = "",
         deckHealthLabels: String = "",
-        autoRenewEnabled: Bool = true,
         otelReceiverEnabled: Bool = false,
         sharedUserScopeEnabled: Bool = false,
         usageAnalyticsEnabled: Bool = true,
@@ -140,7 +134,6 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         self.menuBarShowWhen = menuBarShowWhen
         self.poolTotalFormat = poolTotalFormat
         self.deckHealthLabels = deckHealthLabels
-        self.autoRenewEnabled = autoRenewEnabled
         self.otelReceiverEnabled = otelReceiverEnabled
         self.sharedUserScopeEnabled = sharedUserScopeEnabled
         self.usageAnalyticsEnabled = usageAnalyticsEnabled
@@ -175,8 +168,6 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         // Issue #242: absent on pre-#242 daemons → dot only (default).
         deckHealthLabels = try container.decodeIfPresent(String.self, forKey: .deckHealthLabels)
             ?? defaults.deckHealthLabels
-        autoRenewEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoRenewEnabled)
-            ?? defaults.autoRenewEnabled
         otelReceiverEnabled = try container.decodeIfPresent(Bool.self, forKey: .otelReceiverEnabled)
             ?? defaults.otelReceiverEnabled
         // Issue #204: absent on pre-#204 daemons → the opt-in default (off).
@@ -295,7 +286,7 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
     public var menuBarAccountId: String?
     /// Issue #238: the quiet-mode "when" value (`MenuBarShowWhen` grammar).
     /// Pre-#238 daemons reject unknown keys — SettingsSyncModel strips this
-    /// field and retries when that happens (the #90/#123/#176 tolerance
+    /// field and retries when that happens (the #90/#123 tolerance
     /// path).
     public var menuBarShowWhen: String?
     /// Issue #488: the shared pool-total format value. Pre-#488 daemons
@@ -305,16 +296,12 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
     public var poolTotalFormat: String?
     /// Issue #242: the deck chip labels value (`DeckHealthLabels` grammar).
     /// Pre-#242 daemons reject unknown keys — SettingsSyncModel strips this
-    /// field and retries when that happens (the #90/#123/#176/#238
+    /// field and retries when that happens (the #90/#123/#238
     /// tolerance path).
     public var deckHealthLabels: String?
-    /// Issue #176: the auto-renew toggle. Pre-#176 daemons reject unknown
-    /// keys — SettingsSyncModel strips this field and retries when that
-    /// happens (the #90/#123 tolerance path).
-    public var autoRenewEnabled: Bool?
     /// Issue #343: the usage-analytics feature flag. Pre-#343 daemons
     /// reject unknown keys — SettingsSyncModel strips this field and
-    /// retries when that happens (the #90/#123/#176/#238/#242 tolerance
+    /// retries when that happens (the #90/#123/#238/#242 tolerance
     /// path).
     public var usageAnalyticsEnabled: Bool?
 
@@ -331,7 +318,6 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
         menuBarShowWhen: String? = nil,
         poolTotalFormat: String? = nil,
         deckHealthLabels: String? = nil,
-        autoRenewEnabled: Bool? = nil,
         usageAnalyticsEnabled: Bool? = nil,
         claudeManaged: Bool? = nil,
         codexManaged: Bool? = nil
@@ -350,7 +336,6 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
         self.menuBarShowWhen = menuBarShowWhen
         self.poolTotalFormat = poolTotalFormat
         self.deckHealthLabels = deckHealthLabels
-        self.autoRenewEnabled = autoRenewEnabled
         self.usageAnalyticsEnabled = usageAnalyticsEnabled
     }
 
@@ -370,7 +355,6 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
             menuBarShowWhen: other.menuBarShowWhen ?? menuBarShowWhen,
             poolTotalFormat: other.poolTotalFormat ?? poolTotalFormat,
             deckHealthLabels: other.deckHealthLabels ?? deckHealthLabels,
-            autoRenewEnabled: other.autoRenewEnabled ?? autoRenewEnabled,
             usageAnalyticsEnabled: other.usageAnalyticsEnabled ?? usageAnalyticsEnabled,
             claudeManaged: other.claudeManaged ?? claudeManaged,
             codexManaged: other.codexManaged ?? codexManaged
@@ -393,7 +377,6 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
         try container.encodeIfPresent(menuBarShowWhen, forKey: .menuBarShowWhen)
         try container.encodeIfPresent(poolTotalFormat, forKey: .poolTotalFormat)
         try container.encodeIfPresent(deckHealthLabels, forKey: .deckHealthLabels)
-        try container.encodeIfPresent(autoRenewEnabled, forKey: .autoRenewEnabled)
         try container.encodeIfPresent(usageAnalyticsEnabled, forKey: .usageAnalyticsEnabled)
     }
 
@@ -401,7 +384,7 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
         case claudeManaged, codexManaged
         case autoRefreshEnabled, autoRefreshIntervalSeconds, autoRefreshIntervalCustomized, pauseWhileActive
         case layout, defaultSort, notificationThresholdPercent, menuBarStyle, menuBarAccountId
-        case menuBarShowWhen, poolTotalFormat, deckHealthLabels, autoRenewEnabled, usageAnalyticsEnabled
+        case menuBarShowWhen, poolTotalFormat, deckHealthLabels, usageAnalyticsEnabled
     }
 
     public var isEmpty: Bool {
@@ -411,7 +394,7 @@ public struct DaemonSettingsPatch: Encodable, Equatable, Sendable {
             && layout == nil && defaultSort == nil && notificationThresholdPercent == nil
             && menuBarStyle == nil && menuBarAccountId == nil
             && menuBarShowWhen == nil && poolTotalFormat == nil
-            && deckHealthLabels == nil && autoRenewEnabled == nil
+            && deckHealthLabels == nil
             && usageAnalyticsEnabled == nil
     }
 }

@@ -682,7 +682,8 @@ public enum WorstRemainingCalculator {
     }
 
     /// Issue #264 (bonus fix): an account that cannot refresh — sign-in
-    /// required or Keychain-denied — freezes its stored percentages, yet
+    /// required, or `keychain-denied` from a daemon up to 1.1.32 — freezes
+    /// its stored percentages, yet
     /// those frozen numbers could still win the lowest-across headline
     /// while Availability Health counted the same account as ZERO capacity.
     /// The global headline now keys on data age exactly like health does

@@ -16,7 +16,6 @@ import { usageEstimateReport } from './usage-estimate.mjs';
 import {
   activityBreakdownReport, attributionReport, exhaustionForecastReport,
 } from './usage-analytics.mjs';
-import { runProbeCli as runClaudeUsageProbe } from './adapters/claude-usage-probe.mjs';
 import { runProbeCli as runGrokUsageProbe } from './adapters/grok-usage-probe.mjs';
 import { GROK_SEA_PROBE_COMMAND } from './adapters/grok.mjs';
 import { runStatuslineCli as runClaudeStatusline, STATUSLINE_SEA_COMMAND } from './adapters/claude-statusline.mjs';
@@ -545,8 +544,8 @@ export function createApp({
         });
       }
       // Issue #280: re-check a remembered Claude identity through the same
-      // isolated, auth-status-only read used by renewal. This endpoint never
-      // reaches renewal probing or its inference fallback.
+      // isolated, auth-status-only read the move off the proxy uses. It never
+      // sends a prompt.
       const verifyIdentityMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/verify-identity$/);
       if (req.method === 'POST' && verifyIdentityMatch) {
         const account = ownedStore.getAccount(decodeURIComponent(verifyIdentityMatch[1]));
@@ -589,12 +588,6 @@ export function createApp({
           ),
         });
       }
-      const renewMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/renew$/);
-      if (req.method === 'POST' && renewMatch) {
-        const id = decodeURIComponent(renewMatch[1]);
-        if (!ownedStore.getAccount(id)) return json(res, 404, { error: 'account not found' });
-        return json(res, 200, { renew: await ownedService.renewClaudeAccount(id) });
-      }
       const activateMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/activate$/);
       if (req.method === 'POST' && activateMatch) {
         const id = decodeURIComponent(activateMatch[1]);
@@ -636,7 +629,7 @@ export function createApp({
       if (req.method === 'PUT' && projectMatch) {
         return json(res, 200, { project: ownedStore.mapProject(decodeURIComponent(projectMatch[1]), await body(req)) });
       }
-      if (req.method === 'POST' && url.pathname === '/api/refresh') return json(res, 200, await ownedService.refreshAll());
+      if (req.method === 'POST' && url.pathname === '/api/refresh') return json(res, 200, await ownedService.refreshAll({ asked: true }));
       if (req.method === 'POST' && url.pathname === '/api/deck/opened') return json(res, 200, await ownedService.deckOpened());
       if (req.method === 'GET' && url.pathname === '/api/launch') {
         const spec = await ownedService.launchSpec(url.searchParams.get('provider'), url.searchParams.get('project') || process.cwd());
@@ -702,17 +695,14 @@ export function createApp({
 
 async function main() {
   if (isSea() && process.argv.includes('modeldeck-internal-claude-usage-probe')) {
-    // Issue #114: the probe owns its error reporting (`Claude usage probe
-    // failed: <reason>`). Letting a probe error fall through to main()'s
-    // catch stamped it "ModelDeck failed to start:", which misread as a
-    // daemon crash in every recorded per-account refresh error.
-    const code = await runClaudeUsageProbe();
-    if (code !== 0) process.exitCode = code;
+    // Only a service up to 1.1.32 that still runs while the app is being
+    // updated asks for this. Going on would start a second service.
+    process.exitCode = 1;
     return;
   }
   if (isSea() && process.argv.includes(GROK_SEA_PROBE_COMMAND)) {
-    // Same contract as the Claude probe above: the probe owns its error
-    // reporting, so a probe failure never reads as a daemon start failure.
+    // Issue #114: the probe owns its error reporting, so a probe failure never
+    // reads as a daemon start failure ("ModelDeck failed to start:").
     const code = await runGrokUsageProbe();
     if (code !== 0) process.exitCode = code;
     return;

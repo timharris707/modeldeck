@@ -63,7 +63,7 @@ export function evaluateWorstCapacity(usage, accounts, options = {}) {
   const criticalPercent = Number(options.criticalPercent ?? 10);
   const now = Number(options.now ?? Date.now());
   // Issue #264 (bonus fix): an account that cannot refresh (`authFlagged`,
-  // set by the caller from the remembered sign-in / Keychain refresh errors)
+  // set by the caller from the remembered sign-in refresh errors)
   // freezes its stored percentages — the same account Availability Health
   // counts as zero capacity must not own the headline number on data it can
   // no longer update. Its rows count only while FRESH (a live session's

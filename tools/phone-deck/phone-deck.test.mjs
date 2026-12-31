@@ -243,6 +243,14 @@ test('sign-in state distinguishes idle expiry, repeated renewal failure, and dup
   assert.equal(signInOf({ ...expired, renew: { consecutiveFailures: 2 } }).state, 'needed');
   assert.equal(signInOf(account('a', { authState: 'duplicate-token' })).state, 'needed');
 });
+// ModelDeck renews no Claude sign-in from 1.1.33 on, but the time of its last
+// renewal stays saved with the account, so it would sit on the card for good.
+test('TRIPWIRE no-renewal-time-on-the-page: a saved renewal, or an older ModelDeck, puts no renewal time on a card', () => {
+  const lastAttempt = { outcome: 'renewed', at: '2026-10-22T11:00:00.000Z' };
+  const deck = buildDeck({ M5: machine('M5'), M1: machine('M1', [account('a', { renew: { lastAttempt }, metadata: { claudeRenewal: { lastAttempt } } })], [usage('a', 'weekly', 70)]) }, NOW);
+  assert.doesNotMatch(JSON.stringify(deck), /renew|11:00:00/i);
+  assert.doesNotMatch(page, /sign-in renewed|renewedAt/i);
+});
 test('a Claude card says what holds up its move off the proxy, without the email', () => {
   const email = 'other@example.invalid';
   assert.deepEqual(signInOf(account('a', { proxyMove: 'wrong-login', proxyMoveSignedInAs: email })), { state: 'needed', text: 'Signed in as someone else' });
@@ -450,8 +458,9 @@ test('default projection: serialized fixture remains byte-identical to the pre-h
   for (const source of deck.sources) delete source.ok; // New status field; preserve every pre-hub field.
   // The pool left on purpose: put back the weight, in its old place, and the
   // three cards of pool sign-ins nobody read. Every other byte stays.
-  const [{ id, provider, label, color, plan, ...rest }] = deck.accounts;
-  deck.accounts[0] = { id, provider, label, color, plan, weight: 3, ...rest };
+  // So did the time of ModelDeck's last sign-in renewal, null here.
+  const [{ id, provider, label, color, plan, forecast, history, ...rest }] = deck.accounts;
+  deck.accounts[0] = { id, provider, label, color, plan, weight: 3, ...rest, renewedAt: null, forecast, history };
   const unread = (key, name, text) => ({ id: key, provider: name, label: text, reads: false, note: 'Signed in to the M1 proxy pool. ModelDeck doesn’t read its usage yet.' });
   deck.accounts.push(unread('g1', 'grok', 'Grok'), unread('ag1', 'antigravity', 'Antigravity 1'), unread('ag2', 'antigravity', 'Antigravity 2'));
   const json = JSON.stringify(deck);
@@ -985,6 +994,36 @@ test('TRIPWIRE page-drops-left-behind-windows: a window far older than the card\
   const allOld = { accounts: [account('s1')], usage: [usage('s1', 'weekly', 63, 17 * 3_600_000), usage('s1', 'Fable weekly', 52, 24 * 3_600_000)] };
   const old = buildDeck({ Studio: listedMachine('Studio', allOld, null) }, NOW).accounts[0];
   assert.deepEqual(old.windows.map((w) => w.title), ['Weekly · all models', 'Weekly · Fable']);
+});
+
+// TRIPWIRE confirmed-fable-wins: T3's log names its second weekly window by no
+// model, so it shows as "unconfirmed". Once Claude Code itself has named the Fable
+// week, on any machine, a newer log line must not bring that mark back.
+test('TRIPWIRE confirmed-fable-wins: a newer unconfirmed Fable never replaces a confirmed one that is still shown', () => {
+  const HOUR = 3_600_000;
+  const direct = (rows) => ({ ...directOut('probe', []), readings: rows.map(([scope, usedPercent, ageMs, unconfirmed, resetsAt = '2026-10-24T12:00:00.000Z']) => ({
+    folder: 'probe', entry: 'claude-probe', source: unconfirmed ? 't3' : 'claude-code', scope, usedPercent, ...(unconfirmed ? { unconfirmed } : {}),
+    resetsAt, status: null, observedAt: new Date(NOW - ageMs).toISOString(),
+  })) });
+  const fable = (here, there = []) => {
+    const [card] = buildDeck({
+      Studio: listedMachine('Studio', { accounts: [], usage: [] }, direct(here)),
+      Linux: listedMachine('Linux', { accounts: [], usage: [] }, direct(there)),
+    }, NOW).accounts;
+    const w = card.windows.find((x) => x.title === 'Weekly · Fable');
+    return w && [w.remaining, w.unconfirmed ?? false, w.source];
+  };
+  assert.deepEqual(fable([['Fable weekly', 30, 60_000], ['Fable weekly', 33, 0, true]]), [70, false, 'Studio · Claude Code']);
+  assert.deepEqual(fable([['Fable weekly', 30, 60_000]], [['Fable weekly', 33, 0, true]]), [70, false, 'Studio · Claude Code'], 'also from another machine');
+  assert.deepEqual(fable([['Fable weekly', 30, 5 * HOUR], ['weekly', 40, 0], ['Fable weekly', 33, 0, true]]), [70, false, 'Studio · Claude Code']);
+  assert.deepEqual(fable([['weekly', 40, 0], ['Fable weekly', 33, 0, true]]), [67, true, 'Studio · T3'], 'alone it shows, marked');
+  // The 6-hour rule leaves the old confirmed one off the card; the row must not vanish with it.
+  assert.deepEqual(fable([['Fable weekly', 30, 7 * HOUR], ['weekly', 40, 0], ['Fable weekly', 33, 2 * HOUR, true]]), [67, true, 'Studio · T3']);
+  // A week that ended says nothing about the new one, whichever is read first.
+  const ended = ['Fable weekly', 90, HOUR, undefined, new Date(NOW - HOUR / 2).toISOString()];
+  assert.deepEqual(fable([ended, ['Fable weekly', 1, 0, true]]), [99, true, 'Studio · T3']);
+  assert.deepEqual(fable([['Fable weekly', 1, 0, true], ended]), [99, true, 'Studio · T3']);
+  assert.deepEqual(fable([ended, ['Fable weekly', 80, 2 * HOUR]]), [10, false, 'Studio · Claude Code'], 'between two confirmed ones the newest still counts');
 });
 
 // ---------- #871: the Codex card ----------

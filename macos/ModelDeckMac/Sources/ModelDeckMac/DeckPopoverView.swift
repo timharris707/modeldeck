@@ -9,10 +9,6 @@ import ModelDeckMacCore
 struct DeckPopoverView: View {
     @ObservedObject var statusModel: MenuBarStatusModel
     @ObservedObject var deckModel: DeckPopoverModel
-    /// Issue #176: "Renew now" state for expired-idle Claude cards — the
-    /// popover observes the shared model (same instance as Settings →
-    /// Accounts) and hands each card plain presentation values.
-    @ObservedObject var renewModel: AccountRenewModel
     /// Issue #213: the duplicate "Re-log in…" flow renders inline on the
     /// deck card, so the popover observes the SAME sign-in model instance
     /// as Settings → Accounts — one flow, two honest surfaces, and the
@@ -793,16 +789,6 @@ struct DeckPopoverView: View {
                             menuBarSourceAccountID: sourceID,
                             menuBarSourceTooltip: sourceTooltip,
                             staleness: { statusModel.cardStaleness(for: $0) },
-                            signInRecovery: { statusModel.signInRecovery(for: $0) },
-                            renewPresentation: { renewModel.presentation(for: $0.account) },
-                            onRenewNow: { row in
-                                Task { await renewModel.renew(account: row.account) }
-                            },
-                            onDismissRenewOutcome: { row in
-                                // Issue #199: explicit dismiss re-arms the
-                                // affordance — never a silent timeout.
-                                renewModel.dismissOutcome(accountID: row.account.id)
-                            },
                             signInPhase: { signInModel.phase(for: $0.id) },
                             signInError: { signInModel.error(for: $0.id) },
                             onVerifySignIn: { row in
@@ -827,14 +813,6 @@ struct DeckPopoverView: View {
                             menuBarSourceTooltip: sourceTooltip,
                             isExpanded: deckModel.isExpanded(row.id),
                             staleness: statusModel.cardStaleness(for: row),
-                            signInRecovery: statusModel.signInRecovery(for: row),
-                            renew: renewModel.presentation(for: row.account),
-                            onRenewNow: {
-                                Task { await renewModel.renew(account: row.account) }
-                            },
-                            onDismissRenewOutcome: {
-                                renewModel.dismissOutcome(accountID: row.account.id)
-                            },
                             signInPhase: signInModel.phase(for: row.id),
                             signInError: signInModel.error(for: row.id),
                             onVerifySignIn: {
@@ -1083,7 +1061,7 @@ struct DeckPopoverView: View {
             // Issue #315, generalized by #319: the Hide/Show master switch's
             // quick toggle — the SAME flag Settings → Hide/Show Accounts
             // controls (one state, two surfaces). Purely visual — health,
-            // refresh, renewal, and the menu bar never consult it (pinned by
+            // refresh, and the menu bar never consult it (pinned by
             // tests). Bare glyph per #283 with unchanged
             // semantics: eye = everything visible (including the armed-but-
             // empty default), eye.slash = rows currently hidden; the
@@ -1311,20 +1289,9 @@ struct DeckColumnView: View {
     /// the column stays free of the status model (interval + clock live
     /// there). Defaults to no markers for previews/tests.
     var staleness: (DeckAccountRow) -> DeckFreshness.CardStaleness? = { _ in nil }
-    /// Issue #264: per-row clocked sign-in notice, same seam as
-    /// `staleness`. The default keeps the row's clock-free derivation for
-    /// previews/tests.
-    var signInRecovery: (DeckAccountRow) -> DeckFreshness.SignInRecovery? = { $0.signInRecovery }
-    /// Issue #176: per-row renew state + action, supplied by the popover so
-    /// the column stays free of the renew model (same seam shape as
-    /// `staleness`). Defaults render nothing for previews/tests.
-    var renewPresentation: (DeckAccountRow) -> AccountRenewPresentation? = { _ in nil }
-    var onRenewNow: (DeckAccountRow) -> Void = { _ in }
-    /// Issue #199: per-row dismiss for the inline renew outcome line.
-    var onDismissRenewOutcome: (DeckAccountRow) -> Void = { _ in }
     /// Issue #213: per-row sign-in flow state + actions, supplied by the
     /// popover so the column stays free of the sign-in model (same seam
-    /// shape as `renewPresentation`). Defaults render nothing for
+    /// shape as `staleness`). Defaults render nothing for
     /// previews/tests.
     var signInPhase: (DeckAccountRow) -> AccountSignInModel.Phase? = { _ in nil }
     var signInError: (DeckAccountRow) -> String? = { _ in nil }
@@ -1428,10 +1395,6 @@ struct DeckColumnView: View {
                         menuBarSourceTooltip: menuBarSourceTooltip,
                         isExpanded: deckModel.isExpanded(row.id),
                         staleness: staleness(row),
-                        signInRecovery: signInRecovery(row),
-                        renew: renewPresentation(row),
-                        onRenewNow: { onRenewNow(row) },
-                        onDismissRenewOutcome: { onDismissRenewOutcome(row) },
                         signInPhase: signInPhase(row),
                         signInError: signInError(row),
                         onVerifySignIn: { onVerifySignIn(row) },
@@ -1626,25 +1589,10 @@ struct DeckAccountRowView: View {
     /// ~2x the effective refresh interval — the card then carries a visible
     /// warning-tinted age line so fossil data can never pass as fresh.
     var staleness: DeckFreshness.CardStaleness? = nil
-    /// Issue #264: the clocked sign-in notice (the `.liveIdle` tone needs
-    /// the popover's clock + interval, which live in the status model — the
-    /// same seam as `staleness`). Nil falls back to the row's clock-free
-    /// derivation so previews/tests render unchanged.
-    var signInRecovery: DeckFreshness.SignInRecovery? = nil
-    /// Issue #176: this account's renew rendering state (nil = no renew
-    /// affordance: healthy, signed out, Codex, or a pre-#176 daemon), and
-    /// the action that runs the daemon's guarded renew op. Plain values so
-    /// the card stays free of the renew model (the popover observes it).
-    var renew: AccountRenewPresentation? = nil
-    var onRenewNow: (() -> Void)? = nil
-    /// Issue #199: clears the inline outcome line (the click site's answer)
-    /// and re-arms the renew affordance — the row's explicit dismiss, same
-    /// contract as the Settings row's xmark.
-    var onDismissRenewOutcome: (() -> Void)? = nil
     /// Issue #213: this account's sign-in-flow state (`AccountSignInModel`,
     /// the SAME per-account slots the Settings roster renders), so the
     /// duplicate "Re-log in…" flow answers on the card that launched it.
-    /// Plain values + callbacks, same seam shape as `renew` — the card
+    /// Plain values + callbacks, same seam shape as `staleness` — the card
     /// stays free of the sign-in model (the popover observes it).
     var signInPhase: AccountSignInModel.Phase? = nil
     var signInError: String? = nil
@@ -1834,46 +1782,11 @@ struct DeckAccountRowView: View {
             // other's back (`beginSignIn` is re-entrancy-guarded).
             signInFlow
 
-            // Issue #98: the Keychain recovery notice — macOS refused the
-            // daemon's read of this account's existing credentials (the
-            // dismissed-prompt state). Actionable, honest, and it OUTRANKS
-            // the bare stale line (row.staleness already yields nil while
-            // this is up): the tooltip says exactly what happened and what
-            // to click. Same visual family as the #89 stale line.
-            // Issue #113: clickable — the tooltip never appeared inside the
-            // MenuBarExtra window, so the coaching opens as an anchored
-            // popover on click (same strings).
-            if let recovery = row.keychainRecovery {
-                let warningID = DeckWarningID(topic: .keychainAccess, elementID: row.id)
-                Button {
-                    deckModel.toggleWarning(warningID)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "key.slash")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(recovery.text)
-                            .font(.system(size: 10))
-                    }
-                    .foregroundStyle(severityColor(.warning))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(recovery.tooltip)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(recovery.accessibilityLabel)
-                .popover(isPresented: deckModel.warningBinding(warningID), arrowEdge: .bottom) {
-                    WarningExplanationView(explanation: .keychain(recovery))
-                }
-            }
-
             // Issue #114: the sign-in recovery notice — the daemon reported
-            // `signin-required` (stored sign-in missing or expired; for
-            // Claude, the fate of every non-active account under CLI
-            // ≥ 2.1.216). Same visual family as the #98 notice above, and it
-            // likewise OUTRANKS the bare stale line (row.staleness yields
-            // nil while this is up): "Sign in needed" is the cause, the age
-            // is only the symptom. Mutually exclusive with the Keychain
-            // notice — authState is single-valued.
+            // `signin-required` (stored sign-in missing or expired). It
+            // OUTRANKS the bare stale line (row.staleness yields nil while
+            // this is up): "Sign in needed" is the cause, the age is only
+            // the symptom.
             // Issue #113/#118: clickable — the click opens the anchored
             // explanation, whose primary "Sign in again…" button drops the
             // user into the roster's EXISTING #99-correct sign-in flow for
@@ -1882,77 +1795,26 @@ struct DeckAccountRowView: View {
             // SAME slot with the SAME click path — only glyph, color, and
             // wording calm down (neutral secondary, never amber). Zero
             // functionality lost in either tone.
-            if renew?.display == .progress {
-                // Issue #176: while the daemon runs this account's renewal
-                // the notice slot itself carries the progress — the SAME
-                // single-line footprint (Tim's constraint on PR #150: the
-                // notice may never grow the card), calm secondary tone.
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("Renewing sign-in…")
-                        .font(.system(size: 10))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(Color.secondary)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Renewing sign-in for \(row.account.label)")
-            } else if case .outcome(let text, let kind)? = renew?.display {
-                // Issue #199 (Tim's field report, first hour on 0.3.11): the
-                // decided outcome renders HERE, in the very slot the progress
-                // line just occupied — never only in the explanation's "Last
-                // renewal attempt" small print, where a busy refusal read as
-                // a dead button. Same one-line footprint (the PR #150
-                // no-growth contract), daemon detail verbatim, and it holds
-                // the slot until dismissed (the #196 Settings outcome-line
-                // pattern) so the button can't silently re-arm into an
-                // apparent no-op. Busy is prominent-and-calm: primary tone,
-                // hourglass — a promise to renew, not an alarm.
-                HStack(spacing: 4) {
-                    Image(systemName: AccountRenew.glyph(for: kind))
-                        .font(.system(size: 9, weight: .semibold))
-                    Text(text)
-                        .font(.system(size: 10))
-                        .lineLimit(1)
-                    if let onDismissRenewOutcome {
-                        Button(action: onDismissRenewOutcome) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss renewal result for \(row.account.label)")
-                    }
-                }
-                .foregroundStyle(kind == .busy ? Color.primary : Color.secondary)
-                .help(text)
-            } else if let notice = row.usagePageNotice(now: Date()) {
+            if let notice = row.usagePageNotice(now: Date()) {
                 Text(notice.text)
                     .font(.system(size: 10))
                     .lineLimit(1)
                     .foregroundStyle(notice.isWarning ? severityColor(.warning) : Color.secondary)
                     .help(notice.text)
                     .accessibilityLabel(notice.text)
-            } else if let recovery = signInRecovery ?? row.signInRecovery {
+            } else if let recovery = row.signInRecovery {
                 let warningID = DeckWarningID(topic: .signInRequired, elementID: row.id)
                 let connects = recovery.wayOut == .connectDirectly
                 let act = connects ? beginConnectDirectly : beginSignInAgain
-                // A renewal helps only where a sign-in would.
-                let renew = recovery.wayOut == .signIn ? self.renew : nil
                 Button {
                     deckModel.toggleWarning(warningID)
                 } label: {
                     HStack(spacing: 4) {
-                        // Issue #264: the live tone trades the sleeping moon
-                        // for a radio glyph — the account is in use and its
-                        // numbers are current; only the stored sign-in is
-                        // still renewing in the background.
                         Image(systemName: recovery.wayOut != .signIn
                             ? "exclamationmark.triangle"
                             : recovery.tone == .signedOut
                             ? "person.crop.circle.badge.exclamationmark"
-                            : recovery.tone == .liveIdle
-                                ? "dot.radiowaves.left.and.right"
-                                : "moon.zzz")
+                            : "moon.zzz")
                             .font(.system(size: 9, weight: .semibold))
                         Text(recovery.text)
                             .font(.system(size: 10))
@@ -1975,35 +1837,17 @@ struct DeckAccountRowView: View {
                 .accessibilityLabel(recovery.accessibilityLabel)
                 // VoiceOver can skip the popover hop: the named action runs
                 // the same one-click path the popover's button offers.
-                // Issue #176: VoiceOver can renew without the popover hop
-                // too — same action the explanation's button runs, INCLUDING
-                // the dismissal (CodeRabbit, PR #196): the notice swaps to
-                // the progress line mid-renewal, and a presented-warning slot
-                // left set on a vanished anchor re-presents the popover the
-                // moment the notice returns.
                 .accessibilityActions {
                     if recovery.wayOut != .editSettings {
                         Button(connects ? "Connect directly" : "Sign in again") { act() }
-                    }
-                    if renew?.action == .renewNow, let onRenewNow {
-                        Button("Renew sign-in now") {
-                            deckModel.setWarningPresented(warningID, false)
-                            onRenewNow()
-                        }
                     }
                 }
                 .popover(isPresented: deckModel.warningBinding(warningID), arrowEdge: .bottom) {
                     if recovery.wayOut == .editSettings {
                         WarningExplanationView(explanation: .signIn(recovery))
                     } else {
-                        // Issue #176: the idle explanation carries the renew
-                        // story — the "Renew now" secondary action (with the
-                        // honest tiny-invocation / 5-hour-window disclosure in
-                        // the body and tooltip) when the daemon says it can, or
-                        // the calm authOverride sentence in the body when it
-                        // honestly can't. The #118 sign-in path stays primary.
                         SignInExplanationView(
-                            explanation: .signIn(recovery, renew: renew),
+                            explanation: .signIn(recovery),
                             actionTitle: connects ? "Connect directly" : "Sign in again…",
                             actionHelp: connects
                                 ? "Opens Settings → Subscriptions and takes this subscription off the old proxy"
@@ -2011,16 +1855,6 @@ struct DeckAccountRowView: View {
                             actionAccessibilityLabel: connects
                                 ? "Connect \(row.account.label) directly"
                                 : "Sign in again for this subscription",
-                            secondaryTitle: renew?.action == .renewNow ? "Renew now" : nil,
-                            secondaryHelp: "Renews this subscription's sign-in in the background. "
-                                + AccountRenew.disclosure,
-                            secondaryAccessibilityLabel: "Renew sign-in for \(row.account.label)",
-                            onSecondary: renew?.action == .renewNow && onRenewNow != nil
-                                ? {
-                                    deckModel.setWarningPresented(warningID, false)
-                                    onRenewNow?()
-                                }
-                                : nil,
                             onSignInAgain: act
                         )
                     }
@@ -2467,9 +2301,14 @@ struct DeckAccountRowView: View {
     private var expandedWindows: some View {
         VStack(alignment: .leading, spacing: 12) {
             if row.windows.isEmpty {
-                Text("No usage windows reported")
+                Text(row.noWindowsText)
                     .font(DeckType.caption)
                     .foregroundStyle(.secondary)
+                    // A failed command can send pages of text: ten lines here,
+                    // the rest in the tooltip.
+                    .lineLimit(10)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(row.noWindowsText)
             } else {
                 ForEach(row.windows) { window in
                     VStack(alignment: .leading, spacing: 5) {
@@ -2559,14 +2398,6 @@ struct SignInExplanationView: View {
     var actionTitle: String = "Sign in again…"
     var actionHelp: String = "Opens Settings → Subscriptions and starts this subscription's sign-in flow"
     var actionAccessibilityLabel: String = "Sign in again for this subscription"
-    /// Issue #176: optional second action beside the primary — the idle
-    /// notice's "Renew now" renders here (the #152 lesson: row actions live
-    /// inside the explanation popover, never on the collapsed row). Nil
-    /// keeps every existing call site pixel-identical.
-    var secondaryTitle: String?
-    var secondaryHelp: String = ""
-    var secondaryAccessibilityLabel: String = ""
-    var onSecondary: (() -> Void)?
     let onSignInAgain: () -> Void
 
     var body: some View {
@@ -2577,23 +2408,13 @@ struct SignInExplanationView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button(action: onSignInAgain) {
-                    Text(actionTitle)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .help(actionHelp)
-                .accessibilityLabel(actionAccessibilityLabel)
-                if let secondaryTitle, let onSecondary {
-                    Button(action: onSecondary) {
-                        Text(secondaryTitle)
-                    }
-                    .controlSize(.small)
-                    .help(secondaryHelp)
-                    .accessibilityLabel(secondaryAccessibilityLabel)
-                }
+            Button(action: onSignInAgain) {
+                Text(actionTitle)
             }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .help(actionHelp)
+            .accessibilityLabel(actionAccessibilityLabel)
             .padding(.top, 4)
         }
         .padding(12)

@@ -2,8 +2,8 @@ import Foundation
 import Observation
 
 // Issue #280 — the UI half of the seeded pill's exit. The daemon runs the
-// same cheap read-only identity check the #263 renewal rung uses (scoped
-// `claude auth status`; no `-p`, no quota spend, no flip) and promotes
+// cheap read-only identity check (scoped `claude auth status`; no `-p`, no
+// quota spend, no flip) and promotes
 // `identitySource` seed → verified itself on a match. This model only asks,
 // renders the running state, and relays the decided outcome:
 //   verified   → the fresh state drops `isIdentitySeeded`, the pill (and
@@ -23,17 +23,16 @@ extension DaemonClient: IdentityVerifying {}
 
 /// Single-source strings for the seeded pill + Verify button (issue #280).
 public enum IdentityVerify {
-    /// The pill's tooltip names BOTH exits — the button and the automatic
-    /// promotion — so "yet" finally has an arrival story (Tim's complaint:
-    /// the old tooltip promised a verification that could never land).
+    /// The pill's tooltip names the way out, the button (Tim's complaint: the
+    /// old tooltip promised a verification that could never land).
     public static let pillTooltip =
         "Identity was entered at setup and hasn't been verified against the "
-        + "provider yet — Verify checks now, or the next auto-renewal will."
+        + "provider yet. Verify checks it now."
 
     /// VoiceOver form of the same state (the pill's accessibility label).
     public static let pillAccessibilityLabel =
         "Identity seeded at setup, not yet verified. "
-        + "Verify checks now, or the next auto-renewal will."
+        + "Verify checks it now."
 
     public static let buttonTooltip =
         "Check this identity against the provider now — a read-only status "
@@ -95,7 +94,7 @@ public struct IdentityVerifyPresentation: Equatable, Sendable {
     }
 }
 
-/// Verify-button state machine (issue #280), the `AccountRenewModel` shape:
+/// Verify-button state machine (issue #280), the `ProxyPoolModel` shape:
 /// idle → running → decided, with a transport-error slot; after every
 /// attempt it re-reads `GET /api/state` so the pill reflects the daemon's
 /// promotion truth. The view stays dumb.
@@ -162,7 +161,7 @@ public final class IdentityVerifyModel: ObservableObject {
             let verification = try await verifier.verifyIdentity(accountID: account.id)
             phases[account.id] = .finished(verification)
         } catch {
-            // 409 (renewal/activation in flight), 400, and an old daemon
+            // 409 (activation in flight), 400, and an old daemon
             // without the endpoint all land here with the daemon's message.
             phases[account.id] = nil
             errors[account.id] = SettingsSyncModel.message(for: error)

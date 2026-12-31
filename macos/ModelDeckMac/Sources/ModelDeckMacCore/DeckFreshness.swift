@@ -20,6 +20,13 @@ public enum DeckFreshness {
     /// spec's default 5-minute cadence, so "stale" still means something.
     public static let fallbackInterval: TimeInterval = 300
 
+    /// The interval one account's age is judged by. The daemon asks Claude
+    /// Code at most every 5 minutes, so a shorter refresh interval must not
+    /// make a Claude card look old between two asks.
+    static func ageInterval(for provider: String?, autoRefreshInterval: TimeInterval) -> TimeInterval {
+        provider == "claude" ? max(autoRefreshInterval, 300) : autoRefreshInterval
+    }
+
     /// The newest provider observation across all usage snapshots, or nil
     /// when no snapshot carries a parseable `observedAt` (older daemons) —
     /// callers then fall back to the app-side "Updated…" timestamp.
@@ -128,8 +135,8 @@ public enum DeckFreshness {
     public static let helperMissingReason = "ModelDeck's background helper lost its program file (this can happen after an app update or move). ModelDeck reinstalls it automatically — refresh to pull fresh data, and if this notice persists, quit and reopen ModelDeck."
 
     /// Issue #185: whether a per-account refresh error means the daemon's
-    /// own binary is gone. Matches the daemon's HELPER_MISSING phrase
-    /// (src/adapters/claude.mjs) AND the raw pre-#185 shape ("spawn
+    /// own binary is gone. Matches the phrase a daemon up to 1.1.32 sends
+    /// for a Claude account AND the raw pre-#185 shape ("spawn
     /// /private/var/…/modeldeckd ENOENT") so cards against an old daemon
     /// get the friendly copy too. The legacy fallback requires the daemon
     /// binary's own name (CodeRabbit, PR #186): a provider CLI missing from
@@ -189,16 +196,15 @@ public enum DeckFreshness {
     public struct StaleAccountEntry: Equatable, Sendable {
         /// Why an account's data is old. Tim's decision (issue #168):
         /// staleness EXPLAINED by a card-level state (idle-decay #149,
-        /// signed-out #114/#164, Keychain-blocked #98 — every state whose
-        /// card notice already accounts for the age) is not an alarm; the
-        /// footer's amber fires only for `.unexplained` — the #89 original
-        /// mission, silent fetch failures.
+        /// signed-out #114/#164 — every state whose card notice already
+        /// accounts for the age) is not an alarm; the footer's amber fires
+        /// only for `.unexplained` — the #89 original mission, silent fetch
+        /// failures.
         public enum Reason: Equatable, Sendable {
             case idle
             case signedOut
             /// Signed in as someone other than the person it belongs to.
             case wrongLogin
-            case keychainAccess
             case unexplained(errorMessage: String?)
 
             public var isExplained: Bool {
@@ -251,7 +257,7 @@ public enum DeckFreshness {
     /// account is stale when its age exceeds the threshold OR the daemon
     /// flagged any of its rows stale, and one that needs a sign-in to leave
     /// the old proxy counts at any age; the reason comes from the SAME
-    /// card-state derivations the cards render from (#98/#114/#149), so the
+    /// card-state derivations the cards render from (#114/#149), so the
     /// footer and the cards can never disagree about an account's story.
     public static func footerBreakdown(
         state: DeckState,
@@ -281,7 +287,9 @@ public enum DeckFreshness {
             if let account, usagePageCovers(account, proxy: state.proxy) { continue }
             let observedAt = newestByAccount[id]
             let ageStale = observedAt.map {
-                isStale(observedAt: $0, now: now, autoRefreshInterval: autoRefreshInterval)
+                isStale(observedAt: $0, now: now, autoRefreshInterval: ageInterval(
+                    for: account?.provider, autoRefreshInterval: autoRefreshInterval
+                ))
             } ?? false
             guard ageStale || flagged.contains(id) || account?.needsSignInToLeaveProxy == true else {
                 if observedAt != nil { hasCurrent = true }
@@ -289,9 +297,7 @@ public enum DeckFreshness {
             }
             let reason: StaleAccountEntry.Reason
             if let account {
-                if keychainRecovery(for: account) != nil {
-                    reason = .keychainAccess
-                } else if account.proxyMove == .wrongLogin {
+                if account.proxyMove == .wrongLogin {
                     reason = .wrongLogin
                 } else if let recovery = signInRecovery(for: account), recovery.explainsOldNumbers {
                     reason = recovery.tone == .idle ? .idle : .signedOut
@@ -314,16 +320,15 @@ public enum DeckFreshness {
     /// The neutral footer line for the all-explained state (issue #168,
     /// Tim's example copy): "Live accounts current · 3 idle". Segments in
     /// fixed order, joined with " · ": the live lead (only when a fresh
-    /// enabled account exists), then idle, signed-out, and Keychain counts
-    /// (only when non-zero).
+    /// enabled account exists), then idle and signed-out counts (only when
+    /// non-zero).
     public static func explainedFooterText(_ breakdown: FooterBreakdown) -> String {
-        var idle = 0, signedOut = 0, wrongLogin = 0, keychain = 0
+        var idle = 0, signedOut = 0, wrongLogin = 0
         for entry in breakdown.stale {
             switch entry.reason {
             case .idle: idle += 1
             case .signedOut: signedOut += 1
             case .wrongLogin: wrongLogin += 1
-            case .keychainAccess: keychain += 1
             case .unexplained: break
             }
         }
@@ -332,46 +337,7 @@ public enum DeckFreshness {
         if idle > 0 { parts.append("\(idle) idle") }
         if signedOut > 0 { parts.append("\(signedOut) signed out") }
         if wrongLogin > 0 { parts.append("\(wrongLogin) signed in as someone else") }
-        if keychain > 0 {
-            parts.append(keychain == 1 ? "1 needs Keychain access" : "\(keychain) need Keychain access")
-        }
         return parts.joined(separator: " · ")
-    }
-
-    // MARK: - Keychain access recovery (issue #98)
-
-    /// What a keychain-denied card renders instead of the bare stale line: a
-    /// short actionable notice ("ModelDeck needs Keychain access") whose
-    /// tooltip explains what happened (macOS refused the daemon's read —
-    /// usually a dismissed prompt) and exactly how to recover (Refresh, then
-    /// Always Allow). Honest-states: the card must never sit on
-    /// stale-looking data when the real problem has a one-click fix.
-    public struct KeychainAccessRecovery: Equatable, Sendable {
-        public var text: String
-        public var tooltip: String
-        public var accessibilityLabel: String
-
-        public init(text: String, tooltip: String, accessibilityLabel: String) {
-            self.text = text
-            self.tooltip = tooltip
-            self.accessibilityLabel = accessibilityLabel
-        }
-    }
-
-    /// The recovery detail shared by the tooltip and VoiceOver label.
-    static let keychainRecoveryDetail = "macOS blocked ModelDeck's background service from reading this subscription's Claude sign-in — usually a dismissed Keychain prompt. Click Refresh and choose Always Allow when macOS asks (one prompt per subscription; properly signed app updates won't re-prompt)."
-
-    /// Non-nil exactly when the daemon reported `keychain-denied` for this
-    /// account (issue #98). Pure derivation, no clock involved — the denial
-    /// is a state, not an age.
-    public static func keychainRecovery(for account: DeckAccount) -> KeychainAccessRecovery? {
-        guard account.keychainAccessDenied else { return nil }
-        let text = "ModelDeck needs Keychain access"
-        return KeychainAccessRecovery(
-            text: text,
-            tooltip: keychainRecoveryDetail,
-            accessibilityLabel: "\(text) — \(keychainRecoveryDetail)"
-        )
     }
 
     // MARK: - Sign-in recovery (issue #114)
@@ -380,9 +346,8 @@ public enum DeckFreshness {
     /// Issue #114 found three non-active Claude accounts sitting on plain
     /// "Data from N hr ago" markers while the daemon had been reporting
     /// `signin-required` (expired stored sign-in) the whole time — the only
-    /// honest signal lived in a tooltip and the Settings roster chip. Same
-    /// visual family as the #98 Keychain notice: the actionable state, not
-    /// the age, is the headline.
+    /// honest signal lived in a tooltip and the Settings roster chip. The
+    /// actionable state, not the age, is the headline.
     public struct SignInRecovery: Equatable, Sendable {
         /// Issue #149: how the notice presents. `.signedOut` is the amber
         /// alarm ("Sign in needed" — the stored sign-in is genuinely gone);
@@ -398,16 +363,6 @@ public enum DeckFreshness {
         public enum Tone: Equatable, Sendable {
             case signedOut
             case idle
-            /// Issue #264: idle-flagged BUT currently producing fresh
-            /// server-truth — a running session's statusline captures are
-            /// keeping this account's numbers current while its stored
-            /// sign-in is still marked expired (and ModelDeck's auto-renew
-            /// keeps firing in the background). Only the clocked
-            /// `signInRecovery(for:newestObservedAt:now:autoRefreshInterval:)`
-            /// derivation produces this tone; the clock-free variant never
-            /// does, so age-blind surfaces (footer breakdown, Settings
-            /// roster) keep their existing idle story.
-            case liveIdle
         }
 
         public var text: String
@@ -449,22 +404,10 @@ public enum DeckFreshness {
     /// Issue #149: the calm idle-decay lead — the stored sign-in EXISTS but
     /// expired while the account sat idle; the provider CLI renews it
     /// automatically on next use, so the data is paused, not broken. The
-    /// same one-click sign-in path stays for "fresh data now".
+    /// same one-click sign-in path stays for "fresh data now". Only Grok
+    /// reaches this state: Claude Code renews its own sign-in while it
+    /// answers ModelDeck.
     static let idleSignInDetail = "This subscription's stored sign-in expired while idle, so its usage data is paused. Using the subscription again renews the sign-in automatically — or sign in now from Settings → Subscriptions to refresh right away."
-
-    /// Issue #264: the live lead — the stored sign-in is still marked
-    /// expired, but a running session is reporting current usage
-    /// (server-truth statusline captures), so the numbers on the card are
-    /// live, not paused. ModelDeck's automatic renewal keeps working in the
-    /// background; the same one-click sign-in path stays for doing it now.
-    static let liveIdleSignInDetail = "A running session is reporting this subscription's current usage, so its numbers are live. Its stored sign-in still needs renewal — ModelDeck keeps renewing it automatically in the background, or sign in now from Settings → Subscriptions."
-
-    /// Claude-only context (issue #114 root cause): Claude Code ≥ 2.1.216
-    /// renews only the ACTIVE account's stored sign-in, so every other
-    /// account's sign-in expires within hours of its last use and stays
-    /// expired. Worth saying on the card — otherwise a healthy-looking
-    /// multi-account deck decays into sign-in failures with no visible cause.
-    static let signInRecoveryClaudeDetail = "Claude keeps only the active subscription's sign-in fresh, so other subscriptions' sign-ins expire until they are next signed in. Activating this subscription and running Claude Code once may also renew it."
 
     /// On a Mac that shows another computer's usage page, a subscription
     /// with no sign-in here is quiet: its numbers come from the page (#832). Not
@@ -475,9 +418,7 @@ public enum DeckFreshness {
     }
 
     /// Non-nil exactly when the daemon reported `signin-required` for this
-    /// account (issue #89's authState) — pure derivation, no clock. The
-    /// keychain-denied notice never coexists with this one: `authState` is
-    /// single-valued, and the row model gives #98's notice precedence.
+    /// account (issue #89's authState) — pure derivation, no clock.
     /// One the usage page covers needs no recovery (#832). A Claude one whose
     /// settings still name an address ModelDeck could not take out has a notice
     /// in the same slot, also while it is signed in.
@@ -485,13 +426,13 @@ public enum DeckFreshness {
     /// Issue #149: the notice splits by tone on `signinReason`. "expired"
     /// (idle-decay) renders the calm neutral idle text; "missing" — or an
     /// absent reason from an old daemon — keeps the pre-#149 "Sign in
-    /// needed" alarm VERBATIM. Both tones keep the full #114 structural
-    /// story for Claude and the last-refresh-error line; both occupy the
-    /// same single notice slot and drive the same #118 one-click path.
+    /// needed" alarm VERBATIM. Both tones keep the last-refresh-error line;
+    /// both occupy the same single notice slot and drive the same #118
+    /// one-click path.
     public static func signInRecovery(for account: DeckAccount, proxy: DeckProxyStatus? = nil) -> SignInRecovery? {
         guard !usagePageCovers(account, proxy: proxy) else { return nil }
         if account.needsSignInToLeaveProxy { return leaveProxyRecovery(for: account) }
-        if account.proxyMove == .waiting, !account.keychainAccessDenied {
+        if account.proxyMove == .waiting {
             let text = ProxyPool.waitingTitle
             let detail = "This subscription still points at the proxy ModelDeck used to have. Connect it directly and "
                 + "it uses its own Claude sign-in. If Claude asks, sign in once."
@@ -500,7 +441,7 @@ public enum DeckFreshness {
                 wayOut: .connectDirectly
             )
         }
-        if account.proxyMove == .unreadable, !account.keychainAccessDenied, account.healthChip != .signInAgain {
+        if account.proxyMove == .unreadable, account.healthChip != .signInAgain {
             let text = ProxyPool.unreadableTitle
             let detail = ProxyPool.unreadableText(for: account)
             return SignInRecovery(
@@ -508,47 +449,20 @@ public enum DeckFreshness {
                 wayOut: .editSettings
             )
         }
-        let renewalFailures = account.provider == "claude"
-            ? (account.renew?.consecutiveFailures ?? 0)
-            : 0
-        let renewalFailed = account.authState == "signin-required"
-            && account.signinReason?.lowercased() == "expired"
-            && renewalFailures >= 2
         let tone: SignInRecovery.Tone
-        if renewalFailed {
-            tone = .signedOut
-        } else {
-            switch account.healthChip {
-            case .signInAgain: tone = .signedOut
-            case .idleSignIn: tone = .idle
-            default: return nil
-            }
+        switch account.healthChip {
+        case .signInAgain: tone = .signedOut
+        case .idleSignIn: tone = .idle
+        default: return nil
         }
-        var detail: String
-        if renewalFailed {
-            let last = account.renew?.lastAttempt?.detail
-            let suffix = last.map { " Last: \($0)." } ?? ""
-            detail = "Automatic renewal failed \(renewalFailures) times.\(suffix) \(signInRecoveryDetail)"
-        } else {
-            detail = tone == .idle ? idleSignInDetail : signInRecoveryDetail
-        }
-        if account.provider == "claude" {
-            detail += " \(signInRecoveryClaudeDetail)"
-        }
+        var detail = tone == .idle ? idleSignInDetail : signInRecoveryDetail
         if let message = account.lastRefreshError?.message, !message.isEmpty {
             detail += " Last refresh failed: \(message)"
         }
         // Orchestrator verify on PR #150: the notice must stay ONE line in
         // the two-column card width (Tim's constraint 1 — same footprint),
-        // so the deck copy matches the Settings chip verbatim and the full
-        // The old idle mechanics stay in the tooltip; repeated renewal
-        // failures use the short signed-out lead above.
-        let text: String
-        if renewalFailed {
-            text = "Renewal failed — sign in needed"
-        } else {
-            text = tone == .idle ? "Idle — renews on next use" : "Sign in needed"
-        }
+        // so the full idle mechanics stay in the tooltip.
+        let text = tone == .idle ? "Idle — renews on next use" : "Sign in needed"
         return SignInRecovery(
             text: text,
             tooltip: detail,
@@ -582,52 +496,5 @@ public enum DeckFreshness {
                 + "Sign in once and it connects directly."
         }
         return SignInRecovery(text: text, tooltip: detail, accessibilityLabel: "\(text). \(detail)")
-    }
-
-    /// Issue #264 — the clocked derivation: presentation split from renewal
-    /// candidacy. Statusline captures (#174) record server-truth usage for
-    /// an account whose stored sign-in is still flagged expired; the flag
-    /// must SURVIVE (it is what keeps `performClaudeRenewal` firing), but
-    /// the card must stop claiming "Idle — renews on next use" over numbers
-    /// a live session updated seconds ago. When the `.idle` tone's account
-    /// has an observation inside the deck's own staleness rule (the same
-    /// 2×-interval basis as `cardStaleness`), the notice upgrades to the
-    /// `.liveIdle` tone — same slot, same footprint, same click-through and
-    /// one-click sign-in path (Tim's #149 directive: one affordance, tone
-    /// splits only). Every other case returns the clock-free derivation
-    /// unchanged, including the `.signedOut` alarm: a genuinely missing
-    /// sign-in stays an alarm even while old data sits on the card.
-    public static func signInRecovery(
-        for account: DeckAccount,
-        newestObservedAt: Date?,
-        now: Date,
-        autoRefreshInterval: TimeInterval,
-        proxy: DeckProxyStatus? = nil
-    ) -> SignInRecovery? {
-        guard let base = signInRecovery(for: account, proxy: proxy) else { return nil }
-        guard base.tone == .idle,
-              let newestObservedAt,
-              !isStale(observedAt: newestObservedAt, now: now, autoRefreshInterval: autoRefreshInterval)
-        else { return base }
-        // Same composition as the base derivation: lead, Claude structural
-        // context, then the honest last-refresh-error line (the error is
-        // exactly WHY the account is still flagged — hiding it would make
-        // the live state look like a cleared flag, which it is not).
-        var detail = liveIdleSignInDetail
-        if account.provider == "claude" {
-            detail += " \(signInRecoveryClaudeDetail)"
-        }
-        if let message = account.lastRefreshError?.message, !message.isEmpty {
-            detail += " Last refresh failed: \(message)"
-        }
-        // Terse like both existing tones (the PR #150 one-line contract);
-        // the full story lives in the tooltip/explanation body.
-        let text = "Live — renews automatically"
-        return SignInRecovery(
-            text: text,
-            tooltip: detail,
-            accessibilityLabel: "\(text) — \(detail)",
-            tone: .liveIdle
-        )
     }
 }

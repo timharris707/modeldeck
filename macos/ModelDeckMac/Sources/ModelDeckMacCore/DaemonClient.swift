@@ -403,27 +403,6 @@ public struct DaemonClient: Sendable {
         return envelope.statusline
     }
 
-    // MARK: - Idle-account renewal (issue #176)
-
-    /// `POST /api/accounts/:id/renew` — asks the daemon to run its guarded
-    /// renewal op for an expired-idle Claude account (process guard →
-    /// activation flip → one trivial CLI invocation → activation restored →
-    /// verification). Every DECIDED outcome — including calm refusals like
-    /// "busy" — answers 200 with the outcome body; 409 means a renewal is
-    /// already in flight and surfaces as the standard daemon error.
-    public func renewAccount(id: String) async throws -> AccountRenewal {
-        struct Envelope: Decodable { var renew: AccountRenewal }
-        var request = try await authorizedRequest(
-            method: "POST",
-            pathComponents: ["api", "accounts", id, "renew"]
-        )
-        // Activation flip + a CLI invocation (the daemon's own hard timeout
-        // is ~60 s) + the verification probe — give the round trip room.
-        request.timeoutInterval = 120
-        let envelope: Envelope = try await send(request)
-        return envelope.renew
-    }
-
     // MARK: - Connect directly
 
     /// `POST /api/accounts/:id/proxy-routing/unwire` — take a Claude
@@ -435,8 +414,8 @@ public struct DaemonClient: Sendable {
             pathComponents: ["api", "accounts", accountID, "proxy-routing", "unwire"]
         )
         // Adversarial review M5: the write queues on the daemon's GLOBAL
-        // Claude activation lock, which a renewal of another account can
-        // hold for up to 60s — 30 timed the client out while the daemon was
+        // Claude activation lock, which work on another account can hold
+        // for up to 60s — 30 timed the client out while the daemon was
         // still legitimately queued. 60s lock hold + the write + margin.
         request.timeoutInterval = 120
         let _: Reply = try await send(request)
@@ -455,7 +434,7 @@ public struct DaemonClient: Sendable {
         )
         // Adversarial review M5: the daemon's verify runs `claude auth
         // status` with its own 60s budget AND queues on the global Claude
-        // activation lock a renewal of another account can hold for 60s —
+        // activation lock work on another account can hold for 60s —
         // 60 + 60 + margin, or the client abandons a verify the daemon
         // still finishes.
         request.timeoutInterval = 150
@@ -610,8 +589,8 @@ public struct DaemonClient: Sendable {
             method: "POST",
             pathComponents: ["api", "refresh"]
         )
-        // Provider usage probes can be slow; this is a deliberate one-off.
-        request.timeoutInterval = 60
+        // One Claude Code may take 60 s to answer and 15 s more to end.
+        request.timeoutInterval = 120
         let _: Ack = try await send(request)
     }
 

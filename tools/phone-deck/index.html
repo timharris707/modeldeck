@@ -534,7 +534,6 @@ function metaChips(a, now) {
   const chips = [];
   const newest = ms(a.newestObservedAt);
   if (newest) chips.push(`<span class="chipm">From ${esc(a.feeds.join(' + '))} · ${ago(newest, now)}</span>`);
-  if (a.renewedAt) chips.push(`<span class="chipm">Sign-in renewed ${whenPT(ms(a.renewedAt), now)}</span>`);
   for (const m of a.machines || []) if (m.signIn !== 'ok') chips.push(`<span class="chipm warn">${esc(m.name)}: ${esc(m.text)}</span>`);
   return `<div class="meta">${chips.join('')}</div>`;
 }

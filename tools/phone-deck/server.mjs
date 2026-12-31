@@ -5,8 +5,10 @@
 // /api/deck projects display fields; /api/status reports cached source health
 // and the readings under one-way tags, for remote Macs' decks (#836).
 // Identity fields are omitted and sensitive display-text patterns are redacted
-// (see README). No provider calls, refreshes, sign-ins or credential writes,
-// except Google's own usage command when Model Deck is opened (google-usage.mjs).
+// (see README). No provider calls, refreshes, sign-ins or credential writes by
+// this page itself. It does start two programs, which use their own sign-ins:
+// Google's usage command when Model Deck is opened (google-usage.mjs), and
+// Claude Code for this computer's own account folders (claude-asks.mjs).
 //
 //   node tools/phone-deck/server.mjs            (binds 127.0.0.1:3871)
 //   PORT=3871 HOSTS=127.0.0.1 node .../server.mjs
@@ -20,6 +22,7 @@ import { validateConfig } from './config.mjs';
 import { claudeUsageTags, planCardTag } from '../../src/pool-member-tag.mjs';
 import { pathToFileURL } from 'node:url';
 import { collect as collectDirect } from '../direct-usage/reader.mjs';
+import { createClaudeAsks } from './claude-asks.mjs';
 import { createGoogleUsage } from './google-usage.mjs';
 
 const PORT = Number(process.env.PORT || 3871);
@@ -176,6 +179,8 @@ export function signInOf(a) {
   const auth = a.authState;
   if (!auth || auth === 'ok') return waitsForSignIn ? { state: 'needed', text: 'Sign in needed' } : { state: 'ok', text: null };
   if (auth === 'signin-required') {
+    // Only ModelDeck 1.1.32 and older sends `renew`; this is for a machine not
+    // updated yet.
     const failures = a.provider === 'claude' ? (a.renew?.consecutiveFailures ?? 0) : 0;
     const expired = String(a.signinReason || '').toLowerCase() === 'expired';
     if (expired && failures >= 2) return { state: 'needed', text: 'Renewal failed — sign in needed' };
@@ -245,7 +250,7 @@ export function withDirect(state, direct, google = null) {
     }
     for (const r of direct?.readings || []) {
       if (r.folder !== f.folder) continue;
-      usage.push({ accountId: id, scope: r.scope, usedPercent: r.usedPercent, resetsAt: r.resetsAt, observedAt: r.observedAt, via: r.source === 'terminal' ? 'Terminal' : 'T3', detail: r.unconfirmed ? { unconfirmed: true } : {} });
+      usage.push({ accountId: id, scope: r.scope, usedPercent: r.usedPercent, resetsAt: r.resetsAt, observedAt: r.observedAt, via: { terminal: 'Terminal', 'claude-code': 'Claude Code' }[r.source] ?? 'T3', detail: r.unconfirmed ? { unconfirmed: true } : {} });
     }
   }
   // #871: a Codex home's own session readings are a card of their own. It takes
@@ -325,7 +330,8 @@ const codexRowsOf = (acct, machines) => [...acct.from].flatMap(([mname, a]) => (
 
 export function buildAccount(acct, idx, now, machines) {
   // Freshest reading per window across both machines.
-  const best = new Map();
+  const rows = [];
+  let latest = 0;
   const codexRows = codexRowsOf(acct, machines);
   for (const [mname, a] of acct.from) {
     for (const u of machines[mname].state.usage || []) {
@@ -336,11 +342,22 @@ export function buildAccount(acct, idx, now, machines) {
       if (u.accountId !== a.id || (u.source === 'pool-hub' && u.hubSource !== mname)) continue;
       if (u.via === 'Codex' && overtaken(u, codexRows)) continue;
       const obs = Date.parse(u.observedAt);
-      // Equivalent scope names ('week', 'weekly') are one window (#834 review).
-      const key = knownTitle(u.scope) ?? u.scope;
-      const prev = best.get(key);
-      if (!prev || obs > prev.obs) best.set(key, { u, obs, machine: mname, accountId: a.id });
+      if (obs > latest) latest = obs;
+      rows.push({ u, obs, machine: mname, accountId: a.id });
     }
+  }
+  // T3's unconfirmed Fable (#866), however new, never replaces a confirmed
+  // reading, until that one's week has ended or it is old enough to be left off
+  // the card (#864, below).
+  const unconfirmed = ({ u }) => !!u.detail?.unconfirmed;
+  const counts = (row, other) => (unconfirmed(row) || latest - row.obs > LEFT_BEHIND
+    || (unconfirmed(other) && Date.parse(row.u.resetsAt) <= now) ? row.obs - LEFT_BEHIND : row.obs);
+  const best = new Map();
+  for (const row of rows) {
+    // Equivalent scope names ('week', 'weekly') are one window (#834 review).
+    const key = knownTitle(row.u.scope) ?? row.u.scope;
+    const prev = best.get(key);
+    if (!prev || counts(row, prev) > counts(prev, row)) best.set(key, row);
   }
   let newest = null;
   const windows = [];
@@ -364,10 +381,9 @@ export function buildAccount(acct, idx, now, machines) {
       severity: idle ? 'unknown' : severity(remaining),
     });
   }
-  // #864: with the token check off, a window no clean source reports (the
-  // per-model Fable weekly) keeps its last token reading for days. Next to a
-  // fresh weekly it looked current; a window this far behind the card's newest
-  // reading is left off the card.
+  // #864: a window whose source went quiet (the per-model Fable weekly) keeps its
+  // last reading for days. Next to a fresh weekly it looked current; a window
+  // this far behind the card's newest reading is left off the card.
   windows.sort((l, r) => (l.rank - r.rank) || l.scope.localeCompare(r.scope, 'en', { sensitivity: 'base' }));
   // The weekly graph is chosen from every window, sorted, before any is left off.
   const allWindows = [...windows];
@@ -390,11 +406,6 @@ export function buildAccount(acct, idx, now, machines) {
   const anyOk = perMachine.some((p) => p.state === 'ok');
   const feeds = [...new Set(windows.map((w) => w.src))];
   const lead = perMachine.find((p) => p.name === windows[0]?.machine) || perMachine[0];
-  let renewedAt = null;
-  for (const a of acct.from.values()) {
-    const last = a.renew?.lastAttempt || a.metadata?.claudeRenewal?.lastAttempt;
-    if (last?.outcome === 'renewed' && last.at) renewedAt = Math.max(renewedAt ?? 0, Date.parse(last.at));
-  }
 
   // Forecast: only when, at the measured pace, a shown window runs out before it resets.
   let forecast = null;
@@ -430,14 +441,13 @@ export function buildAccount(acct, idx, now, machines) {
       headline,
       newestObservedAt: iso(newest),
       stale: newest != null && now - newest > STALE_AFTER,
-      // #834: a direct reading updates on use, so its card always shows its age.
+      // #834: a direct reading waits for T3 or a reply, so its card always shows its age.
       ...(windows.some((w) => w.direct) ? { direct: true } : {}),
       feeds,
       machines: perMachine.map((p) => ({ name: p.name, signIn: p.state, text: p.text })),
       signIn: anyOk ? null : { text: lead?.text || 'Sign in needed', state: lead?.state || 'needed' },
       // #873: why the reading could not be renewed; the last good one stays.
       ...(problemOf(acct) ? { problem: problemOf(acct) } : {}),
-      renewedAt: iso(renewedAt),
       forecast: forecast && { ...forecast, dryAt: iso(forecast.dryAt), resetsAt: iso(forecast.resetsAt) },
       history: null,
     },
@@ -597,7 +607,9 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 export function createDeckReader(env = process.env, {
   fetch = globalThis.fetch, execFile: run = execFile,
   readDirectLocal = () => collectDirect({ useCache: env.DIRECT_NO_CACHE !== '1', codex: true }), readerSource = () => readFile(READER_FILE, 'utf8'),
-  google = null, // #873: only the real page passes one, so a test can never run Google's program
+  // Only the real page passes these two, so a test can never run a provider's program.
+  google = null, // #873
+  claudeAsks = null,
 } = {}) {
   const { local, name, daemonPort, machines: listed } = validateConfig(env);
   const daemon = `http://127.0.0.1:${daemonPort}`;
@@ -618,7 +630,7 @@ export function createDeckReader(env = process.env, {
   let deck = null;
   let deckAt = 0;
   let inflight = null;
-  let outdated = false; // a Google reading arrived after the kept deck was built
+  let outdated = false; // a new reading arrived after the kept deck was built
 
   // ---------- upstream reads (GET only) ----------
 
@@ -646,7 +658,11 @@ export function createDeckReader(env = process.env, {
   // #834: the direct reader runs where the sign-ins are. A remote machine
   // gets the reader's source on stdin, so it needs only Node, no checkout.
   async function readDirect(m) {
-    if (!m.remote) return readDirectLocal();
+    if (!m.remote) {
+      // Not waited for: the next read of the page finds the answers.
+      claudeAsks?.start()?.then((asked) => { if (asked) outdated = true; });
+      return readDirectLocal();
+    }
     source ??= await readerSource();
     return new Promise((resolve, reject) => {
       const child = run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', m.host, remoteReader(m)],
@@ -780,10 +796,13 @@ export function createDeckReader(env = process.env, {
 
   return getDeck;
 }
-// #873: Google's program runs only on the several-machine host, on its own machine.
+// Google's program (#873) and Claude Code are run only by the several-machine
+// host, on its own machine.
+const several = validateConfig(process.env).machines?.some((m) => m.host == null);
+const trial = process.env.DIRECT_NO_CACHE === '1';
 const getDeck = createDeckReader(process.env, {
-  google: validateConfig(process.env).machines?.some((m) => m.host == null)
-    ? createGoogleUsage({ trial: process.env.DIRECT_NO_CACHE === '1' }) : null,
+  google: several ? createGoogleUsage({ trial }) : null,
+  claudeAsks: several && !trial ? createClaudeAsks({ log }) : null,
 });
 
 // ---------- HTTP ----------
